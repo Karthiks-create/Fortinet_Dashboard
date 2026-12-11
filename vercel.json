@@ -1,0 +1,7 @@
+{
+  "functions": {
+    "app/api/gsc/route.ts": { "maxDuration": 60 },
+    "app/api/ask/route.ts": { "maxDuration": 60 },
+    "app/api/export/pptx/route.ts": { "maxDuration": 60 }
+  }
+}

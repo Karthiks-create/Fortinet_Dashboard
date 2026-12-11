@@ -1,0 +1,17 @@
+import { NextResponse } from 'next/server';
+import { liveDeck } from '@/lib/live-deck';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+export async function GET() {
+  try {
+    const end = new Date(); end.setUTCDate(end.getUTCDate() - Number(process.env.GSC_REPORTING_LAG_DAYS ?? 3));
+    const start = new Date(end); start.setUTCDate(start.getUTCDate() - 29);
+    const deck = await liveDeck({ title: 'Fortinet Search Performance', subtitle: 'Live GSC demonstration report', range: { from: start.toISOString().slice(0, 10), to: end.toISOString().slice(0, 10) }, granularity: 'day', compare: 'prev_period', slides: [{ type: 'insights', title: 'Key Insights', metrics: ['gsc_clicks', 'gsc_impressions', 'gsc_ctr', 'gsc_position'] }, { type: 'kpi_tiles', title: 'Search Performance', metrics: ['gsc_clicks', 'gsc_impressions', 'gsc_ctr', 'gsc_position'] }, { type: 'trend_chart', title: 'Performance Timeline', metrics: ['gsc_clicks', 'gsc_impressions'], chart: 'line', indexed: false }] } as any);
+    return NextResponse.json({ deck });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown error';
+    return NextResponse.json({ error: message }, { status: 500 });
+  }
+}

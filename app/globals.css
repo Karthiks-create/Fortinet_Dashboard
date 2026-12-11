@@ -1,0 +1,83 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* Categorical series palette — validated with the dataviz colour checker:
+     passes lightness band, chroma floor, CVD separation, normal-vision floor
+     and 3:1 contrast in both light and dark mode. Assign in fixed order;
+     never cycle or generate a 9th hue. */
+  --chart-1: #1aa179;
+  --chart-2: #3366e8;
+  --chart-3: #d6453d;
+  --chart-4: #8a57cf;
+  --chart-5: #b87d0e;
+  --chart-6: #0f93b8;
+  --chart-7: #c0407a;
+  --chart-8: #6f8b35;
+}
+
+html,
+body {
+  background: #f2f2e9;
+  color: #102b22;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-family: Manrope, Inter, ui-sans-serif, system-ui, sans-serif;
+}
+
+@layer components {
+  .card {
+    @apply rounded-2xl border border-line bg-white;
+  }
+  .label-mono {
+    @apply font-mono text-[11px] uppercase tracking-[0.12em] text-muted;
+  }
+  .pill {
+    @apply inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold;
+  }
+}
+
+/* The presentation holds one slide in the DOM at a time, so printing swaps in
+   the full scrolling report. Both are rendered; only one is ever visible. */
+.print-only {
+  display: none;
+}
+
+/* Print / Save-as-PDF: one slide per page, no chrome. */
+@media print {
+  .screen-only {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  @page {
+    size: A4 landscape;
+    margin: 12mm;
+  }
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #fff;
+  }
+  .slide {
+    break-inside: avoid;
+    page-break-inside: avoid;
+    break-after: page;
+    page-break-after: always;
+    border: none !important;
+    box-shadow: none !important;
+  }
+  .slide:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+}
