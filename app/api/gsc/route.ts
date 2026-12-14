@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getGoogleAccessToken } from '@/lib/connectors/google-auth';
+import { requireAuth } from '@/lib/require-auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -29,6 +30,8 @@ function aggregate(rows: GscRow[]) {
 }
 
 export async function GET(req: Request) {
+  const denied = await requireAuth();
+  if (denied) return denied;
   try {
     const site = process.env.GSC_SITE_URL;
     if (!site) throw new Error('GSC_SITE_URL is not configured.');

@@ -5,11 +5,14 @@ import { toISO } from '@/lib/periods';
 import { loadSemrushAiContext } from '@/lib/semrush-ai-context';
 import { buildSemrushDeck } from '@/lib/source-aware-deck';
 import { getLiveGscReport } from '@/lib/live-reporting';
+import { requireAuth } from '@/lib/require-auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: Request) {
+  const denied = await requireAuth();
+  if (denied) return denied;
   try {
     const { prompt, granularity, sources, client, page, timeline } = (await req.json()) as {
       prompt?: string;

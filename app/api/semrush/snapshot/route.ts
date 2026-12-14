@@ -1,10 +1,13 @@
 import { NextResponse } from 'next/server';
 import { availableSnapshotPeriods, readCurrentSnapshot, readSnapshot } from '@/lib/semrush-snapshots';
+import { requireAuth } from '@/lib/require-auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: Request) {
+  const denied = await requireAuth();
+  if (denied) return denied;
   try {
     const url = new URL(req.url);
     const periods = await availableSnapshotPeriods();

@@ -5,7 +5,7 @@ import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type React
 import {
   ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, ArrowUpRight, CalendarDays,
   ChartNoAxesCombined, Check, ChevronDown, CircleHelp, Database, Download, Eye, FileSpreadsheet,
-  EyeOff, FileText, Globe2, LayoutGrid, Lightbulb, LockKeyhole, LogOut, Mail, Mic,
+  EyeOff, FileText, Globe2, LayoutGrid, Lightbulb, LockKeyhole, LogOut, Mic,
   RefreshCw, Search, Send, Sparkles, TrendingUp, X,
 } from 'lucide-react'
 import {
@@ -48,6 +48,8 @@ function ClientMark({ client }: { client: Client }) {
 
 function Login({ onEnter }: { onEnter: () => void }) {
   const [visible, setVisible] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => { heading.current?.focus() }, [])
   return <main className="grid min-h-screen place-items-center px-4 py-8 sm:px-8">
@@ -57,23 +59,20 @@ function Login({ onEnter }: { onEnter: () => void }) {
         <p className="mt-6 font-semibold text-[#176655]">SEO &amp; Marketing Intelligence</p>
         <h1 ref={heading} tabIndex={-1} className="mt-2 font-display text-[32px] leading-tight font-extrabold tracking-tight">Sign in</h1>
         <p className="mt-2 leading-6 text-muted">Open your client reporting workspace.</p>
-        <form className="mt-5 grid gap-3" onSubmit={e => { e.preventDefault(); onEnter() }}>
-          <label className="grid gap-1.5 font-semibold">Email address
-            <span className="relative block"><Mail size={16} aria-hidden="true" className="pointer-events-none absolute top-3.5 left-3 text-muted" /><input type="email" required autoComplete="off" placeholder="name@example.com" className={`${field} w-full pl-9 font-normal`} /></span>
-          </label>
+        <form className="mt-5 grid gap-3" onSubmit={async e => { e.preventDefault(); if (loading) return; setLoading(true); setError(''); const form = new FormData(e.currentTarget); try { const response = await fetch('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: form.get('password') }) }); const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Unable to sign in.'); onEnter() } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to sign in.'); } finally { setLoading(false) } }}>
           <div className="grid gap-1.5">
             <label htmlFor="demo-password" className="font-semibold">Password</label>
             <div className="relative">
               <LockKeyhole size={16} aria-hidden="true" className="pointer-events-none absolute top-3.5 left-3 text-muted" />
-              <input id="demo-password" type={visible ? 'text' : 'password'} required autoComplete="off" placeholder="Enter a demo password" className={`${field} w-full pr-12 pl-9 font-normal`} />
+              <input id="demo-password" name="password" type={visible ? 'text' : 'password'} required autoComplete="current-password" placeholder="Enter the shared password" className={`${field} w-full pr-12 pl-9 font-normal`} />
               <button type="button" aria-label={visible ? 'Hide password' : 'Show password'} aria-controls="demo-password" onClick={() => setVisible(v => !v)} className="absolute inset-y-0 right-0 grid min-w-11 place-items-center rounded-lg text-muted hover:text-ink">{visible ? <EyeOff size={17} /> : <Eye size={17} />}</button>
             </div>
           </div>
-          <button type="submit" className={`${dark} mt-1 w-full`}>Sign In <ArrowRight size={16} /></button>
+          {error && <p role="alert" className="text-sm font-medium text-red-700">{error}</p>}
+          <button type="submit" disabled={loading} className={`${dark} mt-1 w-full disabled:opacity-60`}>{loading ? 'Signing in…' : 'Sign In'} <ArrowRight size={16} /></button>
         </form>
         <div className="mt-3 border-t border-edge pt-2">
-          <button onClick={onEnter} className="min-h-11 rounded-lg px-1 font-semibold text-[#176655] hover:underline">Open demo without signing in</button>
-          <p className="leading-5 text-muted">Prototype only. Use placeholder details; nothing is sent or saved.</p>
+          <p className="pt-2 leading-5 text-muted">Use the shared demonstration password supplied by the project administrator.</p>
         </div>
       </section>
       <aside className="hidden flex-col justify-center border-l border-[#dce8df] bg-[#edf4ed] p-10 lg:flex">
@@ -746,7 +745,8 @@ function Workspace({ onExit }: { onExit: () => void }) {
   </div>
 }
 
-export default function App() {
-  const [entered, setEntered] = useState(false)
-  return entered ? <Workspace onExit={() => setEntered(false)} /> : <Login onEnter={() => setEntered(true)} />
+export default function App({ initialAuthenticated = false }: { initialAuthenticated?: boolean }) {
+  const [entered, setEntered] = useState(initialAuthenticated)
+  async function logout() { await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined); setEntered(false) }
+  return entered ? <Workspace onExit={() => void logout()} /> : <Login onEnter={() => setEntered(true)} />
 }

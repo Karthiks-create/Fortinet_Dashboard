@@ -6,6 +6,7 @@ import { METRIC_BY_KEY } from '@/lib/metrics';
 import { formatValue } from '@/lib/format';
 import { formatPeriodLabel } from '@/lib/periods';
 import { CHART_HEX } from '@/components/slides/types';
+import { requireAuth } from '@/lib/require-auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -18,6 +19,8 @@ const UP = '1A8F68';
 const DOWN = 'D6453D';
 
 export async function POST(req: Request) {
+  const denied = await requireAuth();
+  if (denied) return denied;
   try {
     const body = await req.json();
     const deck = await liveDeck(validateSpec(body.spec));

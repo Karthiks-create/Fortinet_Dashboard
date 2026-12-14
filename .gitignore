@@ -20,3 +20,6 @@ design_reference/
 data/fortinet/semrush/
 data/imports/semrush/
 
+
+.vercel
+.env*

@@ -1,10 +1,13 @@
 import { NextResponse } from 'next/server';
 import { liveDeck } from '@/lib/live-deck';
+import { requireAuth } from '@/lib/require-auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
+  const denied = await requireAuth();
+  if (denied) return denied;
   try {
     const end = new Date(); end.setUTCDate(end.getUTCDate() - Number(process.env.GSC_REPORTING_LAG_DAYS ?? 3));
     const start = new Date(end); start.setUTCDate(start.getUTCDate() - 29);
