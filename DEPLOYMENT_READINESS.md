@@ -5,8 +5,8 @@ Audit date: 14 December 2026 (Asia/Calcutta)
 ## Executive status
 
 - GitHub readiness: **NOT READY for push** until the local changes are reviewed, staged intentionally, and the security blocker is addressed or explicitly accepted.
-- Vercel readiness: **NOT READY for client deployment**. The current login is a client-side demonstration gate, not authentication, and the API routes do not enforce a server-side session.
-- Security readiness: **NOT READY** for confidential client data. A private GitHub repository does not protect a public Vercel deployment.
+- Vercel readiness: **NOT READY for confidential deployment**. Authentication has intentionally been deferred to restore the local demonstration flow.
+- Security readiness: **LOCAL DEMO ONLY**. Do not publicly deploy this build while confidential client data is available through unauthenticated routes.
 - Semrush metered requests: **none made during this audit**. The stored confirmed balance remains 8,910 units.
 
 ## Architecture
@@ -26,15 +26,16 @@ Audit date: 14 December 2026 (Asia/Calcutta)
 | TypeScript | `npx tsc --noEmit --incremental false --pretty false` | Passed | None observed |
 | Production build | `npm run build` | Passed | None observed |
 | Production startup | `npm run start -- -p 3004` | Passed | No deployment performed |
-| Root page | HTTP 200 from production server | Passed | Sign-in is only a demo gate |
+| Root page | HTTP 200 from production server | Passed | Local demo entry is intentionally enabled |
 | Snapshot API | `/api/semrush/snapshot?data=1` | Passed | Local stored data only |
 | Semrush storage | `npm run test:semrush-storage` | Passed | Stored snapshots are limited coverage |
 | Metric selection | `npm run test:metric-selection` | Passed | None observed |
 | Importer | `npm run test:semrush-import` | Passed previously | Synthetic fixtures only |
 | Source-aware Ask | `npm run test:source-aware-ask` | Passed previously | External AI was not tested with client data |
-| Dependency audit | `npm audit`, `npm audit --omit=dev` | 0 vulnerabilities reported | `npm ci` emitted package deprecation warnings |
+| Dependency audit | `npm audit`, `npm audit --omit=dev` | Passed; 0 vulnerabilities reported by both checks | Importer-only `xlsx` remains dev-only |
 | Dependency tree | `npm ls --depth=0` | Application dependencies resolve | Two extraneous optional image packages are present in local `node_modules` |
-| Lint | `npm run lint` | Not completed | `next lint` opens an interactive migration prompt; no ESLint configuration is committed |
+| Lint | `npm run lint` | Passed with 7 warnings | ESLint CLI/configuration is now non-interactive; warnings are non-blocking |
+| Authentication | Intentionally rolled back | Deferred | Local demonstration gate is not server-side protection |
 | Browser screenshots | Existing sanitized screenshot artifacts | Partial | A fresh browser session was unavailable during this audit |
 
 ## Data coverage
@@ -54,18 +55,15 @@ No Semrush API requests were made during this audit.
 - Gemini remains the primary configured provider and Groq remains the fallback.
 - `AI_CLIENT_DATA_AUTHORIZED=false` is the safe deployment default.
 - Source-aware Semrush reporting uses deterministic local reporting unless explicit client-data authorization is enabled.
-- The current Ask and Voice routes are not protected by server-side authentication or rate limiting.
+- Ask, Voice, GSC, Semrush, data, demo and PPTX routes remain available to the local demonstration gate.
+- Server-side authentication was intentionally rolled back in this revision.
 - External provider testing must use synthetic fixtures until the company authorizes transmission of Fortinet data.
 
 ## Security findings
 
-### Critical — no real authentication
+### High — authentication intentionally deferred
 
-`ApprovedDashboard` stores entry state only in client React state. “Open demo without signing in” intentionally bypasses the form, and direct visitors can load the page and call API routes without a session.
-
-Affected routes include `/api/gsc`, `/api/semrush/snapshot`, `/api/ask`, `/api/data`, and `/api/export/pptx`.
-
-Required before confidential deployment: add a server-enforced authentication mechanism suitable for the client demonstration, protect the API routes, and add rate limiting for external-provider routes. This audit did not introduce a paid service, database, or replacement authentication architecture.
+The original local demo entry has been restored. The dashboard is suitable for local demonstration only. It must not be publicly deployed with confidential client data until server-side authentication or equivalent access protection is restored.
 
 ### High — confidential snapshot deployment
 
@@ -112,12 +110,10 @@ No `NEXT_PUBLIC_` variables expose credentials.
 
 ## Deployment prerequisites
 
-1. Decide whether this is an authenticated private client deployment. If yes, implement and test server-enforced auth before deployment.
-2. Configure only required server-side Vercel variables using safe secret handling.
-3. Add the validated snapshot bundle to `SEMRUSH_SNAPSHOT_JSON`; do not commit the bundle.
-4. Confirm client-data authorization before enabling AI providers with Fortinet data.
-5. Replace or migrate the interactive `next lint` script to a non-interactive ESLint command if lint is required in CI.
-6. Re-run production browser tests with a real browser session and capture fresh screenshots.
+1. Restore and test server-side authentication before any public deployment.
+2. Add the validated snapshot bundle to `SEMRUSH_SNAPSHOT_JSON`; do not commit the bundle.
+3. Confirm client-data authorization before enabling AI providers with Fortinet data.
+4. Re-run production browser tests with a real browser session and capture fresh screenshots.
 
 ## Recommended Git commands after approval
 

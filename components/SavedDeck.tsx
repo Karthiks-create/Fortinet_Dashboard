@@ -3,6 +3,7 @@
 import { DeckStage } from './DeckStage';
 import { DeckToolbar } from './DeckToolbar';
 import type { ResolvedDeck } from '@/lib/report-types';
+import Link from 'next/link';
 
 /** A saved presentation on its own URL — the shareable artefact. */
 export function SavedDeck({ deck, slug }: { deck: ResolvedDeck; slug: string }) {
@@ -12,9 +13,9 @@ export function SavedDeck({ deck, slug }: { deck: ResolvedDeck; slug: string }) 
       toolbar={
         <div className="flex flex-wrap items-center justify-between gap-3">
           <DeckToolbar deck={deck} slug={slug} />
-          <a href="/" className="font-mono text-[11px] text-muted hover:text-ink">
+          <Link href="/" className="font-mono text-[11px] text-muted hover:text-ink">
             + New presentation
-          </a>
+          </Link>
         </div>
       }
     />

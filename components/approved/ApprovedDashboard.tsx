@@ -485,9 +485,9 @@ function Timeline({ report, filters, onFilters, type, onType, extraControl, comp
 }
 
 function MetricTimeline({ metrics, selected, points, grain, type, normalized, showPrior }: { metrics: Metric[]; selected: number[]; points: TimelineBucket[]; grain: Grain; type: ChartType; normalized: boolean; showPrior: boolean }) {
+  const gradient = useId()
   const activeSelected = selected.filter(index => index >= 0 && index < metrics.length && metrics[index])
   if (!activeSelected.length) return <div className="mt-2 rounded-lg border border-edge px-4 py-10 text-center text-muted">No compatible metrics are available for this report.</div>
-  const gradient = useId()
   const m = metrics[activeSelected[0]]
   const axis = (v: number) => normalized ? String(Math.round(v)) : m.unit === 'count' ? compact.format(v) : m.unit === 'percent' ? `${Number(v.toFixed(1))}%` : String(Number(v.toFixed(1)))
   const tickDate = (v: string) => v === 'latest' ? 'Latest' : grain === 'Monthly' ? toDate(v).toLocaleDateString('en-US', { month: 'short', year: '2-digit', timeZone: 'UTC' }) : shortDate(v)
