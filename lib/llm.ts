@@ -6,15 +6,25 @@ import Anthropic from '@anthropic-ai/sdk';
  *   - callTool: force one structured tool call (the DeckSpec)
  *   - callText: plain text (the Key Insights JSON)
  *
- * Provider: LLM_PROVIDER=gemini|anthropic. If unset, Gemini is used when
- * GEMINI_API_KEY is present, otherwise Anthropic.
+ * Provider routing is controlled by AI_PRIMARY_PROVIDER and AI_FALLBACK_PROVIDER.
  */
-export type Provider = 'gemini' | 'anthropic';
+export type Provider = 'gemini' | 'groq' | 'anthropic';
 
 export function provider(): Provider {
-  const explicit = process.env.LLM_PROVIDER?.toLowerCase();
-  if (explicit === 'gemini' || explicit === 'anthropic') return explicit;
-  return process.env.GEMINI_API_KEY ? 'gemini' : 'anthropic';
+  const explicit = (process.env.AI_PRIMARY_PROVIDER ?? '').toLowerCase();
+  if (explicit === 'gemini' || explicit === 'groq' || explicit === 'anthropic') return explicit;
+  return process.env.GEMINI_API_KEY ? 'gemini' : process.env.GROQ_API_KEY ? 'groq' : 'anthropic';
+}
+
+function fallbackProvider(): Provider | null {
+  const configured = (process.env.AI_FALLBACK_PROVIDER ?? '').toLowerCase();
+  return configured === 'gemini' || configured === 'groq' || configured === 'anthropic' ? configured : null;
+}
+
+function shouldFallback(error: unknown): boolean {
+  const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return /429|408|timed out|timeout|quota|busy|did not return|did not answer|temporarily|503|502|500/.test(message)
+    && !/safety|blocked|refus/.test(message);
 }
 
 interface ToolCall {
@@ -27,11 +37,37 @@ interface ToolCall {
 }
 
 export async function callTool(req: ToolCall): Promise<unknown> {
-  return provider() === 'gemini' ? geminiTool(req) : anthropicTool(req);
+  const primary = provider();
+  try { return await callToolProvider(primary, req); }
+  catch (error) {
+    const fallback = fallbackProvider();
+    if (!fallback || fallback === primary || !shouldFallback(error)) throw error;
+    console.warn(`[llm] ${primary} failed; using ${fallback} fallback`);
+    return callToolProvider(fallback, req);
+  }
 }
 
 export async function callText(req: { system: string; user: string; maxTokens: number }): Promise<string> {
-  return provider() === 'gemini' ? geminiText(req) : anthropicText(req);
+  const primary = provider();
+  try { return await callTextProvider(primary, req); }
+  catch (error) {
+    const fallback = fallbackProvider();
+    if (!fallback || fallback === primary || !shouldFallback(error)) throw error;
+    console.warn(`[llm] ${primary} failed; using ${fallback} fallback`);
+    return callTextProvider(fallback, req);
+  }
+}
+
+function callToolProvider(selected: Provider, req: ToolCall): Promise<unknown> {
+  if (selected === 'gemini') return geminiTool(req);
+  if (selected === 'groq') return groqTool(req);
+  return anthropicTool(req);
+}
+
+function callTextProvider(selected: Provider, req: { system: string; user: string; maxTokens: number }): Promise<string> {
+  if (selected === 'gemini') return geminiText(req);
+  if (selected === 'groq') return groqText(req);
+  return anthropicText(req);
 }
 
 // ---------------------------------------------------------------- Anthropic
@@ -191,4 +227,45 @@ async function geminiText(req: { system: string; user: string; maxTokens: number
     generationConfig: { maxOutputTokens: Math.max(req.maxTokens, 4096), temperature: 0.3 },
   });
   return parts.map((p) => p.text ?? '').join('');
+}
+
+// ---------------------------------------------------------------- Groq (OpenAI-compatible API)
+
+const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_MODEL = () => process.env.GROQ_MODEL ?? 'openai/gpt-oss-120b';
+
+async function groqRequest(body: Record<string, unknown>): Promise<any> {
+  const key = process.env.GROQ_API_KEY?.trim();
+  if (!key) throw new Error('GROQ_API_KEY is not set.');
+  const response = await fetch(GROQ_URL, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: GROQ_MODEL(), ...body }),
+    signal: AbortSignal.timeout(Number(process.env.AI_REQUEST_TIMEOUT_MS ?? 25000)),
+  });
+  const json = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`Groq ${response.status}: ${String(json?.error?.message ?? 'request failed').slice(0, 180)}`);
+  return json;
+}
+
+async function groqTool(req: ToolCall): Promise<unknown> {
+  const json = await groqRequest({
+    temperature: 0.2,
+    max_tokens: req.maxTokens,
+    messages: [{ role: 'system', content: req.system }, { role: 'user', content: req.user }],
+    tools: [{ type: 'function', function: { name: req.name, description: req.description, parameters: req.schema } }],
+    tool_choice: { type: 'function', function: { name: req.name } },
+  });
+  const call = json.choices?.[0]?.message?.tool_calls?.find((item: any) => item.function?.name === req.name);
+  if (!call?.function?.arguments) throw new Error('Groq did not return a deck specification.');
+  try { return JSON.parse(call.function.arguments); } catch { throw new Error('Groq returned invalid structured output.'); }
+}
+
+async function groqText(req: { system: string; user: string; maxTokens: number }): Promise<string> {
+  const json = await groqRequest({
+    temperature: 0.3,
+    max_tokens: req.maxTokens,
+    messages: [{ role: 'system', content: req.system }, { role: 'user', content: req.user }],
+  });
+  return String(json.choices?.[0]?.message?.content ?? '');
 }

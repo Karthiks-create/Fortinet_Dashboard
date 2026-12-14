@@ -2,19 +2,38 @@ import { NextResponse } from 'next/server';
 import { buildDeck, MissingDataError } from '@/lib/claude';
 import { liveDeck } from '@/lib/live-deck';
 import { toISO } from '@/lib/periods';
+import { loadSemrushAiContext } from '@/lib/semrush-ai-context';
+import { buildSemrushDeck } from '@/lib/source-aware-deck';
+import { getLiveGscReport } from '@/lib/live-reporting';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: Request) {
   try {
-    const { prompt, granularity } = (await req.json()) as {
+    const { prompt, granularity, sources, client, page, timeline } = (await req.json()) as {
       prompt?: string;
       granularity?: 'day' | 'week' | 'month';
+      sources?: string[];
+      client?: string;
+      page?: string;
+      timeline?: { start?: string; end?: string; grain?: string; semrushSnapshot?: 'historical' | 'current' };
     };
 
     if (!prompt || prompt.trim().length < 3) {
       return NextResponse.json({ error: 'Ask a question first.' }, { status: 400 });
+    }
+
+    const selectedSources = [...new Set((sources ?? ['GSC']).filter(source => source === 'GSC' || source === 'Semrush'))];
+    if (!selectedSources.length) return NextResponse.json({ error: 'Select GSC, Semrush, or both before asking for a report.' }, { status: 400 });
+    if (client && client !== 'Fortinet') return NextResponse.json({ error: `No live connector is configured for ${client}.` }, { status: 422 });
+    if (selectedSources.includes('Semrush')) {
+      const context = await loadSemrushAiContext(timeline?.semrushSnapshot === 'current' ? 'current' : 'historical');
+      if (!context) return NextResponse.json({ error: 'No validated Semrush snapshot is available for this request.' }, { status: 422 });
+      const range = timeline?.start && timeline?.end ? { from: timeline.start, to: timeline.end } : { from: `${new Date(Date.now() - 33 * 86400000).toISOString().slice(0, 10)}`, to: new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10) };
+      const gsc = selectedSources.includes('GSC') ? await getLiveGscReport(range) : undefined;
+      const deck = await buildSemrushDeck(prompt, context, selectedSources.length > 1, gsc ? { report: gsc, previous: null } : undefined);
+      return NextResponse.json({ deck, sourceContext: { sources: selectedSources, client: client ?? 'Fortinet', page: page ?? 'unknown', reportingPeriod: context.snapshot.reportingPeriod, snapshotType: context.snapshot.snapshotType, coverage: context.snapshot.coverage } });
     }
 
     // Bounds for whichever granularity the question is most likely to use —

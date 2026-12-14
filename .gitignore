@@ -17,4 +17,6 @@ local-pg/
 exports/
 *.tsbuildinfo
 design_reference/
+data/fortinet/semrush/
+data/imports/semrush/
 

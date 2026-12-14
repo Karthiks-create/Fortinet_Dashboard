@@ -177,10 +177,10 @@ export function backlinkHistoryToMetrics(table: SemrushTable): MetricRow[] {
 /**
  * How many monthly rows to ask for: everything since the last stored month,
  * plus that month again (Semrush revises the current month as it fills in).
- * First run backfills SEMRUSH_BACKFILL_MONTHS (default 24).
+ * Snapshot retrieval is now handled by scripts/semrush-snapshot.ts.
  */
 export async function rowsToFetch(metricKey: string): Promise<number> {
-  const backfill = Math.max(2, Number(process.env.SEMRUSH_BACKFILL_MONTHS ?? 24));
+  const backfill = Math.max(2, Number((process.env.SEMRUSH_SNAPSHOT_MONTHS ?? '2026-10,2026-11').split(',').length));
   // Database-backed incremental history was removed for this demonstration.
   // Callers must explicitly request a bounded snapshot and own session caching.
   void metricKey;

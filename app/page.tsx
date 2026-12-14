@@ -1,7 +1,7 @@
-import { Studio } from '@/components/Studio';
+import ApprovedDashboard from '@/components/approved/ApprovedDashboard';
 
 export const dynamic = 'force-dynamic';
 
 export default function Page() {
-  return <Studio />;
+  return <ApprovedDashboard />;
 }

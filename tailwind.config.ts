@@ -4,9 +4,11 @@ const config: Config = {
   content: ['./app/**/*.{ts,tsx}', './components/**/*.{ts,tsx}'],
   theme: {
     extend: {
+      boxShadow: { panel: '0 2px 5px #18393006, 0 7px 18px #18393004' },
       colors: {
-        ink: '#0d342d',
-        muted: '#5a6c82',
+        linen: '#f2f2e9', edge: '#e5e9e3', mint: '#20cbb9', pine: '#123b31',
+        ink: '#102b22',
+        muted: '#566578',
         line: '#dfe6df',
         canvas: '#f4f2ee',
         accent: '#0c4439',
@@ -15,7 +17,8 @@ const config: Config = {
         warn: '#c87b1e',
       },
       fontFamily: {
-        sans: ['ui-sans-serif', 'system-ui', '-apple-system', 'Segoe UI', 'Roboto', 'sans-serif'],
+        display: ['Manrope', 'sans-serif'],
+        sans: ['Inter', 'ui-sans-serif', 'system-ui', 'sans-serif'],
         mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'monospace'],
       },
     },

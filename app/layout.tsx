@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import './globals.css';
+import './approved.css';
 
 export const metadata: Metadata = {
   title: 'Fortinet SEO & Marketing Intelligence',

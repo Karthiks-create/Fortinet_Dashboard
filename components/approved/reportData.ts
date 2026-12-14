@@ -1,0 +1,68 @@
+import { Eye, MousePointer2, Percent, Search, Target } from 'lucide-react'
+
+export const grains = ['Daily', 'Weekly', 'Monthly'] as const
+export type Grain = typeof grains[number]
+export type SampleCategory = 'Keywords' | 'Traffic' | 'Search Metrics'
+type Range = { start: string; end: string }
+export type Filters = Range & { grain: Grain; semrushSnapshot?: 'historical' | 'current' }
+export type Metric = { id: string; label: string; color: string; tint: string; icon: typeof Eye; unit: 'count' | 'percent' | 'rank'; lower?: boolean }
+export type Entry = { date: string; values: number[] }
+export type ReportRow = { name: string; url: string; values: number[] }
+export type Insight = { title: string; text: string }
+export type Band = { name: string; value: number; color: string }
+export type Report = {
+  kind: SampleCategory | 'LLM Visibility'; metrics: Metric[]; now: Entry[]; before: Entry[];
+  totals: number[]; previous: (number | null)[]; rows: ReportRow[]; keywordRows?: ReportRow[]; insights: Insight[];
+  supplementalTables?: Array<{ title: string; rows: ReportRow[]; metrics: Metric[] }>;
+  disclaimer: string; tableTitle: string; tableMetrics?: Metric[]; bands?: Band[];
+  rowLabel?: string; distributionTitle?: string; distributionDescription?: string; timelineTitle?: string;
+}
+
+const dayMs = 86_400_000
+export const toDate = (value: string) => new Date(`${value}T00:00:00Z`)
+const dateKey = (date: Date) => date.toISOString().slice(0, 10)
+export const today = () => {
+  const date = new Date()
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+const shift = (date: string, days: number) => dateKey(new Date(toDate(date).getTime() + days * dayMs))
+export const daysIn = ({ start, end }: Range) => Math.round((toDate(end).getTime() - toDate(start).getTime()) / dayMs) + 1
+export const lastDays = (days: number, end = today()): Range => ({ start: shift(end, 1 - days), end })
+export const previousCompleteMonth = (): Range => {
+  const now = new Date()
+  const end = new Date(Date.UTC(now.getFullYear(), now.getMonth(), 0))
+  const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), 1))
+  return { start: dateKey(start), end: dateKey(end) }
+}
+export const shortDate = (date: string) => toDate(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+export const longDate = (date: string) => toDate(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+export const rangeLabel = (range: Range) => `${range.start.slice(0, 4) === range.end.slice(0, 4) ? shortDate(range.start) : longDate(range.start)} – ${longDate(range.end)}`
+export const number = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 })
+export const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 })
+export const display = (value: number | null | undefined, metric: Metric | undefined, abbreviated = false) => !metric || value === null || value === undefined || !Number.isFinite(value) ? '—' : metric.unit === 'count'
+  ? (abbreviated && value >= 1000 ? compact.format(value) : number.format(value))
+  : `${value.toFixed(metric.unit === 'percent' ? 2 : 1)}${metric.unit === 'percent' ? '%' : ''}`
+const colors = ['#e52b25', '#078887', '#a0640b', '#7953bd', '#247950']
+const metric = (id: string, label: string, index: number, unit: Metric['unit'] = 'count', lower = false): Metric => ({
+  id, label, unit, lower, color: colors[index],
+  tint: ['#fff0ef', '#e6f8f6', '#fff4dd', '#f2edfc', '#e7f6ed'][index],
+  icon: [MousePointer2, Eye, Percent, Target, Search][index],
+})
+export const searchMetrics = [metric('clicks', 'Clicks', 0), metric('impressions', 'Impressions', 1), metric('ctr', 'CTR', 2, 'percent'), metric('average-position', 'Average Position', 3, 'rank', true)]
+export function summarize(entries: Entry[], kind: Report['kind'], metrics: Metric[]) {
+  if (kind === 'Keywords') return entries.at(-1)?.values ?? metrics.map(() => 0)
+  return metrics.map((m, i) => {
+    if (!entries.length) return 0
+    if (kind === 'Search Metrics' && (i === 2 || i === 3)) {
+      const impressions = entries.reduce((sum, row) => sum + row.values[1], 0)
+      const numerator = entries.reduce((sum, row) => sum + (i === 2 ? row.values[0] : row.values[3] * row.values[1]), 0)
+      return impressions ? numerator / impressions * (i === 2 ? 100 : 1) : 0
+    }
+    const sum = entries.reduce((s, e) => s + e.values[i], 0)
+    return m.unit !== 'count' ? sum / entries.length : sum
+  })
+}
+
+
+export type LlmTab = 'Google AIO' | 'Google AIO – Competitions' | 'Bing AI Citations' | 'LLM Traffic';
+export const llmReports: Record<string, {all:string; description:string; filterLabel:string; segments:string[]}> = {};

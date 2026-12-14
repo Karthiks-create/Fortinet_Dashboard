@@ -15,7 +15,22 @@ npm run dev
 
 Open `http://localhost:3000`.
 
-Required GSC variables are `GSC_SITE_URL`, `GOOGLE_SERVICE_ACCOUNT_EMAIL`, and `GOOGLE_PRIVATE_KEY`. Gemini uses `GEMINI_API_KEY` and optional `GEMINI_MODEL`. Semrush is optional and paid; do not run a Semrush request without approval. The dashboard uses finalized GSC data with a three-day reporting lag.
+Required GSC variables are `GSC_SITE_URL`, `GOOGLE_SERVICE_ACCOUNT_EMAIL`, and `GOOGLE_PRIVATE_KEY`. AI uses Gemini first and falls back to Groq when configured. Semrush is manual snapshot retrieval only; it is never called by dashboard startup, filtering, chart changes or exports. Run `npm run semrush:plan` before any paid retrieval and use `npm run semrush:fetch -- --confirm` only after reviewing the plan.
+
+## Manual Semrush imports
+
+Place confidential `.csv`, `.xlsx` or `.xls` exports in `data/imports/semrush/`. The importer supports monthly historical trend exports with columns such as `Date`, `Organic Keywords`, `Organic Traffic`, `Organic Traffic Cost` and `Semrush Rank`, plus individual keyword exports with `Keyword`, `Position`, `Date`, `Domain` and `Database`. Individual keyword positions produce ranking distributions and average position; aggregate trend exports remain clearly marked as limited and do not receive fabricated distributions.
+
+```powershell
+npm run semrush:import -- --dry-run
+npm run semrush:import
+# Or import one file from another location:
+npm run semrush:import -- --file="C:\path\to\semrush-export.xlsx"
+```
+
+Validated snapshots are written to `data/fortinet/semrush/` and consumed by the Semrush source selector and report views. Imported files and snapshots are excluded from Git. `npm run test:semrush-import` runs synthetic in-memory importer checks and never displays client data.
+
+For the separately authorized current Semrush retrieval plan, review the `domain_rank` schema first, then run exactly one current-row request with `npm run semrush:fetch-current -- --confirm`. It costs 10 API units and writes a validated limited snapshot; it is never called by normal dashboard interactions.
 
 ## Vercel
 
