@@ -20,19 +20,19 @@ export const reportNavigation: readonly ReportGroup[] = [
   {
     id: 'keywords', label: 'Keywords', icon: Search,
     pages: [
-      { id: 'overall-keywords', title: 'Overall Keywords', sources: ['Semrush', 'Bing'], defaultSource: 'Semrush', view: 'keywords' },
+      { id: 'overall-keywords', title: 'Overall Keywords', sources: ['GSC', 'Semrush'], defaultSource: 'GSC', view: 'keywords' },
       { id: 'primary-keywords', title: 'Primary Keywords', sources: ['Semrush'], defaultSource: 'Semrush', view: 'coming-soon' },
       { id: 'cyberglossary-keywords', title: 'Cyberglossary Keywords', sources: ['Semrush'], defaultSource: 'Semrush', view: 'coming-soon' },
       { id: 'cyberglossary-primary', title: 'Cyberglossary (Primary)', sources: ['Semrush'], defaultSource: 'Semrush', view: 'coming-soon' },
       { id: 'cyberglossary-category', title: 'Cyberglossary (Category)', sources: ['Semrush'], defaultSource: 'Semrush', view: 'coming-soon' },
-      { id: 'keyword-ranking-insights', title: 'Keyword Ranking Insights', sources: ['Semrush'], defaultSource: 'Semrush', view: 'keywords' },
+      { id: 'keyword-ranking-insights', title: 'Keyword Ranking Insights', sources: ['GSC', 'Semrush'], defaultSource: 'GSC', view: 'keywords' },
       { id: 'articles-primary', title: 'Articles (Primary)', sources: ['Semrush'], defaultSource: 'Semrush', view: 'coming-soon' },
     ],
   },
   {
     id: 'traffic', label: 'Traffic', icon: ChartNoAxesCombined,
     pages: [
-      { id: 'organic-traffic', title: 'Organic Traffic', sources: ['Semrush'], defaultSource: 'Semrush', view: 'traffic', channel: 'organic' },
+      { id: 'organic-traffic', title: 'Organic Traffic', sources: ['GSC', 'Semrush'], defaultSource: 'GSC', view: 'traffic', channel: 'organic' },
       { id: 'direct-traffic', title: 'Direct Traffic', sources: ['GA4'], defaultSource: 'GA4', view: 'traffic', channel: 'direct' },
       { id: 'search-metrics', title: 'Search Metrics', sources: ['GSC', 'Bing'], defaultSource: 'GSC', view: 'gsc' },
     ],

@@ -15,7 +15,7 @@ import {
 import {
   daysIn, display, grains, lastDays, llmReports, longDate, number, compact, previousCompleteMonth,
   rangeLabel,  shortDate, summarize, today, toDate,
-  type Band, type Entry, type Filters, type Grain, type Insight, type Metric,
+  type Band, type Entry, type Filters, type Grain, type Insight, type Metric, type TimelineBand, type KeywordChangeSummary,
   type Report, type SampleCategory,
 } from './reportData'
 import { reportNavigation, reportPages, type ReportGroup, type ReportPage, type Source } from './reportNavigation'
@@ -132,10 +132,10 @@ function ReportNavigation({ group, pageId, onSelect }: { group: ReportGroup; pag
   </div>
 }
 
-function Select<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: readonly T[]; onChange: (v: T) => void }) {
+function Select<T extends string>({ label, value, options, onChange, disabledOptions = [] }: { label: string; value: T; options: readonly T[]; onChange: (v: T) => void; disabledOptions?: readonly T[] }) {
   return <div className="relative min-w-0">
-    <select aria-label={label} className="min-h-9 w-full appearance-none rounded-lg border border-[#dce4dc] bg-white px-2.5 pr-7 text-[13px] font-semibold text-ink hover:border-[#9eb9ad]" value={value} onChange={e => onChange(e.target.value as T)}>
-      {options.map(v => <option key={v}>{v}</option>)}
+    <select aria-label={label} className="min-h-9 w-full appearance-none rounded-lg border border-[#dce4dc] bg-white px-2.5 pr-7 text-[13px] font-semibold text-ink [color-scheme:light] hover:border-[#9eb9ad] focus:border-[#176655] focus:outline-none focus:ring-2 focus:ring-[#b9d9cf]" value={value} onChange={e => onChange(e.target.value as T)}>
+      {options.map(v => <option key={v} disabled={disabledOptions.includes(v)}>{v}</option>)}
     </select>
     <ChevronDown size={14} aria-hidden="true" className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-muted" />
   </div>
@@ -321,10 +321,12 @@ type TimelineBucket = { date: string; current: number[]; prior: number[] }
 function aggregateReport(report: Report, grain: Grain): TimelineBucket[] {
   const groups: { current: Entry[]; prior: Entry[] }[] = []
   report.now.forEach((row, index) => {
-    const key = grain === 'Monthly' ? row.date.slice(0, 7) : grain === 'Weekly' ? String(Math.floor(index / 7)) : row.date
+    const month = Number(row.date.slice(5, 7));
+    const key = grain === 'Yearly' ? row.date.slice(0, 4) : grain === 'Quarterly' ? `${row.date.slice(0, 4)}-Q${Math.ceil(month / 3)}` : grain === 'Monthly' ? row.date.slice(0, 7) : grain === 'Weekly' ? String(Math.floor(index / 7)) : row.date
     const previous = groups.at(-1)
     const previousDate = previous?.current[0]?.date
-    const previousKey = previousDate ? (grain === 'Monthly' ? previousDate.slice(0, 7) : grain === 'Weekly' ? String(groups.length - 1) : previousDate) : null
+    const previousMonth = previousDate ? Number(previousDate.slice(5, 7)) : 0;
+    const previousKey = previousDate ? grain === 'Yearly' ? previousDate.slice(0, 4) : grain === 'Quarterly' ? `${previousDate.slice(0, 4)}-Q${Math.ceil(previousMonth / 3)}` : grain === 'Monthly' ? previousDate.slice(0, 7) : grain === 'Weekly' ? String(groups.length - 1) : previousDate : null
     if (!previous || key !== previousKey) groups.push({ current: [], prior: [] })
     groups.at(-1)?.current.push(row)
     if (report.before[index]) groups.at(-1)?.prior.push(report.before[index])
@@ -338,6 +340,8 @@ function aggregateReport(report: Report, grain: Grain): TimelineBucket[] {
 
 function periodLabel(value: string, grain: Grain) {
   if (value === 'latest') return 'Latest snapshot'
+  if (grain === 'Yearly') return value.slice(0, 4)
+  if (grain === 'Quarterly') return `${value.slice(0, 4)} Q${Math.ceil(Number(value.slice(5, 7)) / 3)}`
   if (grain === 'Monthly') return toDate(value).toLocaleDateString('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' })
   return grain === 'Weekly' ? `Week of ${longDate(value)}` : longDate(value)
 }
@@ -416,11 +420,17 @@ function PerformanceTable({ rows, metrics, selected, filters, fileName }: { rows
 }
 
 function KeywordRecords({ rows, metrics }: { rows: NonNullable<Report['keywordRows']>; metrics: NonNullable<Report['tableMetrics']> }) {
+  const [page, setPage] = useState(0)
+  const pageSize = 25
+  const pages = Math.max(1, Math.ceil(rows.length / pageSize))
+  const visible = rows.slice(page * pageSize, (page + 1) * pageSize)
+  useEffect(() => setPage(0), [rows])
   return <section className={`${card} mt-3 p-3`} aria-label="Retrieved keyword records">
-    <div className="flex flex-wrap items-baseline justify-between gap-2"><h2 className="font-display text-[17px] font-extrabold tracking-tight">Keyword Ranking Insights</h2><span className="text-[12px] font-semibold text-muted">{rows.length} retrieved keyword records - limited coverage</span></div>
+    <div className="flex flex-wrap items-baseline justify-between gap-2"><h2 className="font-display text-[17px] font-extrabold tracking-tight">Keyword Ranking Insights</h2><span className="text-[12px] font-semibold text-muted">{rows.length ? `${page * pageSize + 1}–${Math.min((page + 1) * pageSize, rows.length)} of ${rows.length}` : '0'} retrieved keyword records · limited coverage</span></div>
     <div className="mt-2 overflow-x-auto rounded-xl border border-edge">
-      <table className="w-full min-w-[760px] text-[13px]"><thead className="bg-[#f4f7f3]"><tr><th className="px-3 py-2 text-left">Keyword</th><th className="px-3 py-2 text-right">{metrics[0]?.label ?? 'Position'}</th><th className="px-3 py-2 text-right">{metrics[1]?.label ?? 'Search Volume'}</th><th className="px-3 py-2 text-right">{metrics[2]?.label ?? 'Estimated Traffic'}</th><th className="px-3 py-2 text-left">URL</th></tr></thead><tbody>{rows.map(row => <tr key={`${row.name}-${row.url}`} className="border-t border-edge"><th scope="row" className="max-w-[250px] px-3 py-2 text-left font-semibold">{row.name}</th>{row.values.map((value, index) => <td key={index} className="px-3 py-2 text-right tabular-nums">{display(value, metrics[index])}</td>)}<td className="max-w-[360px] truncate px-3 py-2 text-left text-muted" title={row.url}>{row.url || 'Unavailable'}</td></tr>)}</tbody></table>
+      <table className="w-full min-w-[760px] text-[13px]"><thead className="bg-[#f4f7f3]"><tr><th className="px-3 py-2 text-left">Keyword</th><th className="px-3 py-2 text-right">{metrics[0]?.label ?? 'Position'}</th><th className="px-3 py-2 text-right">{metrics[1]?.label ?? 'Search Volume'}</th><th className="px-3 py-2 text-right">{metrics[2]?.label ?? 'Estimated Traffic'}</th><th className="px-3 py-2 text-left">Primary ranking URL</th></tr></thead><tbody>{visible.map(row => <tr key={`${row.name}-${row.url}`} className="border-t border-edge"><th scope="row" className="max-w-[250px] px-3 py-2 text-left font-semibold">{row.name}</th>{row.values.map((value, index) => <td key={index} className="px-3 py-2 text-right tabular-nums">{display(value, metrics[index])}</td>)}<td className="max-w-[360px] truncate px-3 py-2 text-left text-muted" title={(row.urls ?? [row.url]).join('\n')}>{row.url || 'Unavailable'}{(row.urls?.length ?? 0) > 1 ? ` (+${row.urls!.length - 1} more)` : ''}</td></tr>)}</tbody></table>
     </div>
+    {pages > 1 && <div className="mt-2 flex items-center justify-end gap-2 text-[12px]"><span className="text-muted">Page {page + 1} of {pages}</span><button type="button" disabled={page === 0} onClick={() => setPage(value => value - 1)} className={`${light} min-h-9 px-3 disabled:opacity-45`}>Previous</button><button type="button" disabled={page + 1 === pages} onClick={() => setPage(value => value + 1)} className={`${light} min-h-9 px-3 disabled:opacity-45`}>Next</button></div>}
   </section>
 }
 
@@ -444,7 +454,10 @@ function Timeline({ report, filters, onFilters, type, onType, extraControl, comp
   const overall = index === null || index < 0
   const normalized = overall && report.kind === 'Search Metrics'
   const currentSnapshot = report.timelineTitle === 'Latest Semrush Snapshot'
-  const granularityOptions = report.kind === 'Keywords' ? (['Monthly'] as const) : grains
+  const isGsc = report.disclaimer.startsWith('Google Search Console')
+  const days = daysIn(filters)
+  const disabledGrains = isGsc ? grains.filter(grain => grain === 'Daily' ? days > 31 : grain === 'Weekly' ? days > 182 : grain === 'Monthly' ? days > 730 : grain === 'Quarterly' ? days > 1460 : days > 1825) : grains.filter(grain => grain !== 'Monthly')
+  const granularityOptions = isGsc ? grains : (['Monthly'] as const)
   const choices = report.kind === 'Traffic' ? [1, 2].filter(i => i < report.metrics.length) : report.metrics.map((_, i) => i)
   const defaultKeywordIds = (report.metrics.length > 4 ? report.metrics.slice(3, 5) : report.metrics).map(metric => metric.id)
   const selected = index !== null && index >= 0 ? [index] : report.kind === 'Keywords' ? defaultKeywordIds.map(id => metricIds.indexOf(id)).filter(i => i >= 0) : choices
@@ -453,12 +466,12 @@ function Timeline({ report, filters, onFilters, type, onType, extraControl, comp
   const points = useMemo(() => aggregateReport(report, filters.grain), [report, filters.grain])
   const subtitle = normalized ? `${filters.grain} normalized trend · First interval = 100 for each metric. Hover for actual values.` :
     report.kind === 'Traffic' ? `${filters.grain} website sessions · Sample data` : report.kind === 'Keywords' ? `${filters.grain} ranking snapshots · End of each interval` : `${filters.grain} trend${index === null || !report.metrics[index] ? ' · Sample data' : ` · ${report.metrics[index].label}`}`
-  const displayedSubtitle = currentSnapshot ? 'Latest snapshot only - No historical trend supplied' : subtitle
+  const displayedSubtitle = currentSnapshot ? 'Latest snapshot only - No historical trend supplied' : `${subtitle}${isGsc && disabledGrains.length ? ' · Longer intervals are enabled only when the selected range is sufficient.' : !isGsc ? ' · Stored snapshot intervals only.' : ''}`
   const metricButton = 'flex min-h-9 items-center gap-1.5 rounded-lg border border-edge px-2.5 text-[13px] font-semibold text-muted hover:bg-[#f7faf7] aria-pressed:border-[#b9d9cf] aria-pressed:bg-[#eef8f4] aria-pressed:text-[#145848]'
   return <section className={`${card} p-3`}>
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div><h2 className="font-display text-[17px] font-extrabold tracking-tight">{report.timelineTitle ?? (report.kind === 'Keywords' ? 'Keyword Performance Timeline' : 'Performance Timeline')}</h2><p className="text-[12px] text-muted">{displayedSubtitle}</p></div>
-      <div className="flex flex-wrap gap-2">{currentSnapshot ? <span className="inline-flex min-h-9 items-center rounded-lg border border-edge bg-[#f7faf7] px-2.5 text-[13px] font-semibold text-muted">Latest Snapshot</span> : <Select label="Reporting granularity" value={report.kind === 'Keywords' ? 'Monthly' : filters.grain} options={granularityOptions} onChange={grain => onFilters({ ...filters, grain })} />}<Select label="Performance view" value={type} options={charts} onChange={onType} />{extraControl}</div>
+      <div className="flex flex-wrap gap-2">{currentSnapshot ? <span className="inline-flex min-h-9 items-center rounded-lg border border-edge bg-[#f7faf7] px-2.5 text-[13px] font-semibold text-muted">Latest Snapshot</span> : <Select label="Reporting granularity" value={filters.grain} options={granularityOptions} disabledOptions={disabledGrains} onChange={grain => onFilters({ ...filters, grain })} />}<Select label="Performance view" value={type} options={charts} onChange={onType} />{extraControl}</div>
     </div>
     <div className="my-2 flex flex-wrap gap-1.5" role="group" aria-label="Timeline metric">
       <button type="button" onClick={() => choose(null)} aria-pressed={overall} className={metricButton}><LayoutGrid size={15} />{report.kind === 'LLM Visibility' ? 'All metrics' : 'Overall'}</button>
@@ -489,7 +502,7 @@ function MetricTimeline({ metrics, selected, points, grain, type, normalized, sh
   if (!activeSelected.length) return <div className="mt-2 rounded-lg border border-edge px-4 py-10 text-center text-muted">No compatible metrics are available for this report.</div>
   const m = metrics[activeSelected[0]]
   const axis = (v: number) => normalized ? String(Math.round(v)) : m.unit === 'count' ? compact.format(v) : m.unit === 'percent' ? `${Number(v.toFixed(1))}%` : String(Number(v.toFixed(1)))
-  const tickDate = (v: string) => v === 'latest' ? 'Latest' : grain === 'Monthly' ? toDate(v).toLocaleDateString('en-US', { month: 'short', year: '2-digit', timeZone: 'UTC' }) : shortDate(v)
+  const tickDate = (v: string) => v === 'latest' ? 'Latest' : grain === 'Yearly' ? v.slice(0, 4) : grain === 'Quarterly' ? `${v.slice(0, 4)} Q${Math.ceil(Number(v.slice(5, 7)) / 3)}` : grain === 'Monthly' ? toDate(v).toLocaleDateString('en-US', { month: 'short', year: '2-digit', timeZone: 'UTC' }) : shortDate(v)
   const Chart = type === 'Bar Chart' ? BarChart : type === 'Line Chart' ? LineChart : AreaChart
   const rows = points.map(p => ({
     ...p, prev: p.prior[activeSelected[0]],
@@ -507,7 +520,7 @@ function MetricTimeline({ metrics, selected, points, grain, type, normalized, sh
           <XAxis dataKey="date" tickFormatter={tickDate} minTickGap={24} tickMargin={9} tick={{ fill: '#566578', fontSize: 12 }} axisLine={false} tickLine={false} padding={{ left: 4, right: 9 }} />
           <YAxis width={normalized ? 70 : 49} tickFormatter={axis} tick={{ fill: '#566578', fontSize: 12 }} axisLine={false} tickLine={false} tickCount={5} domain={normalized && type !== 'Bar Chart' ? ['auto', 'auto'] : [0, 'auto']} label={normalized ? { value: 'Index (100 = baseline)', angle: -90, position: 'insideLeft', offset: 8, fill: '#566578', fontSize: 12, style: { textAnchor: 'middle' } } : undefined} />
           {normalized && <ReferenceLine y={100} stroke="#7a8d83" strokeDasharray="4 4" />}
-          <Tooltip labelFormatter={v => String(v) === 'latest' ? 'Latest snapshot' : grain === 'Monthly' ? tickDate(String(v)) : longDate(String(v))}
+          <Tooltip labelFormatter={v => String(v) === 'latest' || grain === 'Yearly' || grain === 'Quarterly' || grain === 'Monthly' ? tickDate(String(v)) : longDate(String(v))}
             formatter={(value, name, item) => {
               const s = series.find(entry => entry.key === item.dataKey)
               const actual = normalized && s ? item.payload?.current?.[s.index] : value
@@ -526,7 +539,7 @@ function MetricTimeline({ metrics, selected, points, grain, type, normalized, sh
 
 function Distribution({ report }: { report: Report }) {
   const keywords = report.kind === 'Keywords'
-  const [type, setType] = useState<'Bar chart' | 'Doughnut chart' | 'Pie chart'>(keywords ? 'Bar chart' : 'Doughnut chart')
+  const [type, setType] = useState<'Horizontal Bar Chart' | 'Vertical Bar Chart' | 'Doughnut Chart' | 'Pie Chart'>(keywords ? 'Horizontal Bar Chart' : 'Doughnut Chart')
   const traffic = report.kind === 'Traffic'
   const groups = [report.rows.slice(0, 1), report.rows.slice(1, 3), report.rows.slice(3, 5), report.rows.slice(5)]
   const values: Band[] = report.bands ?? ['Top result', 'Results 2–3', 'Results 4–5', 'Results 6–8'].map((name, i) => ({
@@ -537,16 +550,40 @@ function Distribution({ report }: { report: Report }) {
     <div className="flex flex-wrap items-start justify-between gap-2">
       <div><h2 className="font-display text-[17px] font-extrabold tracking-tight">{report.distributionTitle ?? (keywords ? 'Where Fortinet Ranks on Google' : traffic ? 'Session Distribution' : 'Performance Distribution')}</h2>
       <p className="mt-0.5 text-[12px] text-muted">{report.distributionDescription ?? (keywords ? 'Ranking distribution at the end of the selected period · Positions 1–100' : traffic ? 'Sample sessions by channel' : 'Click share across the eight featured queries')}</p></div>
-      <Select label="Distribution chart type" value={type} options={keywords ? ['Bar chart'] : ['Doughnut chart', 'Pie chart']} onChange={setType} />
+      <Select label="Distribution chart type" value={type} options={['Horizontal Bar Chart', 'Vertical Bar Chart', 'Doughnut Chart', 'Pie Chart']} onChange={setType} />
     </div>
     <div className={`mt-2 grid items-center gap-4 min-[500px]:grid-cols-[minmax(145px,.8fr)_1fr] ${keywords ? 'lg:grid-cols-[minmax(195px,.65fr)_minmax(0,1fr)]' : ''}`}>
       <div className={`relative min-w-0 ${keywords ? 'h-48' : 'h-36'}`}>
         <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-          {type === 'Bar chart' ? <BarChart data={values} layout="vertical" margin={{ left: 12, right: 12 }}><CartesianGrid horizontal={false} stroke="#e6ebe6" strokeDasharray="4 4" /><XAxis type="number" tickFormatter={value => compact.format(Number(value))} tick={{ fill: '#566578', fontSize: 11 }} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" width={90} tick={{ fill: '#566578', fontSize: 10 }} axisLine={false} tickLine={false} /><Tooltip formatter={value => number.format(Number(value))} /><Bar dataKey="value" radius={[0, 3, 3, 0]} isAnimationActive={false}>{values.map(b => <Cell key={b.name} fill={b.color} />)}</Bar></BarChart> : <PieChart><Pie data={values} dataKey="value" nameKey="name" outerRadius="92%" innerRadius={type === 'Doughnut chart' ? '68%' : 0} paddingAngle={3} stroke="none" isAnimationActive={false}>{values.map(b => <Cell key={b.name} fill={b.color} />)}</Pie><Tooltip formatter={value => number.format(Number(value))} /></PieChart>}
+          {type === 'Horizontal Bar Chart' ? <BarChart data={values} layout="vertical" margin={{ left: 12, right: 12 }}><CartesianGrid horizontal={false} stroke="#e6ebe6" strokeDasharray="4 4" /><XAxis type="number" tickFormatter={value => compact.format(Number(value))} tick={{ fill: '#566578', fontSize: 11 }} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" width={90} tick={{ fill: '#566578', fontSize: 10 }} axisLine={false} tickLine={false} /><Tooltip formatter={(value, name) => [`${number.format(Number(value))} (${total ? (Number(value) / total * 100).toFixed(1) : '0.0'}%)`, name]} /><Bar dataKey="value" radius={[0, 3, 3, 0]} isAnimationActive={false}>{values.map(b => <Cell key={b.name} fill={b.color} />)}</Bar></BarChart> : type === 'Vertical Bar Chart' ? <BarChart data={values} margin={{ left: 0, right: 8 }}><CartesianGrid vertical={false} stroke="#e6ebe6" strokeDasharray="4 4" /><XAxis dataKey="name" tick={{ fill: '#566578', fontSize: 10 }} axisLine={false} tickLine={false} /><YAxis tickFormatter={value => compact.format(Number(value))} tick={{ fill: '#566578', fontSize: 11 }} axisLine={false} tickLine={false} /><Tooltip formatter={(value, name) => [`${number.format(Number(value))} (${total ? (Number(value) / total * 100).toFixed(1) : '0.0'}%)`, name]} /><Bar dataKey="value" radius={[3, 3, 0, 0]} isAnimationActive={false}>{values.map(b => <Cell key={b.name} fill={b.color} />)}</Bar></BarChart> : <PieChart><Pie data={values} dataKey="value" nameKey="name" outerRadius="92%" innerRadius={type === 'Doughnut Chart' ? '68%' : 0} paddingAngle={3} stroke="none" isAnimationActive={false}>{values.map(b => <Cell key={b.name} fill={b.color} />)}</Pie><Tooltip formatter={(value, name) => [`${number.format(Number(value))} (${total ? (Number(value) / total * 100).toFixed(1) : '0.0'}%)`, name]} /></PieChart>}
         </ResponsiveContainer>
-        {keywords && type === 'Doughnut chart' && <div className="pointer-events-none absolute inset-0 grid place-content-center text-center"><strong className="font-display text-[26px] leading-tight font-extrabold tabular-nums">{number.format(total)}</strong><span className="text-muted">Total keywords</span></div>}
+        {keywords && type === 'Doughnut Chart' && <div className="pointer-events-none absolute inset-0 grid place-content-center text-center"><strong className="font-display text-[26px] leading-tight font-extrabold tabular-nums">{number.format(total)}</strong><span className="text-muted">Total keywords</span></div>}
       </div>
       <div className="divide-y divide-edge">{values.map(({ name, value, color }) => <div key={name} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-3 py-1.5"><span className="flex items-center gap-2 text-muted"><span className="size-2.5 shrink-0 rounded-full" style={{ background: color }} />{name}</span><strong className="tabular-nums">{number.format(value)}</strong><span className="w-[52px] text-right text-muted tabular-nums">{(total ? value / total * 100 : 0).toFixed(1)}%</span></div>)}</div>
+    </div>
+  </section>
+}
+
+function RankingDistributionTimeline({ intervals, grain }: { intervals: TimelineBand[]; grain: Grain }) {
+  const names = intervals.flatMap(interval => interval.bands.map(band => band.name)).filter((name, index, all) => all.indexOf(name) === index)
+  const colors = new Map(intervals.flatMap(interval => interval.bands.map(band => [band.name, band.color] as const)))
+  const data = intervals.map(interval => Object.fromEntries([
+    ['date', interval.date],
+    ...names.map(name => [name, interval.bands.find(band => band.name === name)?.value ?? 0]),
+  ]))
+  return <section className={`${card} p-3.5`}>
+    <div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="font-display text-[17px] font-extrabold tracking-tight">Ranking Distribution Over Time</h2><p className="mt-0.5 text-[12px] text-muted">Mutually exclusive observed-position buckets per {intervals.length > 1 ? 'interval' : 'selected period'}; values are not cumulative.</p></div><span className="inline-flex min-h-9 items-center rounded-lg border border-edge bg-[#f7faf7] px-2.5 text-[13px] font-semibold text-muted">Stacked bars</span></div>
+    <div className="mt-2 h-[220px] w-full min-w-0"><ResponsiveContainer width="100%" height="100%" minWidth={0}><BarChart data={data} margin={{ top: 8, right: 13, bottom: 0, left: 0 }}><CartesianGrid vertical={false} stroke="#e6ebe6" strokeDasharray="4 4" /><XAxis dataKey="date" tickFormatter={value => periodLabel(String(value), grain)} tick={{ fill: '#566578', fontSize: 11 }} axisLine={false} tickLine={false} /><YAxis tickFormatter={value => compact.format(Number(value))} tick={{ fill: '#566578', fontSize: 11 }} axisLine={false} tickLine={false} /><Tooltip labelFormatter={value => periodLabel(String(value), grain)} formatter={(value, name, item) => { const total = names.reduce((sum, key) => sum + Number(item.payload?.[key] ?? 0), 0); return [`${number.format(Number(value))} (${total ? (Number(value) / total * 100).toFixed(1) : '0.0'}%)`, name] }} />{names.map(name => <Bar key={name} dataKey={name} stackId="ranking" fill={colors.get(name)} isAnimationActive={false} />)}</BarChart></ResponsiveContainer></div>
+  </section>
+}
+
+function KeywordMovement({ changes }: { changes: KeywordChangeSummary }) {
+  const signed = (value: number) => `${value > 0 ? '+' : ''}${number.format(value)}`
+  return <section className={`${card} p-3.5`} aria-label="Keyword ranking movement">
+    <div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="font-display text-[17px] font-extrabold tracking-tight">Keyword Ranking Movement</h2><p className="mt-0.5 text-[12px] text-muted">Observed query changes versus the comparable finalized period. Negative bars indicate declines or queries no longer observed.</p></div>{changes.limited && <span className="inline-flex min-h-9 items-center rounded-lg border border-[#eaddb7] bg-[#fff7e3] px-2.5 text-[12px] font-semibold text-[#765416]">Coverage limited</span>}</div>
+    <div className="mt-2 grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(230px,.45fr)]">
+      <div className="h-[220px] min-w-0"><ResponsiveContainer width="100%" height="100%" minWidth={0}><BarChart data={changes.categories} layout="vertical" margin={{ top: 8, right: 14, bottom: 0, left: 8 }}><CartesianGrid horizontal={false} stroke="#e6ebe6" strokeDasharray="4 4" /><XAxis type="number" tickFormatter={value => number.format(Math.abs(Number(value)))} tick={{ fill: '#566578', fontSize: 11 }} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" width={108} tick={{ fill: '#566578', fontSize: 11 }} axisLine={false} tickLine={false} /><ReferenceLine x={0} stroke="#82958b" /><Tooltip formatter={(value, name) => [`${Number(value) > 0 ? '+' : ''}${number.format(Number(value))}`, name]} /><Bar dataKey="value" radius={[0, 3, 3, 0]} isAnimationActive={false}>{changes.categories.map(category => <Cell key={category.name} fill={category.color} />)}</Bar></BarChart></ResponsiveContainer></div>
+      <div className="grid content-center gap-2 text-[13px]"><div className="flex items-center justify-between gap-3 border-b border-edge pb-1.5"><span className="text-muted">Net position change</span><strong className={changes.positionDelta >= 0 ? 'text-[#176655]' : 'text-[#a12620]'}>{signed(changes.positionDelta)} <span className="font-normal text-muted">(positive is better)</span></strong></div><div className="flex items-center justify-between gap-3 border-b border-edge pb-1.5"><span className="text-muted">Clicks change</span><strong>{signed(changes.clicksDelta)}</strong></div><div className="flex items-center justify-between gap-3"><span className="text-muted">Impressions change</span><strong>{signed(changes.impressionsDelta)}</strong></div></div>
     </div>
   </section>
 }
@@ -554,15 +591,20 @@ function Distribution({ report }: { report: Report }) {
 function DataTable({ report }: { report: Report }) {
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState({ key: 0, desc: report.kind !== 'Keywords' })
+  const [page, setPage] = useState(0)
+  const pageSize = 25
   const table = useMemo(() => report.rows.filter(row => `${row.name} ${row.url}`.toLowerCase().includes(query.trim().toLowerCase())).sort((a, b) => {
     const result = sort.key === -1 ? a.name.localeCompare(b.name) : a.values[sort.key] - b.values[sort.key]
     return sort.desc ? -result : result
   }), [report.rows, query, sort])
+  useEffect(() => setPage(0), [report.rows, query, sort])
+  const pages = Math.max(1, Math.ceil(table.length / pageSize))
+  const visibleRows = table.slice(page * pageSize, (page + 1) * pageSize)
   const metrics = report.tableMetrics ?? report.metrics
   const columns = [report.rowLabel ?? (report.kind === 'Keywords' ? 'Keyword / Ranking URL' : report.kind === 'Search Metrics' ? 'Search query' : 'Channel'), ...metrics.map(m => m.label.replace('Average ', 'Avg. '))]
   return <section className={`${card} p-3.5`}>
     <div className="flex flex-wrap items-center justify-between gap-3">
-      <div><h2 className="font-display text-[17px] font-extrabold tracking-tight">{report.tableTitle}</h2><p className="text-[12px] text-muted">{table.length} of {report.rows.length} sample results</p></div>
+      <div><h2 className="font-display text-[17px] font-extrabold tracking-tight">{report.tableTitle}</h2><p className="text-[12px] text-muted">{table.length ? `${page * pageSize + 1}–${Math.min((page + 1) * pageSize, table.length)} of ${table.length}` : '0'} results · KPI totals use all retrieved rows</p></div>
       <label className="relative max-w-full"><Search size={16} aria-hidden="true" className="absolute top-3.5 left-3 text-muted" /><input type="search" aria-label="Search table" placeholder="Search results…" className={`${field} w-48 max-w-full pl-9`} value={query} onChange={e => setQuery(e.target.value)} /></label>
     </div>
     <div className="mt-3 overflow-x-auto rounded-lg border border-edge" role="region" aria-label="Scrollable performance data" tabIndex={0}>
@@ -575,13 +617,14 @@ function DataTable({ report }: { report: Report }) {
             return <th key={name} scope="col" aria-sort={active ? sort.desc ? 'descending' : 'ascending' : 'none'} className={i === 0 ? 'text-left' : 'text-right'}><button className={`inline-flex min-h-9 items-center gap-1 px-3 text-left font-semibold ${active ? 'text-[#155f50]' : 'text-muted'}`} onClick={() => setSort({ key, desc: active ? !sort.desc : key !== -1 })}>{name}{active && <Icon size={13} aria-hidden="true" />}</button></th>
           })}</tr>
         </thead>
-        <tbody>{table.map(row => <tr key={row.name} className="border-t border-edge hover:bg-[#f8faf7]">
+        <tbody>{visibleRows.map(row => <tr key={row.name} className="border-t border-edge hover:bg-[#f8faf7]">
           <th scope="row" className="px-3 py-2.5 text-left font-semibold">{row.name}{report.kind === 'Keywords' && <span className="mt-0.5 block max-w-64 break-all font-normal text-muted">{row.url}</span>}</th>
           {row.values.map((v, i) => metrics[i] ? <td key={i} className="px-3 py-2.5 text-right whitespace-nowrap text-muted tabular-nums">{display(v, metrics[i])}</td> : null)}
         </tr>)}
         {!table.length && <tr><td colSpan={columns.length} className="px-3 py-8 text-center text-muted">No matching results. Try another search term.</td></tr>}</tbody>
       </table>
     </div>
+    {pages > 1 && <div className="flex items-center justify-end gap-2 text-[12px]"><span className="text-muted">Page {page + 1} of {pages}</span><button type="button" disabled={page === 0} onClick={() => setPage(value => value - 1)} className={`${light} min-h-9 px-3 disabled:opacity-45`}>Previous</button><button type="button" disabled={page + 1 === pages} onClick={() => setPage(value => value + 1)} className={`${light} min-h-9 px-3 disabled:opacity-45`}>Next</button></div>}
   </section>
 }
 
@@ -594,6 +637,8 @@ function ReportContents({ report, filters, onFilters, format, type, onType, extr
         {visibility.includes('Insights') && <Insights insights={report.insights} />}
         {visibility.includes('Charts') && (report.kind === 'Keywords' ? <Distribution report={report} /> : <div className={`${card} p-4 text-muted`}>Device distribution is unavailable from the current report API.</div>)}
       </div>}
+      {visibility.includes('Charts') && report.timelineBands && report.timelineBands.length > 0 && <RankingDistributionTimeline intervals={report.timelineBands} grain={filters.grain} />}
+      {visibility.includes('Charts') && report.keywordChanges && <KeywordMovement changes={report.keywordChanges} />}
       {visibility.includes('Tables') && <DataTable report={report} />}
       {visibility.includes('Tables') && report.supplementalTables?.length ? <SupplementalTables tables={report.supplementalTables} /> : null}
     </>}
@@ -671,7 +716,7 @@ function StandardReportPage({ page, group, client, filters, onApply, selectedSou
   const headingRef = useRef<HTMLHeadingElement>(null)
   const id = useId()
   useEffect(() => { headingRef.current?.focus() }, [])
-  const gsc = useLiveReport(filters, page.view === 'gsc' && activeSource === 'GSC')
+  const gsc = useLiveReport(filters, activeSource === 'GSC' && (page.view === 'gsc' || page.view === 'keywords' || page.view === 'traffic'), page.view === 'keywords' ? 'keywords' : page.view === 'traffic' ? 'traffic' : 'search')
   const semrush = useSemrushReport(filters, (page.view === 'keywords' || (page.view === 'traffic' && activeSource === 'Semrush')) && activeSource === 'Semrush', page.view === 'traffic' ? 'traffic' : 'keywords')
   const report = activeSource === 'Semrush' ? semrush.report : gsc.report
   const error = activeSource === 'Semrush' ? semrush.error : gsc.error

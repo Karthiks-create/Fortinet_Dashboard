@@ -26,7 +26,10 @@
     "test:semrush-import": "tsx scripts/test-semrush-import.ts",
     "test:semrush-budget": "tsx scripts/test-semrush-budget.ts",
     "test:ai-fallback": "tsx scripts/test-ai-fallback.ts",
-    "test:source-aware-ask": "tsx scripts/test-source-aware-ask.ts"
+    "test:source-aware-ask": "tsx scripts/test-source-aware-ask.ts",
+    "test:gsc-reporting": "tsx scripts/test-gsc-reporting.ts",
+    "test:gsc-timeline": "tsx scripts/test-gsc-timeline.ts",
+    "gsc:coverage": "tsx scripts/gsc-november-coverage.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.39.0",

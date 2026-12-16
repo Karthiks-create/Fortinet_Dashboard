@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 
 export type SemrushSnapshot = {
   client: 'fortinet'; domain: string; database: string;
@@ -14,14 +15,31 @@ export type SemrushSnapshot = {
 export const snapshotDirectory = path.join(process.cwd(), 'data', 'fortinet', 'semrush');
 
 function environmentSnapshots(): SemrushSnapshot[] {
-  const raw = process.env.SEMRUSH_SNAPSHOT_JSON?.trim();
+  const raw = process.env.SEMRUSH_SNAPSHOT_JSON_GZIP_B64?.trim()
+    ? gunzipSync(Buffer.from(process.env.SEMRUSH_SNAPSHOT_JSON_GZIP_B64.trim(), 'base64')).toString('utf8')
+    : process.env.SEMRUSH_SNAPSHOT_JSON?.trim();
   if (!raw) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
     const values = Array.isArray(parsed) ? parsed : Object.values(parsed as Record<string, unknown>);
     return values.map(validateSnapshot);
   } catch (error) {
-    throw new Error(`SEMRUSH_SNAPSHOT_JSON is invalid: ${error instanceof Error ? error.message : 'invalid JSON'}`);
+    return [];
+  }
+}
+
+export function environmentSnapshotIssue() {
+  const compressed = process.env.SEMRUSH_SNAPSHOT_JSON_GZIP_B64?.trim();
+  const raw = process.env.SEMRUSH_SNAPSHOT_JSON?.trim();
+  if (!compressed && !raw) return 'missing';
+  try {
+    const decoded = compressed ? gunzipSync(Buffer.from(compressed, 'base64')).toString('utf8') : raw!;
+    const parsed: unknown = JSON.parse(decoded);
+    const values = Array.isArray(parsed) ? parsed : Object.values(parsed as Record<string, unknown>);
+    values.map(validateSnapshot);
+    return null;
+  } catch {
+    return 'invalid';
   }
 }
 

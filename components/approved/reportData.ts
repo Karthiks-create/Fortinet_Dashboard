@@ -1,20 +1,25 @@
 import { Eye, MousePointer2, Percent, Search, Target } from 'lucide-react'
 
-export const grains = ['Daily', 'Weekly', 'Monthly'] as const
+export const grains = ['Daily', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'] as const
 export type Grain = typeof grains[number]
 export type SampleCategory = 'Keywords' | 'Traffic' | 'Search Metrics'
 type Range = { start: string; end: string }
 export type Filters = Range & { grain: Grain; semrushSnapshot?: 'historical' | 'current' }
 export type Metric = { id: string; label: string; color: string; tint: string; icon: typeof Eye; unit: 'count' | 'percent' | 'rank'; lower?: boolean }
 export type Entry = { date: string; values: number[] }
-export type ReportRow = { name: string; url: string; values: number[] }
+export type ReportRow = { name: string; url: string; urls?: string[]; values: number[] }
 export type Insight = { title: string; text: string }
 export type Band = { name: string; value: number; color: string }
+export type TimelineBand = { date: string; bands: Band[] }
+export type KeywordChange = { name: string; value: number; color: string }
+export type KeywordChangeSummary = { categories: KeywordChange[]; positionDelta: number; clicksDelta: number; impressionsDelta: number; limited: boolean }
 export type Report = {
   kind: SampleCategory | 'LLM Visibility'; metrics: Metric[]; now: Entry[]; before: Entry[];
   totals: number[]; previous: (number | null)[]; rows: ReportRow[]; keywordRows?: ReportRow[]; insights: Insight[];
   supplementalTables?: Array<{ title: string; rows: ReportRow[]; metrics: Metric[] }>;
   disclaimer: string; tableTitle: string; tableMetrics?: Metric[]; bands?: Band[];
+  timelineBands?: TimelineBand[];
+  keywordChanges?: KeywordChangeSummary;
   rowLabel?: string; distributionTitle?: string; distributionDescription?: string; timelineTitle?: string;
 }
 

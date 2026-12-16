@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
   [switch]$ConfirmProtection,
-  [switch]$ConfirmUpload
+  [switch]$ConfirmUpload,
+  [switch]$SnapshotOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,7 +29,7 @@ foreach ($line in Get-Content -LiteralPath $envPath) {
   }
 }
 
-$names = @(
+$allNames = @(
   'DEMO_SHARED_PASSWORD',
   'AUTH_SESSION_SECRET',
   'AUTH_SESSION_TTL_SECONDS',
@@ -39,7 +40,7 @@ $names = @(
   'SEMRUSH_MODE',
   'SEMRUSH_DOMAIN',
   'SEMRUSH_DATABASE',
-  'SEMRUSH_SNAPSHOT_JSON',
+  'SEMRUSH_SNAPSHOT_JSON_GZIP_B64',
   'AI_PRIMARY_PROVIDER',
   'AI_FALLBACK_PROVIDER',
   'AI_CLIENT_DATA_AUTHORIZED',
@@ -51,11 +52,12 @@ $names = @(
   'GROQ_MODEL',
   'AI_REQUEST_TIMEOUT_MS'
 )
+$names = if ($SnapshotOnly) { @('SEMRUSH_SNAPSHOT_JSON_GZIP_B64') } else { $allNames }
 
 $values = @{}
 foreach ($name in $names) {
-  $values[$name] = if ($name -eq 'SEMRUSH_SNAPSHOT_JSON') {
-    (Get-Content -LiteralPath $snapshotPath -Raw).Trim()
+  $values[$name] = if ($name -eq 'SEMRUSH_SNAPSHOT_JSON_GZIP_B64') {
+    (& node -e "const fs=require('node:fs'); const z=require('node:zlib'); process.stdout.write(z.gzipSync(fs.readFileSync(process.argv[1])).toString('base64'))" $snapshotPath).Trim()
   } elseif ($name -eq 'AUTH_SESSION_SECRET' -and [string]::IsNullOrWhiteSpace([string]$local[$name])) {
     (& node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('base64url'))").Trim()
   } elseif ($name -eq 'AUTH_SESSION_TTL_SECONDS' -and [string]::IsNullOrWhiteSpace([string]$local[$name])) {
@@ -66,7 +68,7 @@ foreach ($name in $names) {
   if ([string]::IsNullOrWhiteSpace($values[$name])) { throw "Required local value is missing: $name" }
 }
 
-if ($values['AI_CLIENT_DATA_AUTHORIZED'] -ne 'false') {
+if (-not $SnapshotOnly -and $values['AI_CLIENT_DATA_AUTHORIZED'] -ne 'false') {
   throw 'Refusing upload because AI_CLIENT_DATA_AUTHORIZED is not exactly false.'
 }
 

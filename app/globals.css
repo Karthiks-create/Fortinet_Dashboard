@@ -32,6 +32,20 @@ h4 {
   font-family: Manrope, Inter, ui-sans-serif, system-ui, sans-serif;
 }
 
+/* Keep native dropdown menus readable in the forced light dashboard theme. */
+select,
+select option {
+  color: #102b22;
+  background-color: #fff;
+  color-scheme: light;
+}
+
+select option:checked,
+select option:hover {
+  color: #102b22;
+  background-color: #e8f6f0;
+}
+
 @layer components {
   .card {
     @apply rounded-2xl border border-line bg-white;
