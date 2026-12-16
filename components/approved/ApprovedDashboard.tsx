@@ -1,5 +1,5 @@
 'use client';
-import { LiveAssistant, useLiveReport, useSemrushReport } from './liveBindings';
+import { LiveAssistant, useLiveReport, useSemrushReport, type SemrushLiveStatus } from './liveBindings';
 import { reconcileMetricSelection } from '@/lib/metric-selection';
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
@@ -166,6 +166,29 @@ function SourceSelector({ options, selected, onChange, multiple = false }: { opt
       </button>) : <p className="px-2 py-1.5 text-[13px] text-muted">No source assigned</p>}
     </div>
   </details>
+}
+
+function SemrushLiveControls({ live, loading, onRefresh }: { live: SemrushLiveStatus | null; loading: boolean; onRefresh: (report: 'domain_rank' | 'resource_organic') => Promise<void> }) {
+  const [report, setReport] = useState<'domain_rank' | 'resource_organic'>('domain_rank');
+  const [confirmed, setConfirmed] = useState(false);
+  const estimated = report === 'domain_rank' ? 10 : 50;
+  const authorized = Boolean(live?.enabled && live.authorized && live.ledgerStatus === 'enabled');
+  const lastRetrieved = live?.lastRetrievedAt ? new Date(live.lastRetrievedAt).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' }) : 'No live retrieval recorded';
+  return <section className={`${card} mt-2 p-3`} aria-label="Semrush live data controls">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div><h2 className="text-[13px] font-extrabold">Semrush live data</h2><p className="text-[12px] text-muted">Last Retrieved Data: {lastRetrieved} UTC · Live requests are manual and never run on page load.</p></div>
+      <span className={`rounded-full px-2 py-1 text-[11px] font-bold ${authorized ? 'bg-[#e7f6ed] text-[#1b6647]' : 'bg-[#fff7e3] text-[#765416]'}`}>{authorized ? 'Live retrieval enabled' : 'Live retrieval disabled'}</span>
+    </div>
+    <div className="mt-2 flex flex-wrap items-center gap-2">
+      <select aria-label="Semrush live request" value={report} onChange={event => { setReport(event.target.value as 'domain_rank' | 'resource_organic'); setConfirmed(false) }} className={`${field} min-h-9 text-[12px]`}>
+        <option value="domain_rank">Domain overview · 10 units</option>
+        <option value="resource_organic">Five keyword rows · 50 units</option>
+      </select>
+      <label className="inline-flex min-h-9 items-center gap-1.5 text-[12px] font-semibold text-muted"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} /> I confirm up to {estimated} API units</label>
+      <button type="button" disabled={!authorized || !confirmed || loading} onClick={() => { setConfirmed(false); void onRefresh(report) }} className={`${dark} min-h-9 px-3 text-[12px] disabled:opacity-50`}><RefreshCw size={13} /> Refresh Live Data</button>
+    </div>
+    <p className="mt-1 text-[11px] text-muted">{authorized ? 'Current data only. Verify provider consumption before authorizing the next request.' : 'Enable the server-side live flags and authorize the budget ledger before making a billable request.'}</p>
+  </section>
 }
 
 function VisibilitySelector({ selected, onChange }: { selected: VisibilityOption[]; onChange: (value: VisibilityOption[]) => void }) {
@@ -428,7 +451,7 @@ function KeywordRecords({ rows, metrics }: { rows: NonNullable<Report['keywordRo
   return <section className={`${card} mt-3 p-3`} aria-label="Retrieved keyword records">
     <div className="flex flex-wrap items-baseline justify-between gap-2"><h2 className="font-display text-[17px] font-extrabold tracking-tight">Keyword Ranking Insights</h2><span className="text-[12px] font-semibold text-muted">{rows.length ? `${page * pageSize + 1}–${Math.min((page + 1) * pageSize, rows.length)} of ${rows.length}` : '0'} retrieved keyword records · limited coverage</span></div>
     <div className="mt-2 overflow-x-auto rounded-xl border border-edge">
-      <table className="w-full min-w-[760px] text-[13px]"><thead className="bg-[#f4f7f3]"><tr><th className="px-3 py-2 text-left">Keyword</th><th className="px-3 py-2 text-right">{metrics[0]?.label ?? 'Position'}</th><th className="px-3 py-2 text-right">{metrics[1]?.label ?? 'Search Volume'}</th><th className="px-3 py-2 text-right">{metrics[2]?.label ?? 'Estimated Traffic'}</th><th className="px-3 py-2 text-left">Primary ranking URL</th></tr></thead><tbody>{visible.map(row => <tr key={`${row.name}-${row.url}`} className="border-t border-edge"><th scope="row" className="max-w-[250px] px-3 py-2 text-left font-semibold">{row.name}</th>{row.values.map((value, index) => <td key={index} className="px-3 py-2 text-right tabular-nums">{display(value, metrics[index])}</td>)}<td className="max-w-[360px] truncate px-3 py-2 text-left text-muted" title={(row.urls ?? [row.url]).join('\n')}>{row.url || 'Unavailable'}{(row.urls?.length ?? 0) > 1 ? ` (+${row.urls!.length - 1} more)` : ''}</td></tr>)}</tbody></table>
+      <table className="w-full min-w-[900px] text-[13px]"><thead className="bg-[#f4f7f3]"><tr><th className="px-3 py-2 text-left">Keyword</th><th className="px-3 py-2 text-left">Content type</th>{metrics.map(metric => <th key={metric.id} className="px-3 py-2 text-right">{metric.label}</th>)}<th className="px-3 py-2 text-left">Primary ranking URL</th></tr></thead><tbody>{visible.map(row => <tr key={`${row.name}-${row.url}`} className="border-t border-edge"><th scope="row" className="max-w-[250px] px-3 py-2 text-left font-semibold">{row.name}</th><td className="px-3 py-2 text-left text-muted">{row.category ?? 'Unclassified'}</td>{row.values.map((value, index) => <td key={index} className="px-3 py-2 text-right tabular-nums">{display(value, metrics[index])}</td>)}<td className="max-w-[360px] truncate px-3 py-2 text-left text-muted" title={(row.urls ?? [row.url]).join('\n')}>{row.url || 'Unavailable'}{(row.urls?.length ?? 0) > 1 ? ` (+${row.urls!.length - 1} more)` : ''}</td></tr>)}</tbody></table>
     </div>
     {pages > 1 && <div className="mt-2 flex items-center justify-end gap-2 text-[12px]"><span className="text-muted">Page {page + 1} of {pages}</span><button type="button" disabled={page === 0} onClick={() => setPage(value => value - 1)} className={`${light} min-h-9 px-3 disabled:opacity-45`}>Previous</button><button type="button" disabled={page + 1 === pages} onClick={() => setPage(value => value + 1)} className={`${light} min-h-9 px-3 disabled:opacity-45`}>Next</button></div>}
   </section>
@@ -734,6 +757,7 @@ function StandardReportPage({ page, group, client, filters, onApply, selectedSou
   return <>
     <section aria-labelledby={`${id}-title`}>
       <UnifiedToolbar page={page} report={report} filters={filters} onFilters={onApply} selectedSources={selectedSources} onSources={onSources} visibility={visibility} onVisibility={onVisibility} onAsk={onAsk} fileName={`${client.id}-${page.id}`} />
+      {activeSource === 'Semrush' && (page.view === 'keywords' || page.view === 'traffic') && <SemrushLiveControls live={semrush.live} loading={semrush.loading} onRefresh={semrush.refreshLive} />}
       <div className="my-2.5 flex flex-wrap items-end justify-between gap-2">
         <div className="min-w-0">
           <nav aria-label="Breadcrumb" className="mb-0.5 flex flex-wrap items-center gap-x-1.5 text-[12px] text-muted">

@@ -82,11 +82,43 @@ export function useLiveReport(filters:Filters, enabled:boolean, mode: 'keywords'
 }
 
 const semrushMetric = (id: string, label: string, color: string, lower = false, unit: 'count'|'percent'|'rank' = 'count') => ({ ...searchMetrics[0], id, label, color, tint: '#f4f0ff', lower, unit });
+function semrushValue(row: Record<string, unknown> | undefined, key: string) {
+  if (!row) return Number.NaN;
+  const value = key === 'organic_cost' ? row.organic_cost ?? row.organic_traffic_cost : row[key];
+  return Number(value);
+}
+function semrushContentCategory(url: string): 'Cyberglossary' | 'Articles' | undefined {
+  const path = url.toLowerCase();
+  if (path.includes('/resources/cyberglossary/')) return 'Cyberglossary';
+  if (path.includes('/resources/articles/')) return 'Articles';
+  return undefined;
+}
+export type SemrushLiveStatus = { enabled: boolean; authorized: boolean; ledgerStatus: 'stopped' | 'enabled'; confirmedConsumedUnits: number; authorizedAdditionalUnits: number; lastRetrievedAt: string | null; plan?: { estimatedMaxUnits: number; requests: Array<{ report: string; estimatedMaxUnits: number; limit: number }> } };
+type SemrushSnapshotResponse = {
+  message?: string;
+  periods: Array<{
+    snapshotType: 'historical' | 'current';
+    period: string | null;
+    reportingPeriod: string | null;
+    coverage: 'complete' | 'limited';
+    retrievedAt: string;
+    data?: Record<string, unknown>[];
+    datasets?: Array<{
+      report: string;
+      rows: Record<string, unknown>[];
+      reportingPeriod: string | null;
+      coverage: 'complete' | 'limited';
+      retrievedAt: string;
+    }>;
+  }>;
+  live?: SemrushLiveStatus;
+};
 export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keywords' | 'traffic' = 'keywords') {
   const [report, setReport] = useState<Report|null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [live, setLive] = useState<SemrushLiveStatus | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     if (!enabled) { setReport(null); setError(''); setLoading(false); return () => controller.abort(); }
@@ -94,8 +126,9 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
     fetch('/api/semrush/snapshot?data=1', { signal: controller.signal }).then(async response => {
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || 'Semrush snapshot request failed');
-      return body as { message?: string; periods: Array<{ snapshotType: 'historical'|'current'; period: string|null; reportingPeriod: string|null; coverage: 'complete'|'limited'; retrievedAt: string; data?: Record<string, unknown>[]; datasets?: Array<{ report: string; rows: Record<string, unknown>[]; reportingPeriod: string|null; coverage: 'complete'|'limited'; retrievedAt: string }> }> };
+      return body as SemrushSnapshotResponse;
     }).then(body => {
+      setLive(body.live ?? null);
       const current = body.periods.find(item => item.snapshotType === 'current' && item.data?.length);
       const available = body.periods.filter(item => item.snapshotType === 'historical' && item.data?.length && item.reportingPeriod && item.reportingPeriod >= filters.start.slice(0, 7) && item.reportingPeriod <= filters.end.slice(0, 7));
       const source = filters.semrushSnapshot === 'current'
@@ -114,7 +147,7 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
         ['avg_position', semrushMetric('average-position', 'Average Position', '#7953bd', true, 'rank')],
       ] as const;
       const supported = keys.filter(([key]) => source.some(item => {
-        const value = Number(item.data?.[0]?.[key]);
+        const value = semrushValue(item.data?.[0], key);
         return Number.isFinite(value);
       }));
       if (!supported.length) throw new Error('Imported Semrush files contain no supported numeric metrics.');
@@ -122,7 +155,7 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
       const entries = source.map(item => {
         const rawDate = String(item.data?.[0]?.date ?? '');
         const sourceDate = /^\d{8}$/.test(rawDate) ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}` : null;
-        return { date: sourceDate ?? (item.snapshotType === 'current' ? 'latest' : `${item.reportingPeriod}-01`), values: supported.map(([key]) => Number(item.data?.[0]?.[key] ?? 0)) };
+        return { date: sourceDate ?? (item.snapshotType === 'current' ? 'latest' : `${item.reportingPeriod}-01`), values: supported.map(([key]) => semrushValue(item.data?.[0], key) || 0) };
       });
       const isCurrent = isCurrentOnly;
       const latest = entries.at(-1)?.values ?? [];
@@ -136,12 +169,23 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
       const subdomainDataset = source.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'domain_organic_subdomains');
       const competitorDataset = source.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'domain_organic_organic');
       const keywordRows = mode === 'keywords' ? source.flatMap(item => (item.data ?? []).slice(1).filter(row => typeof row.keyword === 'string' && row.keyword.trim())) : [];
-      const keywordTableMetrics = keywordRows.length ? [semrushMetric('keyword-position', 'Position', '#7953bd', true, 'rank'), semrushMetric('keyword-volume', 'Search Volume', '#a0640b'), semrushMetric('keyword-traffic', 'Estimated Traffic', '#078887')] : undefined;
+      const keywordTableMetrics = keywordRows.length ? [
+        semrushMetric('keyword-position', 'Position', '#7953bd', true, 'rank'),
+        semrushMetric('keyword-volume', 'Search Volume', '#a0640b'),
+        semrushMetric('keyword-cpc', 'CPC', '#078887'),
+        semrushMetric('keyword-traffic', 'Traffic (%)', '#17796a', false, 'percent'),
+        semrushMetric('keyword-traffic-cost', 'Traffic Cost (%)', '#d39a2c', false, 'percent'),
+        semrushMetric('keyword-competition', 'Competition', '#64748b'),
+        semrushMetric('keyword-results', 'Number of Results', '#7953bd'),
+      ] : undefined;
       const trafficTableMetrics = coverageDataset?.rows.length ? [semrushMetric('page-keywords', 'Ranking Keywords', '#17796a'), semrushMetric('page-traffic', 'Estimated Traffic', '#078887'), semrushMetric('page-traffic-share', 'Traffic Share', '#a0640b', false, 'percent')] : undefined;
       const subdomainMetrics = subdomainDataset?.rows.length ? [semrushMetric('subdomain-keywords', 'Ranking Keywords', '#17796a'), semrushMetric('subdomain-traffic', 'Estimated Traffic', '#078887'), semrushMetric('subdomain-share', 'Traffic Share', '#a0640b', false, 'percent')] : undefined;
       const competitorMetrics = competitorDataset?.rows.length ? [semrushMetric('common-keywords', 'Common Keywords', '#17796a'), semrushMetric('competitor-keywords', 'Organic Keywords', '#7953bd'), semrushMetric('competitor-traffic', 'Estimated Traffic', '#078887')] : undefined;
       const tableRows = mode === 'keywords' && keywordRows.length
-        ? keywordRows.map(row => ({ name: String(row.keyword), url: String(row.url ?? ''), values: [Number(row.position ?? 0), Number(row.search_volume ?? row.volume ?? 0), Number(row.traffic ?? 0)] }))
+        ? keywordRows.map(row => {
+          const url = String(row.url ?? '');
+          return { name: String(row.keyword), url, category: semrushContentCategory(url), values: [Number(row.position ?? 0), Number(row.search_volume ?? row.volume ?? 0), Number(row.cpc ?? 0), Number(row.traffic ?? 0), Number(row.traffic_cost ?? 0), Number(row.competition ?? 0), Number(row.number_of_results ?? row.results ?? 0)] };
+        })
         : mode === 'traffic' && coverageDataset?.rows.length
           ? coverageDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown page'), url: String(row.url ?? ''), values: [Number(row.keywords_count ?? row.number_of_keywords ?? 0), Number(row.traffic ?? row.organic_traffic ?? 0), Number(row.traffic_share ?? 0)] }))
           : entries.map(entry => ({ name: isCurrent ? 'Latest snapshot' : entry.date.slice(0, 7), url: 'Stored Semrush snapshot', values: entry.values }));
@@ -166,7 +210,18 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
     }).catch(error => { if (!controller.signal.aborted) { setReport(null); setError(error instanceof Error ? error.message : 'Unable to load Semrush snapshot'); } }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [filters.start, filters.end, filters.semrushSnapshot, enabled, revision, mode]);
-  return { report, error, loading, refresh: () => setRevision(value => value + 1) };
+  async function refreshLive(report: 'domain_rank' | 'resource_organic') {
+    setLoading(true); setError('');
+    try {
+      const response = await fetch('/api/semrush/live', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ report, confirm: true }) });
+      const body = await response.json() as { error?: string; live?: SemrushLiveStatus };
+      if (!response.ok) throw new Error(body.error ?? 'Live Semrush retrieval failed.');
+      if (body.live) setLive(body.live);
+      setRevision(value => value + 1);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Live Semrush retrieval failed.'); }
+    finally { setLoading(false); }
+  }
+  return { report, error, loading, live, refresh: () => setRevision(value => value + 1), refreshLive };
 }
 
 type LiveAssistantProps = { client: string; page: string; filters: Filters; selectedSources: string[] };

@@ -14,6 +14,33 @@ export type SemrushSnapshot = {
 
 export const snapshotDirectory = path.join(process.cwd(), 'data', 'fortinet', 'semrush');
 
+// Semrush's domain_rank CSV shortens the position bucket headers to X0-XA.
+// The retained response metadata URL explicitly lists the requested export
+// columns in this order, so these aliases are schema-backed rather than
+// inferred from an arbitrary response array position.
+const domainRankBucketAliases: Record<string, string> = {
+  x0: 'positions_1_3', x1: 'positions_4_10', x2: 'positions_11_20',
+  x3: 'positions_21_30', x4: 'positions_31_40', x5: 'positions_41_50',
+  x6: 'positions_51_60', x7: 'positions_61_70', x8: 'positions_71_80',
+  x9: 'positions_81_90', xa: 'positions_91_100',
+};
+
+function normalizeSnapshotRow(row: Record<string, unknown>): Record<string, unknown> {
+  if (row._semrush_report !== 'domain_rank' && typeof row.domain !== 'string') return row;
+  const normalized = { ...row };
+  for (const [shortKey, canonicalKey] of Object.entries(domainRankBucketAliases)) {
+    if (normalized[canonicalKey] === undefined && normalized[shortKey] !== undefined) normalized[canonicalKey] = normalized[shortKey];
+  }
+  const buckets = Object.values(domainRankBucketAliases).map(key => Number(normalized[key])).filter(Number.isFinite);
+  if (buckets.length === Object.keys(domainRankBucketAliases).length) {
+    const total = buckets.reduce((sum, value) => sum + value, 0);
+    normalized.distribution_total = total;
+    const organicKeywords = Number(normalized.organic_keywords);
+    if (Number.isFinite(organicKeywords)) normalized.distribution_gap = organicKeywords - total;
+  }
+  return normalized;
+}
+
 function environmentSnapshots(): SemrushSnapshot[] {
   const raw = process.env.SEMRUSH_SNAPSHOT_JSON_GZIP_B64?.trim()
     ? gunzipSync(Buffer.from(process.env.SEMRUSH_SNAPSHOT_JSON_GZIP_B64.trim(), 'base64')).toString('utf8')
@@ -58,7 +85,7 @@ export function validateSnapshot(value: unknown): SemrushSnapshot {
   if (snapshotType === 'current' && reportingPeriod !== null) throw new Error('Current snapshots must have reportingPeriod=null.');
   if (!snapshot.domain || !snapshot.database || !snapshot.reportType || !Array.isArray(snapshot.data)) throw new Error('Snapshot metadata or data is incomplete.');
   if (snapshot.rowCount !== snapshot.data.length) throw new Error('Snapshot row count does not match data.');
-  return { ...snapshot, snapshotType, reportingPeriod, period: reportingPeriod, sourcePeriod: reportingPeriod, sourceReport: snapshot.sourceReport ?? snapshot.reportType } as SemrushSnapshot;
+  return { ...snapshot, snapshotType, reportingPeriod, period: reportingPeriod, sourcePeriod: reportingPeriod, sourceReport: snapshot.sourceReport ?? snapshot.reportType, data: snapshot.data.map(normalizeSnapshotRow) } as SemrushSnapshot;
 }
 
 export async function readSnapshot(period: string): Promise<SemrushSnapshot | null> {

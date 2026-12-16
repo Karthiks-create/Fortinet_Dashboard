@@ -1,4 +1,14 @@
 type Json = Record<string, unknown>;
+export type SemrushMcpErrorDetails = {
+  report?: string;
+  parameters?: Json;
+  httpStatus?: number;
+  mcpCode?: string;
+  providerMessage?: string;
+  apiUnits?: number;
+  apiUnitsLeft?: number;
+  billingStatus?: 'reported' | 'unknown';
+};
 function findUsage(value: unknown): { api_units?: number; api_units_left?: number } {
   if (!value || typeof value !== 'object') return {};
   if (Array.isArray(value)) return value.reduce<{ api_units?: number; api_units_left?: number }>((found, item) => ({ ...found, ...findUsage(item) }), {});
@@ -13,7 +23,12 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { assertMeteredRequestAllowed, recordSemrushUsage } from './semrush-budget';
 
-export class SemrushMcpError extends Error {}
+export class SemrushMcpError extends Error {
+  constructor(message: string, readonly details: SemrushMcpErrorDetails = {}) {
+    super(message);
+    this.name = 'SemrushMcpError';
+  }
+}
 
 export type SemrushMcpTool = { name: string; description?: string; inputSchema?: Json };
 
@@ -22,6 +37,7 @@ export class SemrushMcpClient {
   private initialized = false;
   private tools: SemrushMcpTool[] | null = null;
   private lastPayload: Json | null = null;
+  private lastUsage: { api_units?: number; api_units_left?: number } = {};
   private readonly endpoint = process.env.SEMRUSH_MCP_URL ?? 'https://mcp.semrush.com/v2/mcp';
 
   private headers() {
@@ -32,9 +48,12 @@ export class SemrushMcpClient {
 
   private async post(message: Json, chargeable = false): Promise<Json> {
     const response = await fetch(this.endpoint, { method: 'POST', headers: this.headers(), body: JSON.stringify(message), signal: AbortSignal.timeout(Number(process.env.SEMRUSH_MCP_TIMEOUT_MS ?? 30000)) });
-    if (!response.ok) throw new SemrushMcpError(`Semrush MCP HTTP ${response.status}.`);
     const contentType = response.headers.get('content-type') ?? '';
     const text = await response.text();
+    if (!response.ok) {
+      const provider = parseProviderError(text);
+      throw new SemrushMcpError(`Semrush MCP HTTP ${response.status}${provider.message ? `: ${provider.message}` : '.'}`, { httpStatus: response.status, mcpCode: provider.code, providerMessage: provider.message, billingStatus: 'unknown' });
+    }
     if (!text) return {};
     let payload: Json | null = null;
     if (contentType.includes('text/event-stream')) {
@@ -45,8 +64,8 @@ export class SemrushMcpClient {
     if (payload.error) {
       const error = payload.error as Json;
       const code = String(error.code ?? 'unknown');
-      const message = String(error.message ?? 'unknown error').replace(/(apikey|bearer|token|secret|password)\s*[:=]\s*\S+/ig, '$1=[redacted]');
-      throw new SemrushMcpError(`Semrush MCP error ${code}: ${message}`);
+      const providerMessage = redactText(String(error.message ?? 'unknown error'));
+      throw new SemrushMcpError(`Semrush MCP error ${code}: ${providerMessage}`, { mcpCode: code, providerMessage, billingStatus: 'unknown' });
     }
     return payload;
   }
@@ -97,17 +116,29 @@ export class SemrushMcpClient {
       response = await this.request('tools/call', { name: 'execute_report', arguments: { report, params: arguments_ } }, true);
     } catch (error) {
       const failedUsage = findUsage(this.lastPayload ?? {});
+      this.lastUsage = failedUsage;
       await recordSemrushUsage({ capturedAt: new Date().toISOString(), report, requestedMaxUnits: options.expectedMaxUnits ?? 0, actualUnits: failedUsage.api_units ?? null, remainingBalance: failedUsage.api_units_left ?? null, status: 'error' });
-      if (options.saveDiagnostic) await this.saveDiagnostic(report, arguments_, this.lastPayload ?? {}, { error: error instanceof Error ? error.message : 'unknown error' });
-      throw error;
+      const enriched = error instanceof SemrushMcpError
+        ? new SemrushMcpError(error.message, { ...error.details, report, parameters: redactValue(arguments_), apiUnits: failedUsage.api_units, apiUnitsLeft: failedUsage.api_units_left, billingStatus: failedUsage.api_units !== undefined || failedUsage.api_units_left !== undefined ? 'reported' : error.details.billingStatus ?? 'unknown' })
+        : error;
+      if (options.saveDiagnostic) await this.saveDiagnostic(report, arguments_, this.lastPayload ?? {}, { error: enriched instanceof Error ? enriched.message : 'unknown error', details: enriched instanceof SemrushMcpError ? enriched.details : undefined });
+      throw enriched;
     }
     const body = (response.result ?? {}) as Json;
     if (options.saveDiagnostic) await this.saveDiagnostic(report, arguments_, response, body);
     const usage = findUsage(response);
+    this.lastUsage = usage;
+    if (body.isError) {
+      const provider = parseProviderError(body);
+      const details: SemrushMcpErrorDetails = { report, parameters: redactValue(arguments_), mcpCode: provider.code, providerMessage: provider.message ?? 'Semrush report returned an error.', apiUnits: usage.api_units, apiUnitsLeft: usage.api_units_left, billingStatus: usage.api_units !== undefined || usage.api_units_left !== undefined ? 'reported' : 'unknown' };
+      await recordSemrushUsage({ capturedAt: new Date().toISOString(), report, requestedMaxUnits: options.expectedMaxUnits!, actualUnits: usage.api_units ?? null, remainingBalance: usage.api_units_left ?? null, status: 'error' });
+      throw new SemrushMcpError(`Semrush report ${report} failed${provider.code ? ` (${provider.code})` : ''}: ${provider.message ?? 'provider returned an error.'}`, details);
+    }
     await recordSemrushUsage({ capturedAt: new Date().toISOString(), report, requestedMaxUnits: options.expectedMaxUnits!, actualUnits: usage.api_units ?? null, remainingBalance: usage.api_units_left ?? null, status: 'success' });
-    if (body.isError) throw new SemrushMcpError('Semrush report returned an error.');
     return body.structuredContent ?? body.content ?? body;
   }
+
+  getLastUsage() { return this.lastUsage; }
 
 
   private async saveDiagnostic(report: string, arguments_: Json, response: Json, body: Json) {
@@ -137,4 +168,47 @@ export class SemrushMcpClient {
       payload: redact(result),
     }, null, 2), 'utf8');
   }
+}
+
+function redactText(value: string) {
+  return value.replace(/(apikey|bearer|token|secret|password|authorization)\s*[:=]\s*\S+/ig, '$1=[redacted]');
+}
+
+function redactValue(value: unknown): Json {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value as Json).map(([key, child]) => [
+    key,
+    /(key|token|secret|password|authorization)/i.test(key) ? '[redacted]' : typeof child === 'string' ? redactText(child) : child,
+  ]));
+}
+
+function parseProviderError(value: unknown): { code?: string; message?: string } {
+  const candidates: unknown[] = [];
+  if (typeof value === 'string') candidates.push(value);
+  if (value && typeof value === 'object') {
+    const object = value as Json;
+    candidates.push(object);
+    if (typeof object.text === 'string') candidates.push(object.text);
+    if (object.result && typeof object.result === 'object') candidates.push(object.result);
+    if (Array.isArray(object.content)) candidates.push(...object.content);
+  }
+  for (const candidate of candidates) {
+    let object: Json | null = null;
+    if (typeof candidate === 'string') {
+      try { object = JSON.parse(candidate) as Json; } catch { continue; }
+    } else if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) object = candidate as Json;
+    if (!object) continue;
+    if (typeof object.text === 'string') {
+      const nested = parseProviderError(object.text);
+      if (nested.code || nested.message) return nested;
+    }
+    const code = object.code ?? object.error_code;
+    const message = object.message ?? object.error_message;
+    if (code !== undefined || message !== undefined) return { code: code === undefined ? undefined : String(code), message: message === undefined ? undefined : redactText(String(message)) };
+    if (object.error) {
+      const nested = parseProviderError(object.error);
+      if (nested.code || nested.message) return nested;
+    }
+  }
+  return {};
 }
