@@ -13,7 +13,7 @@ if (-not $ConfirmProtection -or -not $ConfirmUpload) {
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $envPath = Join-Path $projectRoot '.env.local'
-$snapshotPath = Join-Path $projectRoot 'data\imports\semrush\SEMRUSH_SNAPSHOT_JSON.txt'
+$snapshotPath = Join-Path $projectRoot 'data\imports\semrush\SEMRUSH_SNAPSHOT_JSON_GZIP_B64.txt'
 
 if (-not (Test-Path -LiteralPath $envPath)) { throw '.env.local was not found.' }
 if (-not (Test-Path -LiteralPath $snapshotPath)) { throw 'The validated Semrush snapshot bundle was not found.' }
@@ -57,7 +57,7 @@ $names = if ($SnapshotOnly) { @('SEMRUSH_SNAPSHOT_JSON_GZIP_B64') } else { $allN
 $values = @{}
 foreach ($name in $names) {
   $values[$name] = if ($name -eq 'SEMRUSH_SNAPSHOT_JSON_GZIP_B64') {
-    (& node -e "const fs=require('node:fs'); const z=require('node:zlib'); process.stdout.write(z.gzipSync(fs.readFileSync(process.argv[1])).toString('base64'))" $snapshotPath).Trim()
+    (Get-Content -LiteralPath $snapshotPath -Raw).Trim()
   } elseif ($name -eq 'AUTH_SESSION_SECRET' -and [string]::IsNullOrWhiteSpace([string]$local[$name])) {
     (& node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('base64url'))").Trim()
   } elseif ($name -eq 'AUTH_SESSION_TTL_SECONDS' -and [string]::IsNullOrWhiteSpace([string]$local[$name])) {
@@ -68,6 +68,10 @@ foreach ($name in $names) {
   if ([string]::IsNullOrWhiteSpace($values[$name])) { throw "Required local value is missing: $name" }
 }
 
+$snapshotCheck = & node -e "const fs=require('node:fs'); const z=require('node:zlib'); const crypto=require('node:crypto'); const b=fs.readFileSync(process.argv[1],'utf8').trim(); const raw=z.gunzipSync(Buffer.from(b,'base64')); const parsed=JSON.parse(raw); if(!Array.isArray(parsed)||!parsed.length) throw new Error('Compressed snapshot bundle is empty.'); process.stdout.write(JSON.stringify({snapshots:parsed.length,rawBytes:raw.byteLength,compressedBytes:Buffer.from(b,'base64').byteLength,base64Chars:b.length,sha256:crypto.createHash('sha256').update(raw).digest('hex')}));" $snapshotPath | ConvertFrom-Json
+if ([int]$snapshotCheck.snapshots -lt 2) { throw 'Compressed snapshot bundle does not contain both current and historical snapshots.' }
+if ([int]$snapshotCheck.base64Chars -gt 65536) { throw "Compressed snapshot bundle exceeds the 64 KiB environment-value safety limit: $($snapshotCheck.base64Chars) characters." }
+
 if (-not $SnapshotOnly -and $values['AI_CLIENT_DATA_AUTHORIZED'] -ne 'false') {
   throw 'Refusing upload because AI_CLIENT_DATA_AUTHORIZED is not exactly false.'
 }
@@ -75,6 +79,11 @@ if (-not $SnapshotOnly -and $values['AI_CLIENT_DATA_AUTHORIZED'] -ne 'false') {
 foreach ($name in $names) {
   # Values are piped to the CLI and are never written to console output.
   $values[$name] | & vercel env add $name production --force --no-color | Out-Null
+}
+
+if (-not $SnapshotOnly) {
+  # The compressed value has been validated and uploaded before removing the obsolete truncated value.
+  & vercel env remove SEMRUSH_SNAPSHOT_JSON --environment production --confirm-name SEMRUSH_SNAPSHOT_JSON --project fortinet-dashboard | Out-Null
 }
 
 Write-Output ("Uploaded {0} production variables to the linked Vercel project." -f $names.Count)

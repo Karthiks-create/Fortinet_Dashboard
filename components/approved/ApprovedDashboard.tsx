@@ -1,5 +1,7 @@
 'use client';
-import { LiveAssistant, useLiveReport, useSemrushReport, type SemrushLiveStatus } from './liveBindings';
+import dynamic from 'next/dynamic';
+import React from 'react';
+import { useLiveReport, useSemrushReport, type SemrushLiveStatus } from './liveBindings';
 import { reconcileMetricSelection } from '@/lib/metric-selection';
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
@@ -19,21 +21,90 @@ import {
   type Report, type SampleCategory,
 } from './reportData'
 import { reportNavigation, reportPages, type ReportGroup, type ReportPage, type Source } from './reportNavigation'
+import {
+  isEverythingSelected,
+  selectEverything,
+  selectedDistributionCharts,
+  selectedTimelineCharts,
+  toggleVisibility,
+  visibilityOptions,
+  type DistributionChart,
+  type TimelineChart,
+  type VisibilityOption,
+} from '@/lib/visibility'
+
+const LiveAssistant = dynamic(() => import('./LiveAssistant').then(module => module.LiveAssistant), {
+  ssr: false,
+  loading: () => <AssistantLoading />,
+})
 
 const sources = ['Google Search Console', 'Semrush', 'Google Analytics 4', 'Ahrefs', 'Bing Webmaster Tools'] as const
 const clients = [{ id: 'fortinet', name: 'Fortinet', mark: 'fortinet' }] as const
 type Client = typeof clients[number]
 const formats = ['Graph', 'Chart', 'Summary', 'Table', 'Insights'] as const
 type Format = typeof formats[number]
-const charts = ['Line Chart', 'Bar Chart', 'Area Chart', 'Table'] as const
-type ChartType = typeof charts[number]
-
 const card = 'min-w-0 rounded-xl border border-edge bg-white shadow-[0_1px_2px_#102b2208]'
 const field = 'min-h-11 rounded-lg border border-[#dce4dc] bg-white px-3 text-sm font-medium text-ink hover:border-[#9eb9ad]'
 const light = `${field} inline-flex items-center justify-center gap-2 whitespace-nowrap`
 const dark = 'inline-flex min-h-11 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-pine px-4 font-semibold text-white hover:bg-[#205648] disabled:bg-[#52685f]'
 const compactControl = 'inline-flex min-h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#dce4dc] bg-white px-2.5 text-[13px] font-semibold text-ink hover:border-[#9eb9ad] hover:bg-[#f8faf7]'
 const subtle = 'text-muted'
+
+let activeDropdown: HTMLDetailsElement | null = null
+
+function useDropdown() {
+  const menu = useRef<HTMLDetailsElement>(null)
+  const [dropUp, setDropUp] = useState(false)
+  function close(focus = true) {
+    const node = menu.current
+    if (!node) return
+    node.open = false
+    if (activeDropdown === node) activeDropdown = null
+    if (focus) node.querySelector<HTMLElement>('summary')?.focus()
+  }
+  useEffect(() => {
+    const node = menu.current
+    if (!node) return
+    const updatePlacement = () => {
+      if (!node.open) return
+      const panel = node.querySelector<HTMLElement>('[data-dropdown-panel]')
+      const rect = node.getBoundingClientRect()
+      const panelHeight = panel?.getBoundingClientRect().height ?? 220
+      setDropUp(window.innerHeight - rect.bottom < panelHeight + 12 && rect.top > panelHeight + 12)
+    }
+    const onToggle = () => {
+      if (node.open) {
+        if (activeDropdown && activeDropdown !== node) activeDropdown.open = false
+        activeDropdown = node
+        window.requestAnimationFrame(updatePlacement)
+      } else if (activeDropdown === node) activeDropdown = null
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      if (node.open && !node.contains(event.target as Node)) close(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && node.open) {
+        event.preventDefault()
+        event.stopPropagation()
+        close()
+      }
+    }
+    node.addEventListener('toggle', onToggle)
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('resize', updatePlacement)
+    window.addEventListener('scroll', updatePlacement, true)
+    return () => {
+      node.removeEventListener('toggle', onToggle)
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('resize', updatePlacement)
+      window.removeEventListener('scroll', updatePlacement, true)
+      if (activeDropdown === node) activeDropdown = null
+    }
+  }, [])
+  return { menu, close, panelPosition: dropUp ? 'bottom-full mb-2' : 'top-full mt-2' }
+}
 
 function LeadWalnutLogo() {
   const [failed, setFailed] = useState(false)
@@ -93,17 +164,17 @@ function Login({ onEnter }: { onEnter: () => void }) {
 }
 
 function Header({ client, onClient, onExit }: { client: Client; onClient: (v: Client) => void; onExit: () => void }) {
-  const menu = useRef<HTMLDetailsElement>(null)
+  const menu = useDropdown()
   return <header className="border-b border-[#e5e7dd] bg-white">
     <div className="mx-auto flex max-w-[1680px] flex-wrap items-center justify-between gap-x-5 gap-y-2 px-4 py-2 sm:px-6 lg:px-8">
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
         <LeadWalnutLogo />
         <span className="hidden h-6 w-px bg-[#dfe5df] lg:block" aria-hidden="true" />
         <span className="hidden font-medium text-muted xl:inline">SEO &amp; Marketing Intelligence</span>
-        <details ref={menu} className="relative" onKeyDown={e => { if (e.key === 'Escape') { menu.current?.removeAttribute('open'); menu.current?.querySelector('summary')?.focus() } }}>
+        <details ref={menu.menu} className="relative">
           <summary className={`${light} list-none [&::-webkit-details-marker]:hidden`}><span className="text-muted">Clients</span><span className="h-4 w-px bg-edge" /><ClientMark client={client} /><span className="font-semibold">{client.name}</span><ChevronDown size={14} /></summary>
-          <div className="absolute top-full left-0 z-30 mt-2 grid w-48 gap-1 rounded-xl border border-edge bg-white p-1.5 shadow-lg">
-            {clients.map(option => <button key={option.id} aria-pressed={option.id === client.id} onClick={() => { onClient(option); menu.current?.removeAttribute('open'); menu.current?.querySelector('summary')?.focus() }} className="flex min-h-11 items-center gap-2 rounded-lg px-3 text-left font-semibold text-ink hover:bg-[#edf7f1]"><ClientMark client={option} />{option.name}{option.id === client.id && <span className="ml-auto text-xs text-muted">Selected</span>}</button>)}
+          <div data-dropdown-panel className={`absolute ${menu.panelPosition} left-0 z-50 grid w-48 gap-1 rounded-xl border border-edge bg-white p-1.5 shadow-lg`}>
+            {clients.map(option => <button key={option.id} aria-pressed={option.id === client.id} onClick={() => { onClient(option); menu.close() }} className="flex min-h-11 items-center gap-2 rounded-lg px-3 text-left font-semibold text-ink hover:bg-[#edf7f1]"><ClientMark client={option} />{option.name}{option.id === client.id && <span className="ml-auto text-xs text-muted">Selected</span>}</button>)}
           </div>
         </details>
       </div>
@@ -141,25 +212,23 @@ function Select<T extends string>({ label, value, options, onChange, disabledOpt
   </div>
 }
 
-const visibilityOptions = ['KPI cards', 'Charts', 'Tables', 'Insights'] as const
-type VisibilityOption = typeof visibilityOptions[number]
-
 function SourceSelector({ options, selected, onChange, multiple = false }: { options: readonly Source[]; selected: Source[]; onChange: (value: Source[]) => void; multiple?: boolean }) {
-  const menu = useRef<HTMLDetailsElement>(null)
+  const menu = useDropdown()
   const label = selected.length === 1 ? selected[0] : `${selected.length} sources`
   function toggle(source: Source) {
     if (!multiple) {
       onChange([source])
-      menu.current?.removeAttribute('open')
+      menu.close()
       return
     }
     const next = selected.includes(source) ? selected.filter(item => item !== source) : [...selected, source]
     if (next.length) onChange(next)
+    menu.close()
   }
-  return <details ref={menu} className="relative" onKeyDown={event => { if (event.key === 'Escape') { menu.current?.removeAttribute('open'); menu.current?.querySelector('summary')?.focus() } }}>
+  return <details ref={menu.menu} className="relative">
     <summary className={`${compactControl} list-none [&::-webkit-details-marker]:hidden`}><Database size={14} className="text-muted" /><span className="text-muted">Source</span><span>{options.length ? label : 'Not set'}</span><ChevronDown size={13} /></summary>
-    <div className="absolute top-full left-0 z-30 mt-1.5 grid min-w-44 gap-0.5 rounded-lg border border-edge bg-white p-1.5 shadow-lg">
-      {options.length ? options.map(source => <button key={source} type="button" role="checkbox" aria-checked={selected.includes(source)} onClick={() => toggle(source)}
+    <div data-dropdown-panel className={`absolute ${menu.panelPosition} left-0 z-50 grid min-w-44 gap-0.5 rounded-lg border border-edge bg-white p-1.5 shadow-lg`}>
+      {options.length ? options.map(source => <button key={source} type="button" role="checkbox" aria-checked={selected.includes(source)} onClick={() => { toggle(source); if (!multiple) menu.close() }}
         className="flex min-h-9 items-center gap-2 rounded-md px-2 text-left text-[13px] font-semibold hover:bg-[#f1f6f1]">
         <span className={`grid size-4 place-items-center rounded border ${selected.includes(source) ? 'border-[#176655] bg-[#176655] text-white' : 'border-[#b9c7bf]'}`}>{selected.includes(source) && <Check size={11} />}</span>
         {source}<span className="ml-auto text-[11px] font-medium text-muted">{source === 'GSC' ? 'Live API' : source === 'Semrush' ? 'Snapshot' : 'Unavailable'}</span>
@@ -192,19 +261,16 @@ function SemrushLiveControls({ live, loading, onRefresh }: { live: SemrushLiveSt
 }
 
 function VisibilitySelector({ selected, onChange }: { selected: VisibilityOption[]; onChange: (value: VisibilityOption[]) => void }) {
-  const menu = useRef<HTMLDetailsElement>(null)
-  const everything = selected.length === visibilityOptions.length
-  function toggle(option: VisibilityOption) {
-    const next = selected.includes(option) ? selected.filter(item => item !== option) : [...selected, option]
-    if (next.length) onChange(next)
-  }
-  return <details ref={menu} className="relative" onKeyDown={event => { if (event.key === 'Escape') { menu.current?.removeAttribute('open'); menu.current?.querySelector('summary')?.focus() } }}>
-    <summary className={`${compactControl} list-none [&::-webkit-details-marker]:hidden`}><Eye size={14} className="text-muted" /><span>Visibility</span><span className="text-muted">{everything ? 'Everything' : selected.length}</span><ChevronDown size={13} /></summary>
-    <div className="absolute top-full left-0 z-30 mt-1.5 grid min-w-44 gap-0.5 rounded-lg border border-edge bg-white p-1.5 shadow-lg">
-      <button type="button" role="checkbox" aria-checked={everything} onClick={() => onChange([...visibilityOptions])} className="flex min-h-9 items-center gap-2 rounded-md px-2 text-left text-[13px] font-semibold hover:bg-[#f1f6f1]">
+  const menu = useDropdown()
+  const everything = isEverythingSelected(selected)
+  const label = everything ? 'Everything' : selected.length ? `${selected.length} selected` : 'Nothing'
+  return <details ref={menu.menu} className="relative">
+    <summary className={`${compactControl} list-none [&::-webkit-details-marker]:hidden`}><Eye size={14} className="text-muted" /><span>Visibility</span><span className="text-muted">{label}</span><ChevronDown size={13} /></summary>
+    <div data-dropdown-panel className={`absolute ${menu.panelPosition} left-0 z-50 grid min-w-44 gap-0.5 rounded-lg border border-edge bg-white p-1.5 shadow-lg`}>
+      <button type="button" role="checkbox" aria-checked={everything} onClick={() => { onChange(selectEverything()); menu.close() }} className="flex min-h-9 items-center gap-2 rounded-md px-2 text-left text-[13px] font-semibold hover:bg-[#f1f6f1]">
         <span className={`grid size-4 place-items-center rounded border ${everything ? 'border-[#176655] bg-[#176655] text-white' : 'border-[#b9c7bf]'}`}>{everything && <Check size={11} />}</span>Everything
       </button>
-      {visibilityOptions.map(option => <button key={option} type="button" role="checkbox" aria-checked={selected.includes(option)} onClick={() => toggle(option)} className="flex min-h-9 items-center gap-2 rounded-md px-2 text-left text-[13px] font-semibold hover:bg-[#f1f6f1]">
+      {visibilityOptions.map(option => <button key={option} type="button" role="checkbox" aria-checked={selected.includes(option)} onClick={() => { onChange(toggleVisibility(selected, option)); menu.close() }} className="flex min-h-9 items-center gap-2 rounded-md px-2 text-left text-[13px] font-semibold hover:bg-[#f1f6f1]">
         <span className={`grid size-4 place-items-center rounded border ${selected.includes(option) ? 'border-[#176655] bg-[#176655] text-white' : 'border-[#b9c7bf]'}`}>{selected.includes(option) && <Check size={11} />}</span>{option}
       </button>)}
     </div>
@@ -212,11 +278,10 @@ function VisibilitySelector({ selected, onChange }: { selected: VisibilityOption
 }
 
 function DownloadMenu({ report, fileName, filters }: { report: Report; fileName: string; filters: Filters }) {
-  const menu = useRef<HTMLDetailsElement>(null)
+  const menu = useDropdown()
   const [notice, setNotice] = useState('')
   const close = () => {
-    menu.current?.removeAttribute('open')
-    menu.current?.querySelector('summary')?.focus()
+    menu.close()
   }
   function exportCsv() {
     close()
@@ -243,13 +308,13 @@ function DownloadMenu({ report, fileName, filters }: { report: Report; fileName:
   }
   async function exportExcel() { setNotice('Excel export is pending.') }
   return <div className="relative">
-    <details ref={menu} onKeyDown={e => { if (e.key === 'Escape') close() }}>
+    <details ref={menu.menu}>
       <summary className={`${compactControl} list-none [&::-webkit-details-marker]:hidden`}><Download size={14} /> Download <ChevronDown size={13} /></summary>
-      <div className="absolute top-full right-0 z-30 mt-2 w-56 rounded-xl border border-edge bg-white p-1.5 shadow-lg">
+      <div data-dropdown-panel className={`absolute ${menu.panelPosition} right-0 z-50 w-56 rounded-xl border border-edge bg-white p-1.5 shadow-lg`}>
         {['PDF', 'Excel', 'CSV', 'PowerPoint'].map(v => {
           const enabled = v === 'CSV'
           const Icon = enabled ? FileSpreadsheet : FileText
-          return <button key={v} disabled={!enabled} onClick={v === 'CSV' ? exportCsv : exportExcel} className="flex min-h-11 w-full items-center gap-2 rounded-lg px-2 text-left font-medium enabled:hover:bg-[#e8f6f0] disabled:text-muted"><Icon size={16} />{v}<span className="ml-auto text-xs text-muted">{enabled ? 'Download' : 'Pending'}</span></button>
+          return <button key={v} disabled={!enabled} onClick={v === 'CSV' ? exportCsv : () => { close(); void exportExcel() }} className="flex min-h-11 w-full items-center gap-2 rounded-lg px-2 text-left font-medium enabled:hover:bg-[#e8f6f0] disabled:text-muted"><Icon size={16} />{v}<span className="ml-auto text-xs text-muted">{enabled ? 'Download' : 'Pending'}</span></button>
         })}
       </div>
     </details>
@@ -258,7 +323,7 @@ function DownloadMenu({ report, fileName, filters }: { report: Report; fileName:
 }
 
 function DateRangeSelector({ value, onApply, source }: { value: Filters; onApply: (value: Filters) => void; source?: Source }) {
-  const menu = useRef<HTMLDetailsElement>(null)
+  const menu = useDropdown()
   const [draft, setDraft] = useState(value)
   const [error, setError] = useState('')
   useEffect(() => { setDraft(value); setError('') }, [value])
@@ -268,6 +333,13 @@ function DateRangeSelector({ value, onApply, source }: { value: Filters; onApply
     { label: 'Last 30 days', range: lastDays(30, todayKey) },
     { label: 'Last 90 days', range: lastDays(90, todayKey) },
   ]
+  function applySelection(next: Filters) {
+    const applied = source === 'Semrush' ? { ...next, grain: 'Monthly' as Grain } : next
+    setDraft(applied)
+    setError('')
+    onApply(applied)
+    menu.close(false)
+  }
   function submit(e: FormEvent) {
     e.preventDefault()
     const count = daysIn(draft)
@@ -276,32 +348,31 @@ function DateRangeSelector({ value, onApply, source }: { value: Filters; onApply
     }
     setError('')
     onApply(source === 'Semrush' ? { ...draft, grain: 'Monthly' } : draft)
-    menu.current?.removeAttribute('open')
-    menu.current?.querySelector('summary')?.focus()
+    menu.close()
   }
-  return <details ref={menu} className="relative z-10" onKeyDown={e => { if (e.key === 'Escape') { e.currentTarget.open = false; e.currentTarget.querySelector('summary')?.focus() } }}>
+  return <details ref={menu.menu} className="relative z-10">
     <summary className={`${compactControl} cursor-pointer list-none [&::-webkit-details-marker]:hidden`}><CalendarDays size={14} className="text-muted" /><span className="text-muted">Timeline</span><span>{source === 'Semrush' && value.semrushSnapshot === 'current' ? 'Latest Snapshot' : rangeLabel(value)}</span><ChevronDown size={13} /></summary>
-    <form onSubmit={submit} noValidate className="absolute top-full right-0 z-30 mt-2 grid w-[min(21rem,calc(100vw-2rem))] gap-3 rounded-xl border border-edge bg-white p-3 shadow-lg">
+    <form data-dropdown-panel onSubmit={submit} noValidate className={`absolute ${menu.panelPosition} right-0 z-50 grid w-[min(21rem,calc(100vw-2rem))] gap-3 rounded-xl border border-edge bg-white p-3 shadow-lg`}>
       <div><p className="text-xs font-bold tracking-wide text-muted uppercase">{source === 'Semrush' ? 'Snapshot selection' : 'Quick ranges'}</p>
         <div className="mt-1.5 grid grid-cols-3 gap-1">
           {source === 'Semrush' && <>
-            <button type="button" onClick={() => { setDraft({ ...draft, ...previousCompleteMonth(), semrushSnapshot: 'historical' }); setError('') }} className="min-h-10 rounded-lg border border-edge px-2 text-xs font-semibold text-muted hover:bg-[#f2f8f4]">November 2026</button>
-            <button type="button" onClick={() => { setDraft({ ...draft, semrushSnapshot: 'current' }); setError('') }} className="min-h-10 rounded-lg border border-edge px-2 text-xs font-semibold text-muted hover:bg-[#f2f8f4]">Latest Snapshot</button>
+            <button type="button" onClick={() => applySelection({ ...draft, ...previousCompleteMonth(), semrushSnapshot: 'historical' })} className="min-h-10 rounded-lg border border-edge px-2 text-xs font-semibold text-muted hover:bg-[#f2f8f4]">November 2026</button>
+            <button type="button" onClick={() => applySelection({ ...draft, semrushSnapshot: 'current' })} className="min-h-10 rounded-lg border border-edge px-2 text-xs font-semibold text-muted hover:bg-[#f2f8f4]">Latest Snapshot</button>
           </>}
-          {source !== 'Semrush' && presets.map(preset => <button key={preset.label} type="button" onClick={() => { setDraft({ ...draft, ...preset.range }); setError('') }} className="min-h-10 rounded-lg border border-edge px-2 text-xs font-semibold text-muted hover:bg-[#f2f8f4]">{preset.label}</button>)}
+          {source !== 'Semrush' && presets.map(preset => <button key={preset.label} type="button" onClick={() => applySelection({ ...draft, ...preset.range })} className="min-h-10 rounded-lg border border-edge px-2 text-xs font-semibold text-muted hover:bg-[#f2f8f4]">{preset.label}</button>)}
         </div>
       </div>
       <div className="grid grid-cols-2 gap-2">
         {(['start', 'end'] as const).map(key => <label key={key} className="grid gap-1 text-sm font-semibold capitalize">{key} date<input aria-label={`${key} date`} className={`${field} min-w-0 w-full`} type="date" max={todayKey} value={draft[key]} onChange={e => { setDraft({ ...draft, [key]: e.target.value }); setError('') }} /></label>)}
       </div>
       {error && <p role="alert" className="text-sm font-medium text-[#a12620]">{error}</p>}
-      <div className="flex justify-end gap-2"><button type="button" className={light} onClick={() => { setDraft(value); menu.current?.removeAttribute('open') }}>Cancel</button><button type="submit" className={`${dark} min-h-10`}><RefreshCw size={15} /> Apply</button></div>
+      <div className="flex justify-end gap-2"><button type="button" className={light} onClick={() => { setDraft(value); menu.close() }}>Cancel</button><button type="submit" className={`${dark} min-h-10`}><RefreshCw size={15} /> Apply</button></div>
     </form>
   </details>
 }
 
 function KpiCards({ report, sourceLabel }: { report: Report; sourceLabel: string }) {
-  return <div className={`grid grid-cols-1 gap-2.5 min-[420px]:grid-cols-2 ${report.kind === 'Keywords' ? 'md:grid-cols-3 xl:grid-cols-5' : report.metrics.length === 3 ? 'md:grid-cols-3' : 'lg:grid-cols-4'}`}>
+  return <div data-visualization="kpi-cards" className={`grid grid-cols-1 gap-2.5 min-[420px]:grid-cols-2 ${report.kind === 'Keywords' ? 'md:grid-cols-3 xl:grid-cols-6' : report.metrics.length === 3 ? 'md:grid-cols-3' : 'lg:grid-cols-4'}`}>
     {report.metrics.map((m, i) => {
       const previous = report.previous[i]
       const change = previous !== null && previous !== undefined && previous !== 0 ? (report.totals[i] / previous - 1) * 100 : null
@@ -309,7 +380,7 @@ function KpiCards({ report, sourceLabel }: { report: Report; sourceLabel: string
       const Arrow = (change ?? 0) < 0 ? ArrowDownRight : ArrowUpRight
       return <article key={m.label} className={`${card} px-3.5 py-3`}>
         <div className="flex items-start justify-between gap-2">
-          <h3 className="text-[12px] leading-4 font-semibold text-muted">{m.label}</h3>
+          <h3 title={m.description} className="text-[12px] leading-4 font-semibold text-muted">{m.label}</h3>
           <span className="text-[10px] font-bold tracking-wide text-[#597067] uppercase">{sourceLabel}</span>
         </div>
         <p title={display(report.totals[i], m)} className="mt-1 font-display text-[26px] leading-none font-extrabold tracking-[-.045em] tabular-nums">{display(report.totals[i], m, true)}</p>
@@ -324,7 +395,7 @@ function KpiCards({ report, sourceLabel }: { report: Report; sourceLabel: string
 
 function Insights({ insights }: { insights: Insight[] }) {
   const icons = [TrendingUp, Search, Lightbulb]
-  return <aside className={`${card} p-3.5`}>
+  return <aside data-visualization="insights" className={`${card} p-3.5`}>
     <h2 className="flex items-center gap-2 font-display text-[17px] font-extrabold tracking-tight"><span className="grid size-7 shrink-0 place-items-center rounded-md bg-[#dff5ee] text-[#176b59]"><Sparkles size={15} /></span>Key Insights</h2>
     <div className="mt-2.5 grid gap-1.5">
       {insights.map((insight, i) => {
@@ -417,7 +488,7 @@ function PerformanceTable({ rows, metrics, selected, filters, fileName }: { rows
   const visible = sorted.slice(page * pageSize, (page + 1) * pageSize)
   const safeSelected = selected.filter(key => key >= 0 && key < metrics.length && metrics[key])
   const columns = [{ label: 'Date or reporting period', key: -1 }, ...safeSelected.map(key => ({ label: metrics[key].label, key }))]
-  return <div className="mt-3 grid gap-2">
+  return <div data-visualization="table" className="mt-3 grid gap-2">
     <CompactExportControls rows={rows} metrics={metrics} selected={selected} filters={filters} fileName={fileName} />
     <div className="overflow-x-auto rounded-xl border border-edge" role="region" aria-label="Performance timeline table" tabIndex={0}>
       <table className="w-full min-w-[620px] text-[13px]">
@@ -461,7 +532,7 @@ function SupplementalTables({ tables }: { tables: NonNullable<Report['supplement
   return <div className="grid gap-3">{tables.map(table => <section key={table.title} className={`${card} p-3.5`}><div className="flex items-baseline justify-between gap-2"><h2 className="font-display text-[17px] font-extrabold tracking-tight">{table.title}</h2><span className="text-[12px] text-muted">{table.rows.length} retrieved rows - limited coverage</span></div><div className="mt-3 overflow-x-auto rounded-lg border border-edge"><table className="w-full min-w-[640px] text-[13px]"><thead className="bg-[#f4f7f3]"><tr><th className="px-3 py-2 text-left">Name</th>{table.metrics.map(metric => <th key={metric.id} className="px-3 py-2 text-right">{metric.label}</th>)}</tr></thead><tbody>{table.rows.map(row => <tr key={`${table.title}-${row.name}`} className="border-t border-edge"><th className="max-w-[360px] truncate px-3 py-2 text-left" title={row.url}>{row.name}</th>{row.values.map((value, index) => <td key={index} className="px-3 py-2 text-right tabular-nums">{display(value, table.metrics[index])}</td>)}</tr>)}</tbody></table></div></section>)}</div>
 }
 
-function Timeline({ report, filters, onFilters, type, onType, extraControl, compare = false, initialMetric = null, fileName }: { report: Report; filters: Filters; onFilters: (v: Filters) => void; type: ChartType; onType: (v: ChartType) => void; extraControl?: ReactNode; compare?: boolean; initialMetric?: number | null; fileName: string }) {
+function Timeline({ report, filters, onFilters, chartTypes, showTables, extraControl, compare = false, initialMetric = null, fileName }: { report: Report; filters: Filters; onFilters: (v: Filters) => void; chartTypes: TimelineChart[]; showTables: boolean; extraControl?: ReactNode; compare?: boolean; initialMetric?: number | null; fileName: string }) {
   const metricIds = report.metrics.map(metric => metric.id)
   const metricKey = metricIds.join('|')
   const initialId = initialMetric !== null && report.metrics[initialMetric] ? report.metrics[initialMetric].id : compare ? report.metrics[0]?.id ?? null : null
@@ -487,23 +558,27 @@ function Timeline({ report, filters, onFilters, type, onType, extraControl, comp
   const visible = selected.filter(i => report.metrics[i] && !hiddenIds.includes(report.metrics[i].id))
   function choose(i: number | null) { setSelectedId(i === null ? null : report.metrics[i]?.id ?? null); setHiddenIds([]) }
   const points = useMemo(() => aggregateReport(report, filters.grain), [report, filters.grain])
+  const renderableCharts = chartTypes
   const subtitle = normalized ? `${filters.grain} normalized trend · First interval = 100 for each metric. Hover for actual values.` :
     report.kind === 'Traffic' ? `${filters.grain} website sessions · Sample data` : report.kind === 'Keywords' ? `${filters.grain} ranking snapshots · End of each interval` : `${filters.grain} trend${index === null || !report.metrics[index] ? ' · Sample data' : ` · ${report.metrics[index].label}`}`
-  const displayedSubtitle = currentSnapshot ? 'Latest snapshot only - No historical trend supplied' : `${subtitle}${isGsc && disabledGrains.length ? ' · Longer intervals are enabled only when the selected range is sufficient.' : !isGsc ? ' · Stored snapshot intervals only.' : ''}`
+  const displayedSubtitle = currentSnapshot
+    ? 'Latest snapshot only - No historical trend supplied'
+    : `${subtitle}${points.length === 1 ? ' · One aggregated interval; switch to Daily or Weekly for a multi-point trend.' : ''}${isGsc && disabledGrains.length ? ' · Longer intervals are enabled only when the selected range is sufficient.' : !isGsc ? ' · Stored snapshot intervals only.' : ''}`
   const metricButton = 'flex min-h-9 items-center gap-1.5 rounded-lg border border-edge px-2.5 text-[13px] font-semibold text-muted hover:bg-[#f7faf7] aria-pressed:border-[#b9d9cf] aria-pressed:bg-[#eef8f4] aria-pressed:text-[#145848]'
   return <section className={`${card} p-3`}>
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div><h2 className="font-display text-[17px] font-extrabold tracking-tight">{report.timelineTitle ?? (report.kind === 'Keywords' ? 'Keyword Performance Timeline' : 'Performance Timeline')}</h2><p className="text-[12px] text-muted">{displayedSubtitle}</p></div>
-      <div className="flex flex-wrap gap-2">{currentSnapshot ? <span className="inline-flex min-h-9 items-center rounded-lg border border-edge bg-[#f7faf7] px-2.5 text-[13px] font-semibold text-muted">Latest Snapshot</span> : <Select label="Reporting granularity" value={filters.grain} options={granularityOptions} disabledOptions={disabledGrains} onChange={grain => onFilters({ ...filters, grain })} />}<Select label="Performance view" value={type} options={charts} onChange={onType} />{extraControl}</div>
+      <div className="flex flex-wrap gap-2">{currentSnapshot ? <span className="inline-flex min-h-9 items-center rounded-lg border border-edge bg-[#f7faf7] px-2.5 text-[13px] font-semibold text-muted">Latest Snapshot</span> : <Select label="Reporting granularity" value={filters.grain} options={granularityOptions} disabledOptions={disabledGrains} onChange={grain => onFilters({ ...filters, grain })} />} {extraControl}</div>
     </div>
     <div className="my-2 flex flex-wrap gap-1.5" role="group" aria-label="Timeline metric">
       <button type="button" onClick={() => choose(null)} aria-pressed={overall} className={metricButton}><LayoutGrid size={15} />{report.kind === 'LLM Visibility' ? 'All metrics' : 'Overall'}</button>
       {choices.map(i => report.metrics[i] ? <button type="button" key={report.metrics[i].id} onClick={() => choose(i)} aria-pressed={i === index} className={metricButton}><span className="size-2 rounded-full" style={{ background: report.metrics[i].color }} />{report.metrics[i].label}</button> : null)}
     </div>
-    {type === 'Table'
-      ? <PerformanceTable rows={points} metrics={report.metrics} selected={visible} filters={filters} fileName={fileName} />
-      : <MetricTimeline metrics={report.metrics} selected={visible} points={points} grain={filters.grain} type={type} normalized={normalized} showPrior={!overall && report.kind !== 'Traffic' && showPrior} />}
-    {report.keywordRows?.length && report.tableMetrics ? <KeywordRecords rows={report.keywordRows} metrics={report.tableMetrics} /> : null}
+    {renderableCharts.length
+      ? renderableCharts.map(chartType => <MetricTimeline key={chartType} metrics={report.metrics} selected={visible} points={points} grain={filters.grain} type={chartType} normalized={normalized} showPrior={!overall && report.kind !== 'Traffic' && showPrior} />)
+      : !showTables && <div className="mt-2 rounded-lg border border-edge px-4 py-10 text-center text-muted">No chart type is selected. Open Visibility and choose a chart format.</div>}
+    {showTables && <PerformanceTable rows={points} metrics={report.metrics} selected={visible} filters={filters} fileName={fileName} />}
+    {showTables && report.keywordRows?.length && report.tableMetrics ? <KeywordRecords rows={report.keywordRows} metrics={report.tableMetrics} /> : null}
     <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1" role="group" aria-label="Chart legend">
       {selected.map(i => report.metrics[i] ? selected.length === 1
         ? <span key={i} className="inline-flex items-center gap-2 px-2 py-1 text-muted"><span className="h-[3px] w-4 rounded-full" style={{ background: report.metrics[i].color }} />{report.metrics[i].label}</span>
@@ -519,10 +594,11 @@ function Timeline({ report, filters, onFilters, type, onType, extraControl, comp
   </section>
 }
 
-function MetricTimeline({ metrics, selected, points, grain, type, normalized, showPrior }: { metrics: Metric[]; selected: number[]; points: TimelineBucket[]; grain: Grain; type: ChartType; normalized: boolean; showPrior: boolean }) {
+function MetricTimeline({ metrics, selected, points, grain, type, normalized, showPrior }: { metrics: Metric[]; selected: number[]; points: TimelineBucket[]; grain: Grain; type: TimelineChart; normalized: boolean; showPrior: boolean }) {
   const gradient = useId()
   const activeSelected = selected.filter(index => index >= 0 && index < metrics.length && metrics[index])
   if (!activeSelected.length) return <div className="mt-2 rounded-lg border border-edge px-4 py-10 text-center text-muted">No compatible metrics are available for this report.</div>
+  if (!points.length) return <div data-visualization-type={type} className="mt-2 rounded-lg border border-edge px-4 py-10 text-center text-muted">No observations are available for the selected reporting period.</div>
   const m = metrics[activeSelected[0]]
   const axis = (v: number) => normalized ? String(Math.round(v)) : m.unit === 'count' ? compact.format(v) : m.unit === 'percent' ? `${Number(v.toFixed(1))}%` : String(Number(v.toFixed(1)))
   const tickDate = (v: string) => v === 'latest' ? 'Latest' : grain === 'Yearly' ? v.slice(0, 4) : grain === 'Quarterly' ? `${v.slice(0, 4)} Q${Math.ceil(Number(v.slice(5, 7)) / 3)}` : grain === 'Monthly' ? toDate(v).toLocaleDateString('en-US', { month: 'short', year: '2-digit', timeZone: 'UTC' }) : shortDate(v)
@@ -535,7 +611,7 @@ function MetricTimeline({ metrics, selected, points, grain, type, normalized, sh
     ...(showPrior ? [{ key: 'prev', name: 'Previous period', color: '#82958b', prior: true, index: activeSelected[0] }] : []),
     ...activeSelected.map(i => ({ key: `metric${i}`, name: metrics[i].label, color: metrics[i].color, prior: false, index: i })),
   ]
-  return <div className="mt-2 h-[220px] w-full min-w-0" aria-label={normalized ? 'Normalized search metrics chart' : `${activeSelected.map(i => metrics[i].label).join(' and ')} chart`}>
+  return <div data-visualization-type={type} className="mt-2 h-[220px] w-full min-w-0" aria-label={normalized ? 'Normalized search metrics chart' : `${activeSelected.map(i => metrics[i].label).join(' and ')} chart`}>
       <ResponsiveContainer width="100%" height="100%" minWidth={0}>
         <Chart data={rows} margin={{ top: 8, right: 13, bottom: 0, left: 0 }}>
           <defs>{series.map(s => <linearGradient key={s.key} id={`${gradient}-${s.key}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={s.color} stopOpacity={selected.length > 1 ? .10 : .18} /><stop offset="100%" stopColor={s.color} stopOpacity={.015} /></linearGradient>)}</defs>
@@ -560,20 +636,18 @@ function MetricTimeline({ metrics, selected, points, grain, type, normalized, sh
     </div>
 }
 
-function Distribution({ report }: { report: Report }) {
+function Distribution({ report, type }: { report: Report; type: DistributionChart }) {
   const keywords = report.kind === 'Keywords'
-  const [type, setType] = useState<'Horizontal Bar Chart' | 'Vertical Bar Chart' | 'Doughnut Chart' | 'Pie Chart'>(keywords ? 'Horizontal Bar Chart' : 'Doughnut Chart')
   const traffic = report.kind === 'Traffic'
   const groups = [report.rows.slice(0, 1), report.rows.slice(1, 3), report.rows.slice(3, 5), report.rows.slice(5)]
   const values: Band[] = report.bands ?? ['Top result', 'Results 2–3', 'Results 4–5', 'Results 6–8'].map((name, i) => ({
     name, color: sliceColors[i], value: groups[i].reduce((sum, row) => sum + row.values[0], 0),
   }))
   const total = values.reduce((sum, b) => sum + b.value, 0)
-  return <section className={`${card} p-3.5`}>
+  return <section data-visualization-type={type} className={`${card} p-3.5`}>
     <div className="flex flex-wrap items-start justify-between gap-2">
-      <div><h2 className="font-display text-[17px] font-extrabold tracking-tight">{report.distributionTitle ?? (keywords ? 'Where Fortinet Ranks on Google' : traffic ? 'Session Distribution' : 'Performance Distribution')}</h2>
+      <div><h2 className="font-display text-[17px] font-extrabold tracking-tight">{report.distributionTitle ?? (keywords ? 'Where Fortinet Ranks on Google' : traffic ? 'Session Distribution' : 'Performance Distribution')} <span className="text-[12px] font-semibold text-muted">· {type}</span></h2>
       <p className="mt-0.5 text-[12px] text-muted">{report.distributionDescription ?? (keywords ? 'Ranking distribution at the end of the selected period · Positions 1–100' : traffic ? 'Sample sessions by channel' : 'Click share across the eight featured queries')}</p></div>
-      <Select label="Distribution chart type" value={type} options={['Horizontal Bar Chart', 'Vertical Bar Chart', 'Doughnut Chart', 'Pie Chart']} onChange={setType} />
     </div>
     <div className={`mt-2 grid items-center gap-4 min-[500px]:grid-cols-[minmax(145px,.8fr)_1fr] ${keywords ? 'lg:grid-cols-[minmax(195px,.65fr)_minmax(0,1fr)]' : ''}`}>
       <div className={`relative min-w-0 ${keywords ? 'h-48' : 'h-36'}`}>
@@ -625,7 +699,7 @@ function DataTable({ report }: { report: Report }) {
   const visibleRows = table.slice(page * pageSize, (page + 1) * pageSize)
   const metrics = report.tableMetrics ?? report.metrics
   const columns = [report.rowLabel ?? (report.kind === 'Keywords' ? 'Keyword / Ranking URL' : report.kind === 'Search Metrics' ? 'Search query' : 'Channel'), ...metrics.map(m => m.label.replace('Average ', 'Avg. '))]
-  return <section className={`${card} p-3.5`}>
+  return <section data-visualization="table" className={`${card} p-3.5`}>
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div><h2 className="font-display text-[17px] font-extrabold tracking-tight">{report.tableTitle}</h2><p className="text-[12px] text-muted">{table.length ? `${page * pageSize + 1}–${Math.min((page + 1) * pageSize, table.length)} of ${table.length}` : '0'} results · KPI totals use all retrieved rows</p></div>
       <label className="relative max-w-full"><Search size={16} aria-hidden="true" className="absolute top-3.5 left-3 text-muted" /><input type="search" aria-label="Search table" placeholder="Search results…" className={`${field} w-48 max-w-full pl-9`} value={query} onChange={e => setQuery(e.target.value)} /></label>
@@ -651,26 +725,31 @@ function DataTable({ report }: { report: Report }) {
   </section>
 }
 
-function ReportContents({ report, filters, onFilters, format, type, onType, extraControl, compare, initialMetric, fileName, visibility, sourceLabel }: { report: Report; filters: Filters; onFilters: (v: Filters) => void; format: Format; type: ChartType; onType: (v: ChartType) => void; extraControl?: ReactNode; compare?: boolean; initialMetric?: number | null; fileName: string; visibility: VisibilityOption[]; sourceLabel: string }) {
+export function ReportContents({ report, filters, onFilters, format, extraControl, compare, initialMetric, fileName, visibility, sourceLabel }: { report: Report; filters: Filters; onFilters: (v: Filters) => void; format: Format; extraControl?: ReactNode; compare?: boolean; initialMetric?: number | null; fileName: string; visibility: VisibilityOption[]; sourceLabel: string }) {
+  const timelineCharts = selectedTimelineCharts(visibility)
+  const distributionCharts = selectedDistributionCharts(visibility, report.kind === 'Keywords')
+  const showTables = visibility.includes('Tables')
+  const showInsights = visibility.includes('Insights')
+  const showCharts = timelineCharts.length > 0 || distributionCharts.length > 0 || visibility.includes('Bar Charts')
+  const showKpis = visibility.includes('KPI Cards')
   return <div className="grid gap-3">
-    {visibility.includes('KPI cards') && format !== 'Table' && format !== 'Insights' && <KpiCards report={report} sourceLabel={sourceLabel} />}
+    {showKpis && format !== 'Table' && format !== 'Insights' && <KpiCards report={report} sourceLabel={sourceLabel} />}
     {(format === 'Graph' || format === 'Chart') && <>
-      {visibility.includes('Charts') && <Timeline report={report} filters={filters} onFilters={onFilters} type={type} onType={onType} extraControl={extraControl} compare={compare} initialMetric={initialMetric} fileName={fileName} />}
-      {(visibility.includes('Charts') || visibility.includes('Insights')) && <div className={`grid items-stretch gap-3 ${report.kind !== 'Keywords' ? 'lg:grid-cols-2' : ''}`}>
-        {visibility.includes('Insights') && <Insights insights={report.insights} />}
-        {visibility.includes('Charts') && (report.kind === 'Keywords' ? <Distribution report={report} /> : <div className={`${card} p-4 text-muted`}>Device distribution is unavailable from the current report API.</div>)}
-      </div>}
-      {visibility.includes('Charts') && report.timelineBands && report.timelineBands.length > 0 && <RankingDistributionTimeline intervals={report.timelineBands} grain={filters.grain} />}
-      {visibility.includes('Charts') && report.keywordChanges && <KeywordMovement changes={report.keywordChanges} />}
-      {visibility.includes('Tables') && <DataTable report={report} />}
-      {visibility.includes('Tables') && report.supplementalTables?.length ? <SupplementalTables tables={report.supplementalTables} /> : null}
+      {(showCharts || showTables) && <Timeline report={report} filters={filters} onFilters={onFilters} chartTypes={timelineCharts} showTables={showTables} extraControl={extraControl} compare={compare} initialMetric={initialMetric} fileName={fileName} />}
+      {showInsights && <Insights insights={report.insights} />}
+      {distributionCharts.map(type => <Distribution key={type} report={report} type={type} />)}
+      {visibility.includes('Bar Charts') && report.timelineBands && report.timelineBands.length > 0 && <RankingDistributionTimeline intervals={report.timelineBands} grain={filters.grain} />}
+      {visibility.includes('Bar Charts') && report.keywordChanges && <KeywordMovement changes={report.keywordChanges} />}
+      {showTables && <DataTable report={report} />}
+      {showTables && report.supplementalTables?.length ? <SupplementalTables tables={report.supplementalTables} /> : null}
     </>}
     {format === 'Summary' && <div className="grid gap-4 lg:grid-cols-2">
       <section className={`${card} p-5`}><h2 className="font-display text-xl font-extrabold">Period Summary</h2><p className="mt-2 leading-6 text-muted">{rangeLabel(filters)}. {report.insights.map(v => v.text).join(' ')}</p></section>
-      <Insights insights={report.insights} />
+      {showInsights && <Insights insights={report.insights} />}
     </div>}
-    {format === 'Insights' && <Insights insights={report.insights} />}
-    {format === 'Table' && <DataTable report={report} />}
+    {format === 'Insights' && showInsights && <Insights insights={report.insights} />}
+    {format === 'Table' && showTables && <DataTable report={report} />}
+    {!showKpis && !showCharts && !showTables && !showInsights && <div className={`${card} p-5 text-center text-muted`}>No visualizations selected. Open Visibility and choose one or more options.</div>}
   </div>
 }
 
@@ -710,7 +789,7 @@ function SampleBadge() {
 function UnifiedToolbar({ page, report, filters, onFilters, selectedSources, onSources, visibility, onVisibility, onAsk, fileName }: { page: ReportPage; report: Report | null; filters: Filters; onFilters: (value: Filters) => void; selectedSources: Source[]; onSources: (value: Source[]) => void; visibility: VisibilityOption[]; onVisibility: (value: VisibilityOption[]) => void; onAsk: () => void; fileName: string }) {
   const options = (page.sources ?? []).filter(source => source === 'GSC' || source === 'Semrush')
   return <>
-    <div className="mt-2 flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border border-edge bg-white p-1.5">
+    <div className="relative z-20 mt-2 flex max-w-full flex-wrap items-center gap-1.5 overflow-visible rounded-lg border border-edge bg-white p-1.5">
       <SourceSelector options={options} selected={selectedSources} onChange={onSources} multiple={false} />
       <VisibilitySelector selected={visibility} onChange={onVisibility} />
       {report ? <DownloadMenu report={report} fileName={fileName} filters={filters} /> : <button type="button" disabled className={`${compactControl} opacity-50`}><Download size={14} /> Download</button>}
@@ -732,7 +811,6 @@ function ReportFooter({ client, note }: { client: Client; note: string }) {
 }
 
 function StandardReportPage({ page, group, client, filters, onApply, selectedSources, onSources, visibility, onVisibility, onAsk }: { page: ReportPage; group: ReportGroup; client: Client; filters: Filters; onApply: (v: Filters) => void; selectedSources: Source[]; onSources: (value: Source[]) => void; visibility: VisibilityOption[]; onVisibility: (value: VisibilityOption[]) => void; onAsk: () => void }) {
-  const [type, setType] = useState<ChartType>('Line Chart')
   const llmDef = page.view === 'llm' ? llmReports[page.report] : undefined
   const [segment, setSegment] = useState(llmDef?.all ?? '')
   const activeSource = selectedSources[0] ?? page.defaultSource
@@ -744,7 +822,9 @@ function StandardReportPage({ page, group, client, filters, onApply, selectedSou
   const report = activeSource === 'Semrush' ? semrush.report : gsc.report
   const error = activeSource === 'Semrush' ? semrush.error : gsc.error
   const loading = activeSource === 'Semrush' ? semrush.loading : gsc.loading
+  const loadedFilters = activeSource === 'Semrush' ? semrush.loadedFilters : gsc.loadedFilters
   const refresh = activeSource === 'Semrush' ? semrush.refresh : gsc.refresh
+  const reportFilters = loadedFilters ?? filters
   const initialMetric = page.view === 'traffic' ? (page.channel === 'organic' ? 1 : 2) : null
   const unavailableMessage = page.view === 'llm' && activeSource === 'Semrush'
     ? 'AI Visibility data is unavailable from the verified Semrush snapshot. No ChatGPT mentions, AI citations or LLM referral traffic are being inferred.'
@@ -770,14 +850,22 @@ function StandardReportPage({ page, group, client, filters, onApply, selectedSou
         </div>
         {report && <span className="text-xs text-muted">{activeSource === 'Semrush' ? 'Imported Semrush snapshot' : 'Live Google Search Console'}</span>}
       </div>
-      {loading && <p role="status">Loading live search performance…</p>}
+      {loading && (report
+        ? <p role="status" className="rounded-lg border border-[#dce8df] bg-[#f5faf6] px-3 py-2 text-[13px] text-muted">Updating {filters.grain.toLowerCase()} data… The previous result remains visible until the new period arrives.</p>
+        : <p role="status" className="text-[13px] text-muted">Loading {activeSource ?? 'report'} data…</p>)}
       {error && <p role="alert" className="text-red-700">{error}</p>}
       {page.view === 'gsc' && <button className={compactControl} disabled={loading} onClick={refresh}>Refresh</button>}
       {report
-        ? <ReportContents report={report} filters={filters} onFilters={onApply} format="Graph" type={type} onType={setType} initialMetric={initialMetric}
+        ? <ReportContents report={report} filters={reportFilters} onFilters={onApply} format="Graph" initialMetric={initialMetric}
           extraControl={llmDef ? <Select label={llmDef.filterLabel} value={segment} options={[llmDef.all, ...llmDef.segments]} onChange={setSegment} /> : undefined}
           fileName={`${client.id}-${page.id}`} visibility={visibility} sourceLabel={activeSource ?? 'Sample'} />
-        : <ComingSoon icon={group.icon} message={unavailableMessage} />}
+        : page.view === 'coming-soon'
+          ? <ComingSoon icon={group.icon} message={unavailableMessage} />
+          : loading
+            ? <ReportSkeleton />
+            : error
+              ? <ReportState title="This report could not be loaded" message="The selected source returned an error. Try Refresh when the connection is available." tone="error" />
+              : <ReportState title="No data for this selection" message={unavailableMessage} tone="neutral" />}
     </section>
     <ReportFooter client={client} note={report?.disclaimer ?? 'Prototype · no report data available'} />
   </>
@@ -788,6 +876,31 @@ function ComingSoon({ icon: Icon, message }: { icon: ReportGroup['icon']; messag
     <span className="grid size-11 shrink-0 place-items-center rounded-xl bg-[#e8f6f0] text-[#176655]"><Icon size={20} aria-hidden="true" /></span>
     <div><h2 className="font-display text-lg font-extrabold tracking-tight">Coming Soon</h2><p className="mt-1 leading-6 text-muted">{message}</p></div>
   </div>
+}
+
+function ReportState({ title, message, tone }: { title: string; message: string; tone: 'error' | 'neutral' }) {
+  return <div className={`${card} p-4 sm:p-5 ${tone === 'error' ? 'border-red-200 bg-red-50' : ''}`} role={tone === 'error' ? 'alert' : undefined}>
+    <h2 className="font-display text-lg font-extrabold tracking-tight">{title}</h2>
+    <p className="mt-1 leading-6 text-muted">{message}</p>
+  </div>
+}
+
+function SkeletonBlock({ className }: { className: string }) {
+  return <div aria-hidden="true" className={`animate-pulse rounded-lg bg-[#e8eee8] ${className}`} />
+}
+
+function ReportSkeleton() {
+  return <div className="grid gap-3" aria-label="Loading report" role="status">
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      {[0, 1, 2, 3].map(index => <div key={index} className={`${card} p-3.5`}><SkeletonBlock className="h-3 w-24" /><SkeletonBlock className="mt-3 h-8 w-28" /><SkeletonBlock className="mt-3 h-3 w-20" /></div>)}
+    </div>
+    <div className={`${card} p-3.5`}><SkeletonBlock className="h-4 w-48" /><SkeletonBlock className="mt-2 h-3 w-72 max-w-full" /><SkeletonBlock className="mt-4 h-[220px] w-full" /></div>
+    <div className={`${card} p-3.5`}><SkeletonBlock className="h-4 w-56" /><SkeletonBlock className="mt-4 h-40 w-full" /></div>
+  </div>
+}
+
+function AssistantLoading() {
+  return <div className="grid gap-3" role="status" aria-label="Loading assistant"><SkeletonBlock className="h-5 w-48" /><SkeletonBlock className="h-11 w-full" /><SkeletonBlock className="h-24 w-full" /></div>
 }
 
 function Workspace({ onExit }: { onExit: () => void }) {

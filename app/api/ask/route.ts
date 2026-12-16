@@ -6,6 +6,7 @@ import { loadSemrushAiContext } from '@/lib/semrush-ai-context';
 import { buildSemrushDeck } from '@/lib/source-aware-deck';
 import { getLiveGscReport } from '@/lib/live-reporting';
 import { requireAuth } from '@/lib/require-auth';
+import { assistantSources } from '@/lib/assistant';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -14,10 +15,11 @@ export async function POST(req: Request) {
   const denied = await requireAuth();
   if (denied) return denied;
   try {
-    const { prompt, granularity, sources, client, page, timeline } = (await req.json()) as {
+    const { prompt, granularity, sources, conversation, client, page, timeline } = (await req.json()) as {
       prompt?: string;
       granularity?: 'day' | 'week' | 'month';
       sources?: string[];
+      conversation?: { role?: string; content?: string }[];
       client?: string;
       page?: string;
       timeline?: { start?: string; end?: string; grain?: string; semrushSnapshot?: 'historical' | 'current' };
@@ -27,22 +29,28 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'Ask a question first.' }, { status: 400 });
     }
 
-    const selectedSources = [...new Set((sources ?? ['GSC']).filter(source => source === 'GSC' || source === 'Semrush'))];
+    const selectedSources = assistantSources(sources, prompt);
     if (!selectedSources.length) return NextResponse.json({ error: 'Select GSC, Semrush, or both before asking for a report.' }, { status: 400 });
     if (client && client !== 'Fortinet') return NextResponse.json({ error: `No live connector is configured for ${client}.` }, { status: 422 });
+    const history = (conversation ?? [])
+      .filter(item => (item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string')
+      .slice(-8)
+      .map(item => `${item.role === 'user' ? 'User' : 'Assistant'}: ${item.content!.slice(0, 600)}`)
+      .join('\n');
+    const contextualPrompt = history ? `Previous conversation context:\n${history}\n\nCurrent question:\n${prompt.trim()}` : prompt.trim();
     if (selectedSources.includes('Semrush')) {
       const context = await loadSemrushAiContext(timeline?.semrushSnapshot === 'current' ? 'current' : 'historical');
       if (!context) return NextResponse.json({ error: 'No validated Semrush snapshot is available for this request.' }, { status: 422 });
       const range = timeline?.start && timeline?.end ? { from: timeline.start, to: timeline.end } : { from: `${new Date(Date.now() - 33 * 86400000).toISOString().slice(0, 10)}`, to: new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10) };
       const gsc = selectedSources.includes('GSC') ? await getLiveGscReport(range) : undefined;
-      const deck = await buildSemrushDeck(prompt, context, selectedSources.length > 1, gsc ? { report: gsc, previous: null } : undefined);
+      const deck = await buildSemrushDeck(contextualPrompt, context, selectedSources.length > 1, gsc ? { report: gsc, previous: null } : undefined);
       return NextResponse.json({ deck, sourceContext: { sources: selectedSources, client: client ?? 'Fortinet', page: page ?? 'unknown', reportingPeriod: context.snapshot.reportingPeriod, snapshotType: context.snapshot.snapshotType, coverage: context.snapshot.coverage } });
     }
 
     // Bounds for whichever granularity the question is most likely to use —
     // Claude is told the real coverage so it never asks for empty months.
     const available = new Map<string, Set<string>>(['gsc_clicks', 'gsc_impressions', 'gsc_ctr', 'gsc_position'].map((key) => [key, new Set(['day', 'week', 'month'])]));
-    const spec = await buildDeck(prompt, { bounds: null, today: toISO(new Date()), available });
+    const spec = await buildDeck(contextualPrompt, { bounds: null, today: toISO(new Date()), available });
     const deck = await liveDeck(spec);
 
     return NextResponse.json({ deck });

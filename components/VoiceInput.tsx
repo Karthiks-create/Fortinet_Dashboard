@@ -48,7 +48,11 @@ const ERRORS: Record<string, string> = {
  * Listen once. `onText` gets the live transcript while the person speaks;
  * `onFinal` gets the finished sentence when they stop talking.
  */
-export function useVoiceInput(onText: (text: string) => void, onFinal: (text: string) => void) {
+export function useVoiceInput(
+  onText: (text: string) => void,
+  onFinal: (text: string) => void,
+  options: { autoSubmit?: boolean } = {}
+) {
   const [supported, setSupported] = useState(false);
   const [listening, setListening] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -90,7 +94,7 @@ export function useVoiceInput(onText: (text: string) => void, onFinal: (text: st
       setListening(false);
       rec.current = null;
       const text = finalText.trim();
-      if (text) handlers.current.onFinal(text);
+      if (text && options.autoSubmit !== false) handlers.current.onFinal(text);
     };
 
     setError(null);
@@ -101,7 +105,7 @@ export function useVoiceInput(onText: (text: string) => void, onFinal: (text: st
     } catch {
       setError('Could not start the microphone.');
     }
-  }, []);
+  }, [options.autoSubmit]);
 
   const stop = useCallback(() => rec.current?.stop(), []);
 

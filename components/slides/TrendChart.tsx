@@ -19,6 +19,7 @@ import { METRIC_BY_KEY } from '@/lib/metrics';
 import { compact, formatValue } from '@/lib/format';
 import { formatPeriodLabel } from '@/lib/periods';
 import type { SeriesPoint } from '@/lib/report-types';
+import { chartableMetrics, trendStatus } from '@/lib/assistant';
 import { CHART_COLORS } from './types';
 
 interface Props {
@@ -34,6 +35,8 @@ interface Props {
 
 export function TrendChart({ metrics, series, chart, indexed, granularity, source, height }: Props) {
   const [hidden, setHidden] = useState<Set<string>>(new Set());
+  const chartMetrics = chartableMetrics(metrics, series);
+  const status = trendStatus(metrics, series);
 
   const data = useMemo(() => {
     if (!indexed) {
@@ -42,8 +45,8 @@ export function TrendChart({ metrics, series, chart, indexed, granularity, sourc
     // Indexed mode: every series starts at 0% so metrics of very different
     // magnitude can share one axis. Never two y-axes.
     const bases: Record<string, number> = {};
-    for (const key of metrics) {
-      const first = series.find((p) => typeof p[key] === 'number' && p[key] !== 0);
+    for (const key of chartMetrics) {
+      const first = series.find((p) => typeof p[key] === 'number' && Number.isFinite(p[key]) && p[key] !== 0);
       bases[key] = typeof first?.[key] === 'number' ? (first[key] as number) : 1;
     }
     return series.map((p) => {
@@ -51,13 +54,31 @@ export function TrendChart({ metrics, series, chart, indexed, granularity, sourc
         period: p.period,
         label: formatPeriodLabel(p.period, granularity),
       };
-      for (const key of metrics) {
+      for (const key of chartMetrics) {
         const v = p[key];
-        row[key] = typeof v === 'number' ? ((v - bases[key]) / bases[key]) * 100 : null;
+        row[key] = typeof v === 'number' && Number.isFinite(v) ? ((v - bases[key]) / bases[key]) * 100 : null;
       }
       return row;
     });
-  }, [series, metrics, indexed, granularity]);
+  }, [series, chartMetrics, indexed, granularity]);
+
+  if (status === 'empty') {
+    return (
+      <div className="rounded-xl border border-dashed border-edge bg-white px-4 py-8 text-center">
+        <p className="text-sm font-medium text-ink">No chartable data is available for this response.</p>
+        <p className="mt-1 text-xs text-muted">The source returned no numeric series for the selected metrics.</p>
+      </div>
+    );
+  }
+
+  if (status === 'single-snapshot') {
+    return (
+      <div className="rounded-xl border border-dashed border-edge bg-white px-4 py-8 text-center">
+        <p className="text-sm font-medium text-ink">Single snapshot available</p>
+        <p className="mt-1 text-xs text-muted">A trend needs at least two reporting periods. No trend has been inferred.</p>
+      </div>
+    );
+  }
 
   const toggle = (key: string) =>
     setHidden((prev) => {
@@ -66,7 +87,7 @@ export function TrendChart({ metrics, series, chart, indexed, granularity, sourc
       return next;
     });
 
-  const visible = metrics.filter((m) => !hidden.has(m));
+  const visible = chartMetrics.filter((m) => !hidden.has(m));
   const ChartRoot = chart === 'area' ? AreaChart : chart === 'bar' ? BarChart : LineChart;
 
   const axisTick = { fill: '#5d6670', fontSize: 11 };
@@ -133,7 +154,7 @@ export function TrendChart({ metrics, series, chart, indexed, granularity, sourc
               )}
             />
 
-            {metrics.map((key, i) => {
+            {chartMetrics.map((key, i) => {
               const colour = CHART_COLORS[i % CHART_COLORS.length];
               const isHidden = hidden.has(key);
               if (chart === 'bar') {
