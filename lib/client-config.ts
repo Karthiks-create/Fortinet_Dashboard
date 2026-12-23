@@ -13,8 +13,10 @@ export type BrandRules = {
   brandNames: string[]; productNames: string[]; aliases: string[]; misspellings: string[];
   inferredPatterns: { pattern: string; label: string }[]; exclusions: string[];
 };
+/** A topic (matched by words) or a website section (matched by path). See lib/categories.ts. */
+export type Category = { id: string; name: string; kind: 'topic' | 'section'; aliases: string[]; keywords: string[]; excludeKeywords: string[]; related: string[]; urls: string[]; excludeUrls: string[]; paths: string[]; note: string };
 export type ClientConfig = {
-  id: string; name: string; domain: string; aliases: string[]; brand: BrandRules;
+  id: string; name: string; domain: string; aliases: string[]; brand: BrandRules; categories: Category[];
   sources: Record<string, { status: SourceStatus; label: string; note?: string; property?: string }>;
 };
 
@@ -37,8 +39,20 @@ export function parseClientConfig(raw: unknown): ClientConfig {
   return {
     id: value.id, name: value.name, domain: typeof value.domain === 'string' ? value.domain : '', aliases: list(value.aliases),
     brand: { version: typeof brand.version === 'string' ? brand.version : 'unversioned', note: typeof brand.note === 'string' ? brand.note : '', brandNames: list(brand.brandNames), productNames: list(brand.productNames), aliases: list(brand.aliases), misspellings: list(brand.misspellings), inferredPatterns: patterns, exclusions: list(brand.exclusions) },
+    categories: parseCategories((value.categories as { items?: unknown } | undefined)?.items),
     sources: (value.sources && typeof value.sources === 'object' ? value.sources : {}) as ClientConfig['sources'],
   };
+}
+
+function parseCategories(raw: unknown): Category[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map(item => {
+    const value = (item ?? {}) as Record<string, unknown>;
+    if (typeof value.id !== 'string' || typeof value.name !== 'string' || (value.kind !== 'topic' && value.kind !== 'section')) throw new Error('Each category needs id, name and kind (topic or section).');
+    const category: Category = { id: value.id, name: value.name, kind: value.kind, aliases: list(value.aliases), keywords: list(value.keywords), excludeKeywords: list(value.excludeKeywords), related: list(value.related), urls: list(value.urls), excludeUrls: list(value.excludeUrls), paths: list(value.paths), note: typeof value.note === 'string' ? value.note : '' };
+    if (category.kind === 'section' ? !category.paths.length : !category.keywords.length || !category.urls.length) throw new Error(`Category ${category.id} has no matching rules.`);
+    return category;
+  });
 }
 
 export function loadClientConfig(id = DEFAULT_CLIENT_ID): ClientConfig {

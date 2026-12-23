@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { dataPath, productionMode } from './persistent-data';
 import { serverStopping } from './shutdown';
+import { redisRead, redisScript, sharedKey, sharedStoreEnabled, sharedStoreMissing, SharedStoreError } from './shared-store';
 import { actualCostUsd, upperBoundCostUsd, type ProviderUsage } from './anthropic-pricing';
 
 /**
@@ -22,6 +23,9 @@ import { actualCostUsd, upperBoundCostUsd, type ProviderUsage } from './anthropi
  * - A sealed ledger carries an id and a sequence number. A small guard file, kept
  *   apart from backups, remembers the latest sequence and spend, so putting an older
  *   ledger back is detected and blocks paid requests instead of freeing spent budget.
+ * - On serverless hosting the ledger and its guard live in shared storage. Each update
+ *   replaces both in one atomic step, and only if nobody else changed them since they
+ *   were read; otherwise the limits are checked again on the new ledger.
  */
 
 export const BUDGET_BLOCKED_MESSAGE = 'AI service is temporarily unavailable. Please contact the administrator.';
@@ -35,7 +39,7 @@ export type CallRecord = {
   id: string; interactionId: string | null; model: string | null; reservedUsd: number; actualUsd: number | null; status: CallStatus; createdAt: string; settledAt?: string;
   countedInputTokens?: number; maxOutputTokens?: number; usage?: { input: number; output: number; cacheRead: number; cacheWrite: number }; failure?: string;
 };
-export type Ledger = { version: 2; budgetUsd: number; spentUsd: number; reservedUsd: number; uncertainUsd: number; budgetHistory: { at: string; budgetUsd: number }[]; calls: CallRecord[]; ledgerId?: string; sequence?: number };
+export type Ledger = { version: 2; budgetUsd: number; spentUsd: number; reservedUsd: number; uncertainUsd: number; budgetHistory: { at: string; budgetUsd: number }[]; calls: CallRecord[]; ledgerId?: string; sequence?: number; /** Set when this ledger was moved to shared storage: it may no longer pay for requests. */ movedToShared?: string };
 export type LedgerGuard = { version: 1; ledgerId: string; sequence: number; settledUsd: number; updatedAt: string };
 
 type LedgerV1 = { version: 1; budgetUsd: number; reservedUsd: number; spentUsd: number; calls: { id: string; reservedUsd: number; actualUsd: number | null; status: 'reserved' | 'reconciled' | 'failed'; createdAt: string }[] };
@@ -43,6 +47,13 @@ type LedgerV1 = { version: 1; budgetUsd: number; reservedUsd: number; spentUsd: 
 const globalLocks = globalThis as typeof globalThis & { __anthropicLedgerLocks?: Map<string, Promise<void>> };
 const locks = (globalLocks.__anthropicLedgerLocks ??= new Map<string, Promise<void>>()); // shared across route bundles
 export const ledgerPath = () => path.resolve(process.env.ANTHROPIC_BUDGET_LEDGER_PATH || dataPath('anthropic', 'ledger.json'));
+const LOCAL_HOST = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/;
+/** Scripted clients and local stand-ins must use a temporary ledger; the project's own one records real spend only. */
+export function assertRealLedgerIsForRealRequests(scriptedClient: boolean) {
+  if (!scriptedClient && !LOCAL_HOST.test(process.env.ANTHROPIC_BASE_URL ?? '')) return;
+  const real = sharedStoreEnabled() ? !LOCAL_HOST.test(process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '') : ledgerPath() === path.resolve('data', 'anthropic', 'ledger.json');
+  if (real) throw new Error('Refused: a simulated Claude client must not write to the real spend ledger. Set ANTHROPIC_BUDGET_LEDGER_PATH to a temporary file.');
+}
 export const guardPath = () => path.resolve(process.env.ANTHROPIC_LEDGER_GUARD_PATH || (process.env.ANTHROPIC_BUDGET_LEDGER_PATH ? `${ledgerPath()}.guard` : dataPath('guard', 'anthropic-ledger-guard.json')));
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const now = () => new Date().toISOString();
@@ -60,6 +71,71 @@ export function maxInteractionUsd() {
   const value = Number(process.env.ANTHROPIC_MAX_COST_PER_INTERACTION_USD ?? 0.02);
   return Number.isFinite(value) && value >= 0 ? value : 0;
 }
+
+// ---------------------------------------------------------------- shared storage
+
+const ledgerKey = () => sharedKey('ledger');
+const guardKey = () => sharedKey('ledger-guard');
+const SERVERLESS_BLOCK = 'serverless hosting without shared storage: a local ledger is not shared across instances';
+const sharedFailure = (error: unknown, action: string) => error instanceof SharedStoreError ? new BudgetBlockedError(`shared ledger ${action} (${error.reason})`) : error;
+
+/** Both records in one atomic read; `guard` is the exact text the next update must still find. */
+export async function readSharedRecords(): Promise<{ ledger: string | null; guard: string | null }> {
+  try {
+    const [ledger, guard] = await redisRead(['MGET', ledgerKey(), guardKey()]) as (string | null)[];
+    return { ledger: ledger ?? null, guard: guard ?? null };
+  } catch (error) { throw sharedFailure(error, 'inaccessible'); }
+}
+
+const REPLACE = `
+if (redis.call('GET', KEYS[2]) or '') ~= ARGV[1] then return 0 end
+if ARGV[1] == '' and ARGV[4] ~= 'replace' and redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+redis.call('SET', KEYS[1], ARGV[2])
+redis.call('SET', KEYS[2], ARGV[3])
+return 1`;
+
+/** Writes ledger and guard together. False: someone else updated them first, and nothing was written. */
+export async function writeSharedLedger(value: Ledger, expectedGuard: string | null, options: { replace?: boolean } = {}): Promise<boolean> {
+  const next: Ledger = { ...value, sequence: (value.sequence ?? 0) + 1 };
+  try { return await redisScript(REPLACE, [ledgerKey(), guardKey()], [expectedGuard ?? '', JSON.stringify(next), JSON.stringify(guardOf(next)), options.replace ? 'replace' : 'keep']) === 1; }
+  catch (error) { throw sharedFailure(error, 'cannot be written'); }
+}
+
+/**
+ * The only way requests change the ledger. `change` returns null to leave it as it is, and may run
+ * again on a newer ledger. `repeatable`: a change that recognises when it was already made (settling
+ * a call), so it is tried again after a connection problem that left the outcome unknown.
+ */
+async function updateLedger<T>(change: (ledger: Ledger) => { result: T } | null, options: { repeatable?: boolean } = {}): Promise<T | null> {
+  if (!sharedStoreEnabled()) return withLock(async () => {
+    const ledger = await readLedger(); const changed = change(ledger);
+    if (!changed) return null;
+    await writeLedger(ledger); return changed.result;
+  });
+  let unconfirmed: { result: T } | null = null; let failures = 0;
+  for (const started = Date.now(); Date.now() - started < 15_000;) {
+    try {
+      const records = await readSharedRecords(); const ledger = verifiedLedger(records.ledger, records.guard);
+      const changed = change(ledger);
+      if (!changed) return unconfirmed?.result ?? null;
+      unconfirmed = changed;
+      if (await writeSharedLedger(ledger, records.guard)) return changed.result;
+      unconfirmed = null;
+    } catch (error) { if (!options.repeatable || !(error instanceof BudgetBlockedError) || (failures += 1) > 2) throw error; }
+    await sleep(15 + Math.random() * 120);
+  }
+  throw new BudgetBlockedError('shared ledger is busy');
+}
+
+/** Shared storage always follows the production rules: a missing, damaged or outdated ledger blocks. */
+function verifiedLedger(raw: string | null, guardRaw: string | null): Ledger {
+  if (raw === null) throw new BudgetBlockedError('shared ledger missing; run "npm run ledger -- --shared status"');
+  const ledger = parseLedger(raw);
+  checkGuard(ledger, guardRaw === null ? null : parseGuard(guardRaw), true);
+  return withCurrentBudget(ledger);
+}
+
+// ---------------------------------------------------------------- local files
 
 async function withFileLock<T>(fn: () => Promise<T>): Promise<T> {
   const lockFile = `${ledgerPath()}.lock`;
@@ -104,6 +180,7 @@ async function abandoned(lockFile: string) {
 }
 
 export async function withLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (sharedStoreMissing()) throw new BudgetBlockedError(SERVERLESS_BLOCK);
   const key = ledgerPath();
   const previous = locks.get(key) ?? Promise.resolve();
   let release!: () => void;
@@ -123,6 +200,8 @@ function migrate(value: LedgerV1): Ledger {
 }
 
 export async function readLedger(): Promise<Ledger> {
+  if (sharedStoreMissing()) throw new BudgetBlockedError(SERVERLESS_BLOCK);
+  if (sharedStoreEnabled()) { const records = await readSharedRecords(); return verifiedLedger(records.ledger, records.guard); }
   // Read before the ledger: an update in between can then only make the ledger look newer, never outdated.
   const guard = await readGuard().catch((error: unknown) => error as BudgetBlockedError);
   let raw: string | null = null;
@@ -134,7 +213,12 @@ export async function readLedger(): Promise<Ledger> {
   if (raw === null) { const budgetUsd = configuredBudgetUsd(); return { version: 2, budgetUsd, spentUsd: 0, reservedUsd: 0, uncertainUsd: 0, budgetHistory: [{ at: now(), budgetUsd }], calls: [] }; }
   // A corrupt ledger must never be silently replaced by an empty one.
   const ledger = parseLedger(raw);
+  if (ledger.movedToShared) throw new BudgetBlockedError('this ledger was moved to shared storage; the budget is counted there');
   checkGuard(ledger, guard);
+  return withCurrentBudget(ledger);
+}
+
+function withCurrentBudget(ledger: Ledger) {
   const budgetUsd = configuredBudgetUsd();
   if (ledger.budgetUsd !== budgetUsd) { ledger.budgetUsd = budgetUsd; ledger.budgetHistory.push({ at: now(), budgetUsd }); }
   return ledger;
@@ -176,6 +260,10 @@ export async function readGuard(): Promise<LedgerGuard | null> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw new BudgetBlockedError('ledger guard inaccessible');
   }
+  return parseGuard(raw);
+}
+
+export function parseGuard(raw: string): LedgerGuard {
   try {
     const guard = JSON.parse(raw) as LedgerGuard;
     if (guard.version === 1 && typeof guard.ledgerId === 'string' && Number.isInteger(guard.sequence) && Number.isFinite(guard.settledUsd)) return guard;
@@ -185,13 +273,13 @@ export async function readGuard(): Promise<LedgerGuard | null> {
 
 export const settledUsd = (ledger: Ledger) => ledger.spentUsd + ledger.uncertainUsd;
 
-function checkGuard(ledger: Ledger, guard: LedgerGuard | BudgetBlockedError | null) {
+function checkGuard(ledger: Ledger, guard: LedgerGuard | BudgetBlockedError | null, strict = productionMode()) {
   if (!ledger.ledgerId) {
-    if (productionMode()) throw new BudgetBlockedError('ledger not prepared for production; run "npm run ledger -- seal" or "migrate"');
+    if (strict) throw new BudgetBlockedError('ledger not prepared for production; run "npm run ledger -- seal" or "migrate"');
     return;
   }
   if (guard instanceof Error) throw guard;
-  if (!guard) { if (productionMode()) throw new BudgetBlockedError('ledger guard missing; run "npm run ledger -- restore"'); return; }
+  if (!guard) { if (strict) throw new BudgetBlockedError('ledger guard missing; run "npm run ledger -- restore"'); return; }
   if (guard.ledgerId !== ledger.ledgerId) throw new BudgetBlockedError('a different ledger was put in place; run "npm run ledger -- restore"');
   if ((ledger.sequence ?? 0) < guard.sequence || settledUsd(ledger) < guard.settledUsd - 1e-9) throw new BudgetBlockedError('an outdated ledger was put in place; run "npm run ledger -- restore"');
 }
@@ -204,8 +292,9 @@ export async function writeLedger(value: Ledger) {
   try { await writeDurably(target, `${JSON.stringify(value, null, 2)}\n`); } catch (error) { throw new BudgetBlockedError(`ledger cannot be written (${(error as NodeJS.ErrnoException).code ?? 'unknown'})`); }
   if (value.ledgerId) await writeGuard(value);
 }
+const guardOf = (ledger: Ledger): LedgerGuard => ({ version: 1, ledgerId: ledger.ledgerId!, sequence: ledger.sequence ?? 0, settledUsd: settledUsd(ledger), updatedAt: now() });
 export async function writeGuard(ledger: Ledger) {
-  const guard: LedgerGuard = { version: 1, ledgerId: ledger.ledgerId!, sequence: ledger.sequence ?? 0, settledUsd: settledUsd(ledger), updatedAt: now() };
+  const guard = guardOf(ledger);
   try { await writeDurably(guardPath(), `${JSON.stringify(guard, null, 2)}\n`); } catch (error) { throw new BudgetBlockedError(`ledger guard cannot be written (${(error as NodeJS.ErrnoException).code ?? 'unknown'})`); }
 }
 
@@ -224,7 +313,6 @@ function keepInterruptedReservations(ledger: Ledger) {
 
 /** Throws before any data is sent to the AI provider when spending could not be recorded. */
 export async function assertLedgerReady() {
-  if (process.env.VERCEL) throw new BudgetBlockedError('local ledger is not shared across serverless instances');
   if (serverStopping()) throw new BudgetBlockedError('server is stopping');
   return readLedger();
 }
@@ -244,55 +332,51 @@ export class InteractionBudget {
 export type Reservation = { id: string; reservedUsd: number; inputBound: number; longContext: boolean; model: string };
 
 export async function reserveAnthropicCall(interaction: InteractionBudget, model: string, countedInputTokens: number, maxOutputTokens: number): Promise<Reservation> {
-  if (process.env.VERCEL) throw new BudgetBlockedError('local ledger is not shared across serverless instances');
   if (serverStopping()) throw new BudgetBlockedError('server is stopping');
   const bound = upperBoundCostUsd(model, countedInputTokens, maxOutputTokens);
   if (!Number.isFinite(bound.costUsd) || bound.costUsd <= 0) throw new BudgetBlockedError('invalid cost estimate');
   if (interaction.committedUsd + bound.costUsd > interaction.maxUsd) throw new BudgetBlockedError(`interaction limit: ${(interaction.committedUsd + bound.costUsd).toFixed(6)} > ${interaction.maxUsd}`);
-  return withLock(async () => {
-    const ledger = await readLedger();
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  await updateLedger(ledger => {
     keepInterruptedReservations(ledger);
     const day = now().slice(0, 10);
     const dailyLimit = Number(process.env.ANTHROPIC_DAILY_REQUEST_LIMIT ?? 100);
     if (Number.isFinite(dailyLimit) && ledger.calls.filter(call => call.createdAt.startsWith(day)).length >= dailyLimit) throw new BudgetBlockedError('daily request limit');
     const cap = effectiveCapUsd();
     if (committedUsd(ledger) + bound.costUsd > cap) throw new BudgetBlockedError(`cumulative cap: ${(committedUsd(ledger) + bound.costUsd).toFixed(6)} > ${cap}`);
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     ledger.reservedUsd += bound.costUsd;
     ledger.calls.push({ id, interactionId: interaction.id, model, reservedUsd: bound.costUsd, actualUsd: null, status: 'reserved', createdAt: now(), countedInputTokens, maxOutputTokens });
-    await writeLedger(ledger);
-    interaction.committedUsd += bound.costUsd;
-    return { id, reservedUsd: bound.costUsd, inputBound: bound.inputBound, longContext: bound.longContext, model };
+    return { result: true };
   });
+  interaction.committedUsd += bound.costUsd;
+  return { id, reservedUsd: bound.costUsd, inputBound: bound.inputBound, longContext: bound.longContext, model };
 }
 
 export type Settlement = { kind: 'success'; usage: ProviderUsage } | { kind: 'not_billed'; failure: string } | { kind: 'uncertain'; failure: string };
 
 export async function settleAnthropicCall(interaction: InteractionBudget, reservation: Reservation, outcome: Settlement) {
-  return withLock(async () => {
-    const ledger = await readLedger();
+  const actual = outcome.kind === 'success' ? actualCostUsd(reservation.model, outcome.usage) : null;
+  const cost = await updateLedger(ledger => {
     const call = ledger.calls.find(item => item.id === reservation.id);
     if (!call || call.status !== 'reserved') return null;
     ledger.reservedUsd = Math.max(ledger.reservedUsd - call.reservedUsd, 0);
-    interaction.committedUsd -= call.reservedUsd;
     call.settledAt = now();
-    let cost = 0;
-    if (outcome.kind === 'success') {
-      const actual = actualCostUsd(reservation.model, outcome.usage);
-      cost = actual.costUsd;
-      call.status = 'reconciled'; call.actualUsd = cost; call.usage = { input: actual.input, output: actual.output, cacheRead: actual.cacheRead, cacheWrite: actual.cacheWrite };
-      ledger.spentUsd += cost;
-      interaction.committedUsd += cost; interaction.actualUsd += cost; interaction.paidCalls += 1; interaction.inputTokens += actual.promptTokens; interaction.outputTokens += actual.output;
+    if (actual) {
+      call.status = 'reconciled'; call.actualUsd = actual.costUsd; call.usage = { input: actual.input, output: actual.output, cacheRead: actual.cacheRead, cacheWrite: actual.cacheWrite };
+      ledger.spentUsd += actual.costUsd;
     } else if (outcome.kind === 'uncertain') {
       call.status = 'uncertain'; call.failure = outcome.failure.slice(0, 200);
       ledger.uncertainUsd += call.reservedUsd;
-      interaction.committedUsd += call.reservedUsd;
-    } else {
+    } else if (outcome.kind === 'not_billed') {
       call.status = 'released'; call.failure = outcome.failure.slice(0, 200);
     }
-    await writeLedger(ledger);
-    return cost;
-  });
+    return { result: actual?.costUsd ?? 0 };
+  }, { repeatable: true });
+  if (cost === null) return null;
+  // The interaction limit follows once the ledger has the record.
+  if (outcome.kind !== 'uncertain') interaction.committedUsd += cost - reservation.reservedUsd;
+  if (actual) { interaction.actualUsd += cost; interaction.paidCalls += 1; interaction.inputTokens += actual.promptTokens; interaction.outputTokens += actual.output; }
+  return cost;
 }
 
 /**

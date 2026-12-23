@@ -1,6 +1,7 @@
 import { mkdirSync, openSync, closeSync, fsyncSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import path from 'node:path';
 import { dataPath } from './persistent-data';
+import { redis, redisRead, sharedKey, sharedStoreEnabled } from './shared-store';
 
 /**
  * Sessions ended by signing out. Kept until the session would have expired
@@ -37,6 +38,7 @@ export function revokeSession(sid: string, expiresAt: number) {
   const current = state();
   for (const [known, expires] of current.revoked) if (expires <= seconds()) current.revoked.delete(known);
   current.revoked.set(sid, expiresAt); // effective immediately, also when saving fails
+  if (sharedStoreEnabled()) return; // kept in shared storage instead of a file (revokeShared)
   try {
     mkdirSync(path.dirname(current.file), { recursive: true, mode: 0o700 });
     const temporary = `${current.file}.${process.pid}.tmp`;
@@ -44,6 +46,14 @@ export function revokeSession(sid: string, expiresAt: number) {
     try { writeSync(handle, JSON.stringify({ version: 1, notBefore: current.notBefore, revoked: Object.fromEntries(current.revoked) })); fsyncSync(handle); } finally { closeSync(handle); }
     renameSync(temporary, current.file);
   } catch (error) { console.error('[auth] a signed-out session could not be saved:', (error as NodeJS.ErrnoException).code ?? 'unknown error'); }
+}
+
+/** With shared storage, signing out applies to every instance; the entry is kept until the session would have expired. */
+export async function revokeShared(sid: string, expiresAt: number) {
+  if (sharedStoreEnabled()) await redis(['SET', sharedKey('signed-out', sid), 1, 'EX', Math.max(expiresAt - seconds(), 1)]);
+}
+export async function isRevokedShared(sid: string) {
+  return sharedStoreEnabled() && await redisRead(['EXISTS', sharedKey('signed-out', sid)]) !== 0;
 }
 
 /** Simulates a server restart (tests). */

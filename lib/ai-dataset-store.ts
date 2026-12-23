@@ -23,7 +23,7 @@ export type DatasetCoverage = { rows: number; gscRequests: number; truncated: bo
  * `supporting` = other tables that support the answer (e.g. weekly totals).
  */
 export type DatasetRole = 'result' | 'full' | 'supporting';
-type DatasetMeta = { owner: string; kind: string; role?: DatasetRole; title: string; range: { start: string; end: string }; columns: DatasetColumn[]; coverage: DatasetCoverage };
+export type DatasetMeta = { owner: string; kind: string; role?: DatasetRole; title: string; range: { start: string; end: string }; columns: DatasetColumn[]; coverage: DatasetCoverage };
 /** `rows` builds the row objects on each access; use rowAt/pageDataset/csvChunks for large tables. */
 export type StoredDataset = DatasetMeta & { readonly id: string; readonly createdAt: number; readonly totalRows: number; readonly rows: DatasetRow[]; rowAt(index: number): DatasetRow; cell(index: number, key: string): DatasetCell };
 /** `shared`: identifies the retrieved rows; datasets with the same key and rows (in any order) share one copy. */
@@ -58,7 +58,7 @@ function buildColumn(rows: readonly DatasetRow[], key: string): Column {
 class CompactTable {
   readonly keys: string[]; readonly length: number; readonly bytes: number;
   private readonly columns = new Map<string, Column>();
-  constructor(rows: readonly DatasetRow[]) {
+  constructor(rows: readonly DatasetRow[], readonly id: string = crypto.randomUUID()) {
     const keys = new Set<string>();
     for (const row of rows) for (const key in row) keys.add(key);
     this.keys = [...keys]; this.length = rows.length;
@@ -69,14 +69,17 @@ class CompactTable {
 }
 
 class DatasetRecord implements StoredDataset {
-  readonly id = crypto.randomUUID(); readonly createdAt = Date.now();
+  readonly id: string; readonly createdAt: number;
   readonly owner: string; readonly kind: string; readonly role?: DatasetRole; readonly title: string;
   readonly range: { start: string; end: string }; readonly columns: DatasetColumn[]; readonly coverage: DatasetCoverage;
   readonly #table: CompactTable; readonly #order: Uint32Array | null;
-  constructor(meta: DatasetMeta, table: CompactTable, order: Uint32Array | null) {
+  constructor(meta: DatasetMeta, table: CompactTable, order: Uint32Array | null, id: string = crypto.randomUUID(), createdAt = Date.now()) {
+    this.id = id; this.createdAt = createdAt;
     this.owner = meta.owner; this.kind = meta.kind; this.role = meta.role; this.title = meta.title; this.range = meta.range; this.columns = meta.columns; this.coverage = meta.coverage;
     this.#table = table; this.#order = order;
   }
+  get table() { return this.#table; }
+  get order() { return this.#order; }
   get totalRows() { return this.#table.length; }
   cell(index: number, key: string) { return this.#table.cell(this.#order ? this.#order[index] : index, key); }
   rowAt(index: number) { const row: DatasetRow = {}; for (const key of this.#table.keys) row[key] = this.cell(index, key); return row; }
@@ -95,7 +98,8 @@ function orderIn(table: CompactTable, rows: readonly DatasetRow[], rowKey: strin
 
 // ---------------------------------------------------------------- store
 
-const store = () => boundedStore<StoredDataset>('datasets', { maxBytes: () => envNumber('DATASET_STORE_MAX_MB', 512, 1, 8192) * MB, maxEntries: 1000, ttlMs: () => envNumber('DATASET_TTL_MINUTES', 60, 1, 720) * 60_000 });
+export const datasetTtlMs = () => envNumber('DATASET_TTL_MINUTES', 60, 1, 720) * 60_000;
+const store = () => boundedStore<StoredDataset>('datasets', { maxBytes: () => envNumber('DATASET_STORE_MAX_MB', process.env.VERCEL ? 256 : 512, 1, 8192) * MB, maxEntries: 1000, ttlMs: datasetTtlMs });
 const globalTables = globalThis as typeof globalThis & { __datasetTables?: Map<string, WeakRef<CompactTable>> };
 const tables = (globalTables.__datasetTables ??= new Map());
 
@@ -112,6 +116,34 @@ export function saveDataset({ rows, shared, ...meta }: DatasetInput): StoredData
   if (!stored) throw new DatasetTooLargeError();
   if (shared && !known) tables.set(shared.key, new WeakRef(table));
   return dataset;
+}
+
+// ---------------------------------------------------------------- shared storage
+
+/** A dataset without its rows, which are stored once per table (`tableId`), column by column. */
+export type DatasetParts = { meta: DatasetMeta; id: string; createdAt: number; tableId: string; order: string | null };
+export type TableData = { length: number; columns: Record<string, DatasetCell[]> };
+
+export function datasetParts(dataset: StoredDataset): DatasetParts {
+  const { table, order, owner, kind, role, title, range, columns, coverage, id, createdAt } = dataset as DatasetRecord;
+  return { meta: { owner, kind, role, title, range, columns, coverage }, id, createdAt, tableId: table.id, order: order ? Buffer.from(order.buffer, order.byteOffset, order.byteLength).toString('base64') : null };
+}
+export function tableData(dataset: StoredDataset): TableData {
+  const { table } = dataset as DatasetRecord;
+  return { length: table.length, columns: Object.fromEntries(table.keys.map(key => [key, Array.from({ length: table.length }, (_, index) => table.cell(index, key))])) };
+}
+const sharedTable = (id: string) => tables.get(`shared|${id}`)?.deref();
+export const hasTable = (id: string) => sharedTable(id) !== undefined;
+/** Puts a dataset read from shared storage into memory, under its original id. */
+export function putDataset({ meta, id, createdAt, tableId, order }: DatasetParts, data: TableData | null) {
+  const keys = data ? Object.keys(data.columns) : [];
+  const table = sharedTable(tableId) ?? (data ? new CompactTable(Array.from({ length: data.length }, (_, index) => Object.fromEntries(keys.map(key => [key, data.columns[key][index]]))), tableId) : null);
+  if (!table) return;
+  const bytes = order ? Buffer.from(order, 'base64') : null;
+  const positions = bytes ? new Uint32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)) : null;
+  const key = `shared|${tableId}`;
+  if (!store().set(id, new DatasetRecord(meta, table, positions, id, createdAt), 1024 + estimateBytes(meta) + (positions?.byteLength ?? 0), { shared: { key, bytes: table.bytes } })) throw new DatasetTooLargeError();
+  tables.set(key, new WeakRef(table));
 }
 
 /** Returns a dataset only to the login session that created it. */

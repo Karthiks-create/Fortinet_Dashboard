@@ -28,6 +28,8 @@ export function meteredRequestsEnabled(env: Partial<NodeJS.ProcessEnv> = process
 }
 
 export function assertMeteredRequestAllowed(input: { report: string; expectedMaxUnits?: number; bounded?: boolean }, env: Partial<NodeJS.ProcessEnv> = process.env) {
+  // The unit ledger is a local file: serverless instances could not see each other's consumption.
+  if (env.VERCEL) throw new Error('Metered Semrush requests are not available on serverless hosting.');
   if (!meteredRequestsEnabled(env)) throw new Error(`Metered Semrush requests are disabled for ${input.report}. Set both explicit authorization flags only after reviewing the provider cost.`);
   if (!input.bounded || !Number.isFinite(input.expectedMaxUnits)) throw new Error(`Semrush request ${input.report} has no conservative bounded cost; authorization is required before execution.`);
   if (input.expectedMaxUnits! > SEMRUSH_ADDITIONAL_BUDGET) throw new Error(`Semrush request ${input.report} exceeds the configured additional budget.`);

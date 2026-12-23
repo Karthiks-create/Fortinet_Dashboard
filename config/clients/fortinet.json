@@ -31,6 +31,37 @@
     ],
     "exclusions": ["fortnite", "fortune", "fort dodge", "fort worth", "fort lauderdale", "fort myers", "fortlex", "fortify", "fortified", "fortification", "fortitude", "fortissimo"]
   },
+  "categories": {
+    "version": "2026-12-23",
+    "$comment": "Topics (kind topic) are matched by words: \"keywords\" in search queries, \"urls\" as whole words in the page path. Website sections (kind section) are matched by the start of the page path, in every language version (/uk/, /jp/ ...). A space or hyphen in a term also matches the other, or neither (sd-wan, sd wan, sdwan); a plural s is allowed. \"related\" terms are used only when a question asks for related keywords. All URL terms and paths were checked against the pages Search Console reported for November 2026.",
+    "items": [
+      { "id": "sase", "name": "SASE", "kind": "topic", "aliases": ["secure access service edge", "fortisase"], "keywords": ["sase", "secure access service edge", "fortisase"], "urls": ["sase", "fortisase", "secure-access-service-edge"], "related": ["sse", "security service edge", "casb", "secure web gateway"] },
+      { "id": "sd-wan", "name": "SD-WAN", "kind": "topic", "aliases": ["sdwan", "sd wan", "software defined wan"], "keywords": ["sd-wan", "software-defined wan", "software defined wide area network"], "urls": ["sd-wan"], "related": ["mpls", "wan optimization"] },
+      { "id": "ztna", "name": "ZTNA", "kind": "topic", "aliases": ["zero trust network access"], "keywords": ["ztna", "zero trust network access"], "urls": ["ztna", "zero-trust-network-access"], "related": ["zero trust"] },
+      { "id": "zero-trust", "name": "Zero Trust", "kind": "topic", "aliases": ["zero-trust", "zerotrust"], "keywords": ["zero trust", "ゼロトラスト", "零信任", "제로 트러스트", "confianza cero"], "urls": ["zero-trust"], "related": ["ztna", "least privilege"] },
+      { "id": "ngfw", "name": "NGFW", "kind": "topic", "aliases": ["next generation firewall", "next gen firewall"], "keywords": ["ngfw", "next generation firewall", "next gen firewall"], "urls": ["ngfw", "next-generation-firewall", "next-gen-firewall"], "related": ["fortigate"] },
+      { "id": "firewall", "name": "Firewall", "kind": "topic", "aliases": ["firewalls"], "keywords": ["firewall", "ファイアウォール", "防火牆", "防火墙", "방화벽", "pare feu", "cortafuegos"], "urls": ["firewall"], "related": ["ngfw", "fortigate"] },
+      { "id": "network-security", "name": "Network Security", "kind": "topic", "aliases": [], "keywords": ["network security"], "urls": ["network-security"], "related": ["network access control", "intrusion prevention system"] },
+      { "id": "cloud-security", "name": "Cloud Security", "kind": "topic", "aliases": [], "keywords": ["cloud security"], "urls": ["cloud-security"], "related": ["cnapp", "cspm", "casb"] },
+      { "id": "endpoint-security", "name": "Endpoint Security", "kind": "topic", "aliases": ["endpoint protection", "endpoint"], "keywords": ["endpoint"], "urls": ["endpoint"], "related": ["edr", "xdr", "forticlient"] },
+      { "id": "secure-access", "name": "Secure Access", "kind": "topic", "aliases": [], "keywords": ["secure access"], "excludeKeywords": ["secure access service edge"], "urls": ["secure-access"], "excludeUrls": ["secure-access-service-edge"], "related": ["ztna", "sase"], "note": "Does not include Secure Access Service Edge (SASE). On fortinet.com the URL term is mostly used by the FortiSwitch Secure Access series." },
+      { "id": "email-security", "name": "Email Security", "kind": "topic", "aliases": [], "keywords": ["email security"], "urls": ["email-security"], "related": ["fortimail", "phishing"] },
+      { "id": "ot-security", "name": "OT Security", "kind": "topic", "aliases": ["operational technology security"], "keywords": ["ot security", "operational technology security"], "urls": ["ot-security"], "related": ["scada", "ics security"] },
+      { "id": "ai-security", "name": "AI Security", "kind": "topic", "aliases": [], "keywords": ["ai security"], "urls": ["ai-security"], "related": [] },
+      { "id": "siem", "name": "SIEM", "kind": "topic", "aliases": [], "keywords": ["siem", "fortisiem"], "urls": ["siem", "fortisiem"], "related": ["soar", "security information and event management"] },
+      { "id": "casb", "name": "CASB", "kind": "topic", "aliases": ["cloud access security broker"], "keywords": ["casb", "cloud access security broker"], "urls": ["casb"], "related": [] },
+      { "id": "vpn", "name": "VPN", "kind": "topic", "aliases": ["virtual private network"], "keywords": ["vpn", "virtual private network"], "urls": ["vpn"], "related": ["ipsec"] },
+      { "id": "cyberglossary", "name": "Cyberglossary", "kind": "section", "aliases": ["cyber glossary", "glossary"], "paths": ["/resources/cyberglossary"] },
+      { "id": "articles", "name": "Articles", "kind": "section", "aliases": ["article pages", "resource articles"], "paths": ["/resources/articles"] },
+      { "id": "products", "name": "Product pages", "kind": "section", "aliases": ["products pages", "product page", "products section", "product section"], "paths": ["/products"] },
+      { "id": "solutions", "name": "Solution pages", "kind": "section", "aliases": ["solutions pages", "solution page", "solutions section", "solution section"], "paths": ["/solutions"] },
+      { "id": "blog", "name": "Blog", "kind": "section", "aliases": ["blogs", "blog posts", "blog pages", "blog articles"], "paths": ["/blog"] },
+      { "id": "data-sheets", "name": "Data sheets", "kind": "section", "aliases": ["datasheets", "data sheet pages"], "paths": ["/resources/data-sheets", "/content/dam/fortinet/assets/data-sheets"] },
+      { "id": "support", "name": "Support pages", "kind": "section", "aliases": ["support section"], "paths": ["/support"] },
+      { "id": "training", "name": "Training pages", "kind": "section", "aliases": ["training section"], "paths": ["/training", "/training-certification", "/nse-training"] },
+      { "id": "newsroom", "name": "Newsroom", "kind": "section", "aliases": ["press releases", "news pages"], "paths": ["/corporate/about-us/newsroom"] }
+    ]
+  },
   "sources": {
     "gsc": { "status": "connected", "label": "Google Search Console", "property": "fortinet.com" },
     "semrush": { "status": "stored_snapshots", "label": "Semrush", "note": "Stored snapshots only. Live Semrush retrieval is disabled in Ask AI because it consumes metered API units." },

@@ -5,6 +5,8 @@ const nextConfig = {
   serverExternalPackages: ['pptxgenjs'],
   // Ledgers, snapshots and recorded data never become part of a build.
   outputFileTracingExcludes: { '/*': ['./data/**/*', './.env*'] },
+  // Files read at run time; serverless bundles contain only what is listed or imported.
+  outputFileTracingIncludes: { '/api/**': ['./config/clients/*.json'], '/api/export/pptx': ['./public/leadwalnut.png'] },
   async headers() {
     return [{ source: '/:path*', headers: [
       { key: 'X-Content-Type-Options', value: 'nosniff' },

@@ -1,9 +1,11 @@
+import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
-import { gunzip, gzip } from 'node:zlib';
+import { createGunzip, gzip } from 'node:zlib';
 import { NextResponse } from 'next/server';
 import { getGoogleAccessToken } from '@/lib/connectors/google-auth';
 import { expectedErrorResponse } from '@/lib/api-errors';
 import { boundedStore, envNumber, MB } from '@/lib/memory-budget';
+import { streamNode } from '@/lib/stream-response';
 import { withLargeRequestSlot } from '@/lib/request-gate';
 import { requireAuth } from '@/lib/require-auth';
 import { intervalRanges, rankingSummary, type TimelineGrain } from '@/lib/gsc-timeline';
@@ -18,9 +20,9 @@ type PagedRows = { rows: GscRow[]; truncated: boolean; pages: number };
 const reports = () => boundedStore<Buffer>('dashboard', { maxBytes: () => envNumber('DASHBOARD_CACHE_MAX_MB', 64, 1, 1024) * MB, maxEntries: 200, ttlMs: () => 60_000 });
 const inProgress = new Map<string, Promise<Buffer>>();
 
-/** Sent uncompressed: Next.js drops a content-encoding set here, and compresses responses itself. */
+/** Streamed, because a complete report exceeds the response limit of serverless hosting. Uncompressed: Next.js and Vercel compress responses themselves. */
 async function reportResponse(body: Buffer) {
-  return new NextResponse(new Uint8Array(await promisify(gunzip)(body)), { headers: { 'content-type': 'application/json' } });
+  return new NextResponse(streamNode(Readable.from([body]).pipe(createGunzip())), { headers: { 'content-type': 'application/json' } });
 }
 
 function dateRange(searchParams: URLSearchParams) {

@@ -1,10 +1,12 @@
+import { createHmac } from 'node:crypto';
 import { isIP } from 'node:net';
 import { envNumber } from './memory-budget';
+import { redisScript, serverless, sharedKey, sharedStoreEnabled } from './shared-store';
 
 /**
  * Limits failed sign-ins per client address, plus a much higher limit for all
  * addresses together (the password is shared, so guesses could be spread out).
- * In memory: the application runs as a single instance.
+ * In memory for a single instance; counted in shared storage on serverless hosting.
  */
 type Window = { failures: number; resets: number };
 const globalWindows = globalThis as typeof globalThis & { __loginFailures?: Map<string, Window> };
@@ -16,10 +18,10 @@ const windowMs = () => envNumber('LOGIN_WINDOW_MINUTES', 15, 1, 1440) * 60_000;
 const perClient = () => envNumber('LOGIN_MAX_FAILURES', 10, 1, 1000);
 const overall = () => envNumber('LOGIN_MAX_FAILURES_TOTAL', 200, 1, 100_000);
 
-/** The address set by our own reverse proxy; client-supplied headers are ignored unless TRUST_PROXY=true. */
+/** The address set by our own reverse proxy (or by Vercel, which overwrites x-forwarded-for); client-supplied headers are ignored unless TRUST_PROXY=true. */
 export function clientAddress(headers: Headers) {
-  if (process.env.TRUST_PROXY !== 'true') return 'direct';
-  const address = (headers.get('x-real-ip') ?? '').trim();
+  if (!serverless() && process.env.TRUST_PROXY !== 'true') return 'direct';
+  const address = (serverless() ? (headers.get('x-forwarded-for') ?? '').split(',')[0] : headers.get('x-real-ip') ?? '').trim();
   const version = isIP(address);
   if (!version) return 'unknown';
   if (version === 4) return address;
@@ -55,5 +57,36 @@ export function recordLoginFailure(client: string, now = Date.now()) {
   }
 }
 export function recordLoginSuccess(client: string) { windows.delete(client); }
+
+// ---------------------------------------------------------------- used by the sign-in route
+
+/** Counts the attempt before the password is checked, so parallel guesses cannot pass the limit together. */
+const ADMIT = `
+local own = tonumber(redis.call('GET', KEYS[1]) or '0')
+local all = tonumber(redis.call('GET', KEYS[2]) or '0')
+local wait = 0
+if own >= tonumber(ARGV[1]) then wait = math.max(wait, redis.call('TTL', KEYS[1]), 1) end
+if all >= tonumber(ARGV[2]) then wait = math.max(wait, redis.call('TTL', KEYS[2]), 1) end
+if wait > 0 then return wait end
+if redis.call('INCR', KEYS[1]) == 1 then redis.call('EXPIRE', KEYS[1], ARGV[3]) end
+if redis.call('INCR', KEYS[2]) == 1 then redis.call('EXPIRE', KEYS[2], ARGV[3]) end
+return 0`;
+const FORGIVE = `
+redis.call('DEL', KEYS[1])
+if tonumber(redis.call('GET', KEYS[2]) or '0') > 0 then redis.call('DECR', KEYS[2]) end
+return 1`;
+/** Addresses are stored only as a keyed hash. */
+const sharedKeys = (client: string) => [sharedKey('sign-in', createHmac('sha256', process.env.AUTH_SESSION_SECRET ?? '').update(client).digest('base64url').slice(0, 32)), sharedKey('sign-in', EVERYONE)];
+
+/** Seconds to wait, or 0 when this attempt may proceed. Throws when shared storage cannot be reached. */
+export async function admitLogin(client: string): Promise<number> {
+  if (!sharedStoreEnabled()) return loginWaitSeconds(client);
+  return Number(await redisScript(ADMIT, sharedKeys(client), [perClient(), overall(), Math.ceil(windowMs() / 1000)]));
+}
+export async function loginFailed(client: string) { if (!sharedStoreEnabled()) recordLoginFailure(client); }
+export async function loginSucceeded(client: string) {
+  if (!sharedStoreEnabled()) { recordLoginSuccess(client); return; }
+  await redisScript(FORGIVE, sharedKeys(client), []);
+}
 export function trackedClients() { return windows.size; }
 export function resetLoginLimiterForTests() { windows.clear(); }

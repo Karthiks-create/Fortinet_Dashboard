@@ -108,7 +108,7 @@ const pad = (n: number) => String(n).padStart(2, '0');
 const ymd = (year: number, month: number, day: number) => `${year}-${pad(month + 1)}-${pad(day)}`;
 const lastDay = (year: number, month: number) => new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
 
-export type Mention = { text: string; candidates: Range[]; month: boolean };
+export type Mention = { text: string; candidates: Range[]; month: boolean; /** "June to August 2026": the two months named. */ ends?: Mention[] };
 
 /** Explicit date or period mentions in a sentence; years are inferred from the report year when omitted. */
 export function findPeriodMentions(sentence: string, reportYear: number): Mention[] {
@@ -126,6 +126,12 @@ export function findPeriodMentions(sentence: string, reportYear: number): Mentio
   take(new RegExp(`\\b${MONTH_PATTERN}\\.? (\\d{1,2})\\s*(?:–|—|-|to)\\s*(\\d{1,2})(?:, (\\d{4}))?`, 'g'), m => ({ text: m[0], month: false, candidates: years(m[4]).map(year => ({ start: ymd(year, monthIndex(m[1]), Number(m[2])), end: ymd(year, monthIndex(m[1]), Number(m[3])) })) }));
   // "Nov 4", "Nov 4, 2026"
   take(new RegExp(`\\b${MONTH_PATTERN}\\.? (\\d{1,2})(?:st|nd|rd|th)?(?:, (\\d{4}))?\\b`, 'g'), m => ({ text: m[0], month: false, candidates: years(m[3]).map(year => ({ start: ymd(year, monthIndex(m[1]), Number(m[2])), end: ymd(year, monthIndex(m[1]), Number(m[2])) })) }));
+  // "June to August 2026", "September – November 2026"
+  take(new RegExp(`\\b${MONTH_PATTERN}(?: (\\d{4}))?\\s*(?:to|through|–|—|-)\\s*${MONTH_PATTERN}(?: (\\d{4}))?\\b`, 'g'), m => {
+    const month = (name: string, year: number): Range => ({ start: ymd(year, monthIndex(name), 1), end: ymd(year, monthIndex(name), lastDay(year, monthIndex(name))) });
+    const spans = years(m[4] ?? m[2]).map(year => ({ first: month(m[1], m[2] ? Number(m[2]) : monthIndex(m[1]) > monthIndex(m[3]) ? year - 1 : year), last: month(m[3], year) }));
+    return { text: m[0], month: false, candidates: spans.map(span => ({ start: span.first.start, end: span.last.end })), ends: [{ text: m[1], month: true, candidates: spans.map(span => span.first) }, { text: m[3], month: true, candidates: spans.map(span => span.last) }] };
+  });
   // "October", "October 2026" (capitalized only; "may" as a verb is ignored)
   take(new RegExp(`\\b${MONTH_PATTERN}(?: (\\d{4}))?\\b`, 'g'), m => ({ text: m[0], month: true, candidates: years(m[2]).map(year => ({ start: ymd(year, monthIndex(m[1]), 1), end: ymd(year, monthIndex(m[1]), lastDay(year, monthIndex(m[1]))) })) }));
   return mentions;
@@ -135,7 +141,8 @@ const same = (a: Range, b: Range) => a.start === b.start && a.end === b.end;
 const contains = (outer: Range, inner: Range) => outer.start <= inner.start && outer.end >= inner.end;
 
 /** Does a period mention describe this evidence's reporting or comparison period? */
-function mentionFits(mention: Mention, evidence: Evidence) {
+function mentionFits(mention: Mention, evidence: Evidence): boolean {
+  if (mention.ends?.every(end => mentionFits(end, evidence))) return true;
   const periods = [evidence.period, ...(evidence.comparison ? [evidence.comparison.period] : [])];
   return mention.candidates.some(candidate => periods.some(period => {
     if (same(candidate, period)) return true;
@@ -160,7 +167,7 @@ const LEFTOVER = /\{\{[^{}]*\}\}/g;
 const ORDINAL = /(?<![\w.])(\d+)(?:st|nd|rd|th)\b/gi;
 // Digits joined to letters ("120g", "60f", "ipv6") are names, not figures.
 const NUMBER = /(?<![\w.\-/])(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(\s?%|\s?[kKmM](?![a-zA-Z])|\s?pp\b)?(?![\w])/g;
-const SPECULATION = /\b(holidays?|thanksgiving|christmas|black friday|cyber monday|new year|seasonal\w*|seasonality|algorithm\w*|core update|google update|competitor\w*|outages?|migration|redesign|campaigns?|press|news|launch\w*|weekend effect)\b/i;
+const SPECULATION = /\b(holidays?|thanksgiving|christmas|black friday|cyber monday|new year|seasonal\w*|seasonality|algorithm\w*|core update|google update|competitor\w*|outages?|migration|redesign|campaigns?|press(?! releases?)|news|launch\w*|weekend effect)\b/i;
 const HEDGE = /\b(may|might|could|possibl\w*|potential\w*|perhaps|hypothes\w*|unverified|not verified|not confirmed|cannot be confirmed|to investigate|investigate|check whether|whether|if)\b/i;
 /** A metric word (optionally after "average") immediately following a value. */
 const UNIT_AFTER = /^\s*(?:(?:by|in)\s+)?((?:average\s+)?(?:clicks?|impressions?|ctr|click-through rate|positions?))\b/i;
@@ -243,6 +250,21 @@ function contradictedThreshold(sentence: string, registry: EvidenceRegistry): st
   return wrong.some(pattern => pattern.test(text)) ? [sentence.trim()] : [];
 }
 
+/** Statements the retrieved data cannot support, whatever figures they cite. */
+function unsupportedClaims(sentence: string): string[] {
+  const problems: string[] = [];
+  // "{{clicks:overlap}} pages": the figure counts clicks, not pages.
+  const wrongUnit = sentence.match(/\{\{\s*(?:clicks|impressions):[^{}]+\}\}\s+(?:\w+\s+)?(?:pages?|keywords?|quer(?:y|ies)|searches|urls?|countries)\b/i);
+  if (wrongUnit) problems.push(wrongUnit[0]);
+  // The biggest contributor to a total cannot be read from a filtered or top-N list.
+  const contributor = sentence.match(/\b(?:largest|biggest|main|primary|top)(?: single)? (?:driver|contributor|source of (?:clicks|traffic))\b|\b(?:largest|biggest|lion's) share of\b|\b(?:drives?|driving|brings?|generates?|accounts? for) (?:the )?(?:most|majority)\b|\bmost of (?:the|its|their|all) (?:clicks|traffic|impressions)\b/i);
+  if (contributor && !/share[^{}]*:[^{}]+\}\}/i.test(sentence)) problems.push(contributor[0]);
+  // "A click issue rather than a visibility issue" is a diagnosis, not a finding.
+  const diagnosis = sentence.match(/\b(?:click|ctr|click-through|visibility|ranking|demand|content|engagement)s?[- ](?:issue|problem)\b/i);
+  if (diagnosis) problems.push(diagnosis[0]);
+  return problems;
+}
+
 // ---------------------------------------------------------------- phrasing
 
 const CHANGE = '\\{\\{\\s*(?:clicks_change_pct|clicks_change|impressions_change_pct|ctr_change_pp|position_change):[^{}|]+\\}\\}';
@@ -254,8 +276,30 @@ function completePhrasing(sentence: string) {
     .replace(new RegExp(`^(${CHANGE}) in (${PLURAL})\\b`, 'i'), (_whole, token: string, metric: string) => `${capital(metric)} were ${token}`)
     .replace(new RegExp(`^(${CHANGE}) in (${SINGULAR})\\b`, 'i'), (_whole, token: string, metric: string) => `${capital(metric)} was ${token}`)
     .replace(new RegExp(`(?<!\\b(?:in|of) (?:total |average )?)\\b(${PLURAL})(?: changed by)? (?=${CHANGE})`, 'gi'), '$1 were ')
-    .replace(new RegExp(`(?<!\\b(?:in|of) (?:the )?)\\b(${SINGULAR})(?: changed by)? (?=${CHANGE})`, 'gi'), '$1 was ')
+    .replace(new RegExp(`(?<!\\b(?:in|of|with) (?:(?:the|its|their|an) )?)\\b(${SINGULAR})(?: changed by)? (?=${CHANGE})`, 'gi'), '$1 was ')
     .replace(new RegExp(`\\b(?:going|moving|changing) from (${CHANGE})(?! to\\b)`, 'gi'), 'ending $1');
+}
+
+const UP = 'rose|increased|grew|climbed|improved'; const DOWN = 'fell|dropped|declined|decreased|worsened';
+/**
+ * The direction word is set from the cited values: "worsened from 9.61 to 7.12" is an improvement,
+ * because a lower average position is better. Words that are already right are left alone.
+ */
+function correctDirections(sentence: string, registry: EvidenceRegistry): string {
+  const token = '\\{\\{\\s*([^{}|]+?)\\s*(?:\\|[^{}]*)?\\}\\}'; const words = `${UP}|${DOWN}`; const up = new RegExp(`^(?:${UP})$`, 'i');
+  const right = (verb: string, from: Evidence | null | undefined, to: Evidence | null | undefined) => {
+    if (!from || !to || from.family !== to.family || from.unit !== to.unit || from.value === to.value || !['count', 'percent', 'position'].includes(from.unit)) return verb;
+    if (from.unit === 'position') { const better = to.value < from.value; return better === up.test(verb) && /improved|worsened/i.test(verb) ? verb : better ? 'improved' : 'worsened'; }
+    return to.value > from.value === up.test(verb) ? verb : to.value > from.value ? 'rose' : 'fell';
+  };
+  return sentence
+    .replace(new RegExp(`\\b(${words})( (?:slightly )?from )${token}( to )${token}`, 'gi'), (whole, verb: string, _a: string, from: string, _b: string, to: string) => right(verb, registry.get(from), registry.get(to)) + whole.slice(verb.length))
+    .replace(new RegExp(`\\b(${words})( to )${token}( from )${token}`, 'gi'), (whole, verb: string, _a: string, to: string, _b: string, from: string) => right(verb, registry.get(from), registry.get(to)) + whole.slice(verb.length))
+    // "Average position worsened" about the totals, without figures.
+    .replace(/\b(average position )(improved|worsened)\b(?![^,;.]*\{\{)/gi, (whole, lead: string, verb: string) => {
+      const change = registry.get('position_change:total'); if (!change || !change.value || /["“]|\/[a-z]|step|month-over-month/i.test(sentence)) return whole;
+      return lead + (change.value < 0 === /improved/i.test(verb) ? verb : change.value < 0 ? 'improved' : 'worsened');
+    });
 }
 
 /**
@@ -291,7 +335,7 @@ export function renderNarrative(raw: string, registry: EvidenceRegistry, reportP
     // Process sentence by sentence so context checks stay local.
     const sentences = line.length ? line.split(/(?<=[.!?]["”]?)\s+(?=[A-Z*(\["“]|\{\{)/) : [''];
     return sentences.map(written => {
-      const sentence = resolveComparisonCites(completePhrasing(written), registry);
+      const sentence = correctDirections(resolveComparisonCites(completePhrasing(written), registry), registry);
       const tokens = [...sentence.matchAll(TOKEN)];
       const cited = tokens.map(token => ({ token, evidence: registry.get(token[1].trim()) }));
       // 1. numbers typed without a citation
@@ -360,7 +404,7 @@ export function renderNarrative(raw: string, registry: EvidenceRegistry, reportP
       }
       if (mismatch) out += ' [⚠ unverified: a figure is attached to a different metric than the one named]';
       // Highest/lowest and threshold claims must agree with the listed rows
-      const contradicted = [...contradictedRankings(sentence, registry), ...contradictedThreshold(sentence, registry)];
+      const contradicted = [...unsupportedClaims(sentence), ...contradictedRankings(sentence, registry), ...contradictedThreshold(sentence, registry)];
       if (contradicted.length) { issues.falseRankings.push(...contradicted); out += ' [⚠ unverified: the listed records do not support this ranking]'; }
       // 5. external causes stated as fact
       if (SPECULATION.test(bare) && !HEDGE.test(bare)) { issues.speculation.push(sentence.trim()); out += ' *(Unverified hypothesis: GSC data does not show the cause.)*'; }

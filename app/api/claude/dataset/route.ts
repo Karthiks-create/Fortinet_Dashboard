@@ -3,10 +3,14 @@ import { requireAuth } from '@/lib/require-auth';
 import { getSessionOwner } from '@/lib/auth';
 import { createWorkbook, XLSX_TYPE } from '@/lib/xlsx';
 import { formatRange } from '@/lib/reporting-periods';
+import { internalErrorResponse } from '@/lib/api-errors';
+import { loadSharedDataset } from '@/lib/shared-answers';
+import { streamBytes } from '@/lib/stream-response';
 import { csvChunks, EXPIRED_MESSAGE, getDataset, leaseDataset, pageDataset, type StoredDataset } from '@/lib/ai-dataset-store';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 300;
 
 /** Excel files are built in memory, so they are for result tables; CSV covers complete datasets. */
 const XLSX_MAX_ROWS = 10_000;
@@ -35,7 +39,10 @@ export async function GET(req: Request) {
   if (denied) return denied;
   const url = new URL(req.url);
   // Unknown, expired and other-session datasets are indistinguishable (404).
-  const dataset = getDataset(url.searchParams.get('id') ?? '', await getSessionOwner());
+  const id = url.searchParams.get('id') ?? '';
+  const owner = await getSessionOwner().catch(() => null);
+  try { await loadSharedDataset(id, owner); } catch (error) { return internalErrorResponse('api/claude/dataset', error, 'This table could not be loaded. Please try again.'); }
+  const dataset = getDataset(id, owner);
   if (!dataset) return NextResponse.json({ error: EXPIRED_MESSAGE }, { status: 404 });
   const format = url.searchParams.get('format');
   if (format === 'xlsx' && dataset.totalRows > XLSX_MAX_ROWS) return NextResponse.json({ error: `This table has more than ${XLSX_MAX_ROWS.toLocaleString('en-US')} rows. Please download it as CSV, which opens in Excel.` }, { status: 413 });
@@ -44,7 +51,7 @@ export async function GET(req: Request) {
     if (format === 'xlsx') {
       const rows = Array.from({ length: dataset.totalRows }, (_, index) => dataset.rowAt(index));
       const file = createWorkbook([{ name: dataset.title, intro: [dataset.title, `Reporting period: ${formatRange(dataset.range)}`], rows: [dataset.columns.map(column => column.type === 'percent' && !/%/.test(column.label) ? `${column.label} (%)` : column.label), ...rows.map(row => dataset.columns.map(column => { const value = row[column.key]; return typeof value === 'boolean' ? (value ? 'Yes' : 'No') : value ?? null; }))] }]);
-      return new NextResponse(file, { headers: { 'content-type': XLSX_TYPE, 'content-disposition': `attachment; filename="${name}"`, 'cache-control': 'no-store' } });
+      return new NextResponse(streamBytes(new Uint8Array(file)), { headers: { 'content-type': XLSX_TYPE, 'content-disposition': `attachment; filename="${name}"`, 'cache-control': 'no-store' } });
     }
     return new NextResponse(csvStream(dataset), { headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="${name}"`, 'cache-control': 'no-store' } });
   }

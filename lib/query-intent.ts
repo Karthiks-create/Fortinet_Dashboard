@@ -1,14 +1,16 @@
 import { COUNTRY_CODES, countryName, countryNameIndex } from './country-names';
-import { comparisonPolicy, dayCount, withDefaultComparison, describePeriod, formatRange, mondayOf, previousCompleteMonth, requestedMonthRange, wholeMonths, withoutComparisonTarget, type ComparisonPolicy, type Range } from './reporting-periods';
+import { comparisonPolicy, dayCount, withDefaultComparison, describePeriod, formatRange, mondayOf, previousCompleteMonth, requestedMonthRange, precedingRange, wholeMonths, withoutComparisonTarget, type ComparisonPolicy, type Range } from './reporting-periods';
 import { DEFAULT_CLIENT_ID, loadClientConfig, type ClientConfig } from './client-config';
+import { categoriesOf, categoryRule, detectCategories, explainRule, findCategory, joinNames, matchedOn, pagesOf, resolveCategory, ruleMatcher, subjectNoun, type MatchOn } from './categories';
 
 /**
  * Deterministic interpretation of an Ask AI question. Everything a question can
  * specify in plain language — client, source, period, comparison, entity, metrics,
  * filters, sorting, result count, granularity and answer layout — is resolved here
- * by code, before Claude is involved. Claude's tool calls are then constrained to
- * this interpretation (see applyIntentToToolInput), so a "top 10 non-branded
- * keywords by impressions" request cannot become 100 keywords sorted by clicks.
+ * by code, before Claude is involved. When every word of the question is accounted for,
+ * Claude's tool calls are constrained to this interpretation, so a "top 10 non-branded
+ * keywords by impressions" request cannot become 100 keywords sorted by clicks. When words
+ * are left over (`unresolved`), code does not guess: Claude plans the retrieval instead.
  */
 
 export type MetricName = 'clicks' | 'impressions' | 'ctr' | 'position';
@@ -24,7 +26,20 @@ export type IntentFilters = {
   minClicks: number | null; maxClicks: number | null; minImpressions: number | null; maxImpressions: number | null; minCtr: number | null; maxCtr: number | null;
   /** "High impressions but low CTR": thresholds are calculated from the retrieved rows (lib/low-ctr.ts). */
   highImpressionsLowCtr: boolean;
+  /** Topics by name (config/clients/<id>.json, or a term matched literally); a row matches any of them. */
+  topics?: string[];
+  /** Website sections; combined with topics when both are named ("SASE product pages"). */
+  sections?: string[];
+  /** Exactly these pages ("those pages" in a follow-up). */
+  pages?: string[];
+  /** Topics are matched on keywords or on page URLs. */
+  matchOn?: MatchOn | null;
+  /** Also match the topic's configured related terms. */
+  related?: boolean;
+  /** Categories left out ("excluding blog pages"). */
+  excludeCategories?: string[];
 };
+export type Grain = 'day' | 'week' | 'month' | 'quarter' | 'year';
 export type SourcePlan = {
   selected: SourceId[]; explicit: boolean; reason: string;
   unavailable: { id: SourceId; label: string; reason: string }[];
@@ -35,15 +50,23 @@ export type SourcePlan = {
   periodGaps: string[];
 };
 /** What stopped a question from being answered as asked. The wording never blames the user for a limit of the application. */
-export type AskIssue = { kind: 'ambiguous' | 'unsupported' | 'invalid_period' | 'period_unavailable' | 'source_unavailable'; suggestions: string[] };
+export type AskIssue = { kind: 'no_match' | 'ambiguous' | 'unsupported' | 'invalid_period' | 'period_unavailable' | 'source_unavailable'; suggestions: string[] };
 export type QueryIntent = {
   client: { id: string; name: string; explicit: boolean };
   sources: SourcePlan;
   period: { range: Range; label: string; basis: 'question' | 'conversation' | 'default'; reason: string; partial: boolean; /** The full period asked for, when only part of it has final data. */ requested?: Range };
   comparison: ComparisonPolicy;
   entity: Entity; metrics: MetricName[]; sort: SortSpec; limit: number | null;
-  filters: IntentFilters; granularity: 'day' | 'week' | 'month' | null;
+  filters: IntentFilters; granularity: Grain | null;
   answerKind: AnswerKind; wantsDistribution: boolean;
+  /** Topics or sections shown side by side ("compare SASE and SD-WAN"). */
+  compareTopics: string[];
+  /** Each keyword with the page that appeared for it ("which page ranks for each keyword"). */
+  keywordPages: boolean;
+  /** Totals together with the page list ("SASE page performance"). */
+  withPages: boolean;
+  /** Words the code could not place. `term` is the one that reads like a subject, `asCategory` when it was called a category. */
+  unresolved: { words: string[]; term: string | null; asCategory: boolean };
   /** Gainers and losers both requested ("top 20 that gained and top 20 that lost clicks"). */
   bothDirections: boolean;
   clarification: string | null;
@@ -328,9 +351,15 @@ function detectEntity(text: string): Entity {
   return 'overview';
 }
 
+/** "ranking movements", "position changes", "which keywords moved up", "dropped in rankings". */
+const RANK_MOVEMENT = /\b(?:rank\w*|positions?)\s+(?:movements?|changes?|shifts?|gains?|loss(?:es)?|improvements?|declines?|drops?|fluctuations?)\b|\b(?:movements?|changes?|shifts?)\s+in\s+(?:the\s+)?(?:average\s+)?(?:rank\w*|positions?)\b|\b(?:moved|climbed|jumped|slipped)\s+(?:up|down)\b|\bmovers\b|\b(?:improv\w*|gain\w*|lost|losing|dropp\w*|drop|declin\w*|fell|rose)\s+(?:in\s+|their\s+|the\s+)*(?:average\s+)?(?:rank\w*|positions?)\b/;
+const RANK_UP = /\b(?:up|improv\w*|gain\w*|climb\w*|rose|better)\b/;
+const RANK_DOWN = /\b(?:down|drop\w*|declin\w*|lost|losing|loss(?:es)?|fell|slip\w*|worse\w*)\b/;
+
 function detectSort(text: string, entity: Entity): SortSpec {
   // Ranked by impressions among the low-CTR rows, so the largest missed audience comes first.
   if (LOW_CTR_OPPORTUNITY.test(text)) return { metric: 'impressions', direction: 'desc', explicit: true };
+  if (entity === 'keywords' && RANK_MOVEMENT.test(text)) return { metric: 'position_change', direction: RANK_DOWN.test(text) && !RANK_UP.test(text) ? 'asc' : 'desc', explicit: true };
   const metricOf = (word: string): MetricName | null => METRIC_WORDS.find(([, re]) => new RegExp(`^(?:${re.source})$`).test(word.trim()))?.[0] ?? null;
   const words = '(impressions?|visibility|ctr|click[- ]through(?: rate)?|(?:average\\s+)?positions?|rankings?|clicks?|traffic)';
   if (/\b(gain(?:ed|ing)?|lost|losing|los(?:e|es)|declin\w*|drop\w*|grew|growth|increas\w*|decreas\w*|biggest (?:gains?|loss(?:es)?|changes?))\b.*\bclicks?\b|\bclicks?\b.*\b(gain(?:ed)?|lost|declin\w*|drop\w*)\b/.test(text)) {
@@ -345,6 +374,7 @@ function detectSort(text: string, entity: Entity): SortSpec {
     [new RegExp(`\\b(?:worst|weakest|poorest)\\s+${words}`), 'worst'],
     [new RegExp(`\\b${words}\\s+(?:from\\s+)?(?:highest|most)\\b`), 'desc'],
     [new RegExp(`\\bby\\s+${words}\\b`), 'desc'],
+    [/\b(?:generating|driving|getting|receiving|earning|bringing(?: in)?)\s+(?:the\s+)?(?:most\s+|more\s+)?(impressions|clicks|traffic)\b/, 'desc'],
     [new RegExp(`\\bwith\\s+(?:the\\s+)?(?:most|more|highest)\\s+${words}`), 'desc'],
   ];
   for (const [pattern, mode] of patterns) {
@@ -371,7 +401,15 @@ function detectLimit(text: string): number | null {
   return null;
 }
 
-function detectFilters(prompt: string, text: string, entity: Entity): IntentFilters {
+const KEYWORD_PAGES = /\b(?:which|what)\s+(?:landing\s+)?(?:pages?|urls?)\b[^.?!]*\b(?:each|every|these|those|for)\b[^.?!]*\b(?:keywords?|quer(?:y|ies))\b|\b(?:keywords?|quer(?:y|ies))\s+(?:and|with|by|per|with their|and their)\s+(?:their\s+)?(?:landing\s+|ranking\s+)?(?:pages?|urls?)\b|\b(?:keyword|query)[\s/-]+(?:and[\s-]+)?(?:page|url)\s+(?:combinations?|pairs?|performance)\b/;
+const EXCLUDES = /\b(?:excluding|exclude|except|without)\s+(?!brand|branded|the brand|non)([a-z0-9][a-z0-9 .+-]{1,40}?)(?=$|[,.?;]|\s+(?:in|for|from|during|over|by|sorted|and|last|this|past|previous)\b)/;
+const CONTAINS_PHRASE = /\b(?:containing|contain|that contain|with the (?:word|term)|including the (?:word|term)|mentioning)\s+([a-z0-9][a-z0-9 .+-]{1,40}?)(?=$|[,.?;]|\s+(?:in|for|from|during|over|with|by|sorted|ranked|and|on|last|this|past|previous|that|since|between|which|who)\b)/;
+/** The question without literal text (quotes, "containing …", "excluding …", URL paths), which never names a topic. */
+// A quote goes together with its "containing"; otherwise the words after it would be taken for the literal.
+const QUOTED = /(?:\b(?:not\s+)?(?:containing|contains?|mentioning|including|excluding|exclude|except|without|minus|(?:with|including)\s+the\s+(?:word|term))\s+)?(?:["“”][^"“”]{2,60}["“”]|(?<=\s)'[^']{2,60}'(?=\W|$))/g;
+const withoutLiterals = (text: string) => text.replace(QUOTED, ' ').replace(CONTAINS_PHRASE, ' ').replace(EXCLUDES, ' ').replace(/(^|\s)\/[a-z0-9][a-z0-9\-_/.]*/g, ' ');
+
+function detectFilters(prompt: string, text: string, entity: Entity, clientId: string): IntentFilters {
   const filters: IntentFilters = { brand: null, queryContains: [], queryExcludes: [], pageContains: null, positionMin: null, positionMax: null, device: null, country: null, minClicks: null, maxClicks: null, minImpressions: null, maxImpressions: null, minCtr: null, maxCtr: null, highImpressionsLowCtr: LOW_CTR_OPPORTUNITY.test(text) };
   if (/\bnon[- ]?brand(?:ed)?\b|\bunbranded\b|\bgeneric (?:keywords?|quer(?:y|ies)|terms?)\b|\b(?:without|excluding|exclude|excl\.?) (?:the )?brand(?:ed)?\b/.test(text)) filters.brand = 'non_branded';
   else if (/\bbrand(?:ed)? (?:keywords?|quer(?:y|ies)|terms?|search(?:es)?)\b|\bbranded\b/.test(text)) filters.brand = 'branded';
@@ -380,10 +418,13 @@ function detectFilters(prompt: string, text: string, entity: Entity): IntentFilt
     const before = prompt.slice(Math.max(0, (match.index ?? 0) - 25), match.index).toLowerCase();
     (/\b(excluding|exclude|without|except|not containing|minus)\s*$/.test(before) ? filters.queryExcludes : filters.queryContains).push(match[1].trim().toLowerCase());
   }
-  const contains = text.match(/\b(?:containing|contain|that contain|with the (?:word|term)|including the (?:word|term)|mentioning)\s+([a-z0-9][a-z0-9 .+-]{1,40}?)(?=$|[,.?;]|\s+(?:in|for|from|during|over|with|by|sorted|ranked|and|on)\b)/);
+  const contains = text.match(/\b(?:containing|contain|that contain|with the (?:word|term)|including the (?:word|term)|mentioning)\s+([a-z0-9][a-z0-9 .+-]{1,40}?)(?=$|[,.?;]|\s+(?:in|for|from|during|over|with|by|sorted|ranked|and|on|last|this|past|previous|that|since|between|which|who)\b)/);
   if (contains && !filters.queryContains.length) filters.queryContains.push(contains[1].trim());
-  const excludes = text.match(/\b(?:excluding|exclude|except|without)\s+(?!brand|branded|the brand)([a-z0-9][a-z0-9 .+-]{1,40}?)(?=$|[,.?;]|\s+(?:in|for|from|during|over|by|sorted|and)\b)/);
-  if (excludes && !filters.queryExcludes.length && !/^(?:any|a|the)\b/.test(excludes[1])) filters.queryExcludes.push(excludes[1].trim());
+  const excludes = text.match(EXCLUDES);
+  const excluded = excludes && !/^(?:any|a|the)\b/.test(excludes[1]) ? excludes[1].trim() : null;
+  const excludedCategory = excluded ? findCategory(excluded, clientId) : null;
+  if (excludedCategory) filters.excludeCategories = [excludedCategory.name];
+  else if (excluded && !filters.queryExcludes.length) filters.queryExcludes.push(excluded.replace(/\s+(?:keywords?|quer(?:y|ies)|terms?)$/, ''));
   if (entity !== 'pages') { filters.queryContains = filters.queryContains.slice(0, 3); } else if (filters.queryContains.length) { filters.pageContains = filters.queryContains[0]; filters.queryContains = []; }
   const path = prompt.match(/(?:^|\s)(\/[a-z0-9][a-z0-9\-_/.]*)/i);
   if (path) filters.pageContains = path[1];
@@ -419,12 +460,22 @@ function detectFilters(prompt: string, text: string, entity: Entity): IntentFilt
   return filters;
 }
 
-function describe(intent: Pick<QueryIntent, 'entity' | 'limit' | 'filters' | 'sort' | 'answerKind'>): string {
+export function describeRequest(intent: Pick<QueryIntent, 'entity' | 'limit' | 'filters' | 'sort' | 'answerKind'> & Partial<Pick<QueryIntent, 'compareTopics' | 'bothDirections' | 'keywordPages'>>, clientId = DEFAULT_CLIENT_ID): string {
+  const subject = Boolean(intent.filters.topics?.length || intent.filters.sections?.length);
+  if (intent.compareTopics?.length) return `${intent.filters.brand ? `${intent.filters.brand === 'branded' ? 'Branded' : 'Non-branded'} search performance` : 'Search performance'}: ${joinNames(intent.compareTopics)}`;
   const noun: Record<Entity, string> = { keywords: 'keywords', pages: 'pages', device: 'performance by device', country: 'countries', searchAppearance: 'search appearance types', trend: 'performance trend', overview: 'search performance' };
+  if (subject) {
+    noun.keywords = subjectNoun('keywords', intent.filters, clientId); noun.pages = subjectNoun('pages', intent.filters, clientId);
+    const about = subjectNoun('performance', intent.filters, clientId);
+    for (const entity of ['device', 'searchAppearance', 'trend', 'overview'] as const) noun[entity] += ` of ${about}`;
+    noun.country = `countries for ${about}`;
+  }
+  if (intent.filters.pages?.length) noun.keywords = listedPages(intent.filters.pages.length, true);
   const brand = intent.filters.brand === 'non_branded' ? 'non-branded ' : intent.filters.brand === 'branded' ? 'branded ' : '';
   const metricLabel: Record<string, string> = { clicks: 'clicks', impressions: 'impressions', ctr: 'CTR', position: 'average position', click_change: 'click change', position_change: 'position change' };
-  const sorted = intent.sort.metric === 'click_change' ? (intent.sort.direction === 'asc' ? ' that lost the most clicks' : ' that gained the most clicks') : intent.sort.metric === 'position' ? ` by ${intent.sort.direction === 'asc' ? 'best' : 'worst'} average position` : ` by ${intent.sort.direction === 'asc' ? 'lowest ' : ''}${metricLabel[intent.sort.metric]}`;
+  const sorted = intent.sort.metric === 'position_change' ? (intent.bothDirections ? ' with the largest ranking movements' : intent.sort.direction === 'asc' ? ' that dropped most in ranking' : ' that improved most in ranking') : intent.sort.metric === 'click_change' ? (intent.sort.direction === 'asc' ? ' that lost the most clicks' : ' that gained the most clicks') : intent.sort.metric === 'position' ? ` by ${intent.sort.direction === 'asc' ? 'best' : 'worst'} average position` : ` by ${intent.sort.direction === 'asc' ? 'lowest ' : ''}${metricLabel[intent.sort.metric]}`;
   if (intent.filters.highImpressionsLowCtr && (intent.entity === 'keywords' || intent.entity === 'pages')) return `${intent.limit ? `Top ${intent.limit} ` : ''}${brand}${noun[intent.entity]} with high impressions and low CTR`.replace(/^./, c => c.toUpperCase());
+  if (intent.keywordPages) return `${intent.limit ? `Top ${intent.limit} ` : ''}${brand}${subject ? subjectNoun('keywords', intent.filters, clientId) : 'keywords'} with their pages${sorted}`.replace(/^./, c => c.toUpperCase());
   if (intent.entity === 'keywords' || intent.entity === 'pages' || intent.entity === 'country') return `${intent.limit ? `Top ${intent.limit} ` : ''}${brand}${noun[intent.entity]}${sorted}`.replace(/^./, c => c.toUpperCase());
   return noun[intent.entity].replace(/^./, c => c.toUpperCase());
 }
@@ -433,17 +484,24 @@ const wholeMonth = (range: Range) => wholeMonths(range) === 1;
 const COMPARED_WITH_MONTH = new RegExp(`\\b(?:with|to|vs\\.?|versus|against|than)\\s+(?:in\\s+)?${MONTH_RE}\\b`);
 const COMPARED_WITH_RANGE = new RegExp(`\\b(?:with|vs\\.?|versus|against|than|compar\\w*(?:\\s+(?:that|this|it))?\\s+to)\\s+(?:the\\s+)?(?:period\\s+)?(?:from\\s+|between\\s+)?${MONTH_RE}(?:\\s+\\d{4})?\\s*(?:to|through|until|and|-|–|—)\\s*${MONTH_RE}\\b`);
 
-export type InterpretOptions = { finalizedThrough: string; prior?: { range: Range; intent?: QueryIntent | null } | null; clientId?: string };
+export type InterpretOptions = { finalizedThrough: string; prior?: { range: Range; intent?: QueryIntent | null; /** Pages in the previous answer's table. */ pages?: string[] } | null; clientId?: string };
 
 export function interpretQuestion(prompt: string, options: InterpretOptions): QueryIntent {
   prompt = normalizeQuestion(prompt);
   const client = loadClientConfig(options.clientId ?? DEFAULT_CLIENT_ID);
   const text = prompt.toLowerCase().replace(/\s+/g, ' ').trim();
+  const previousIntent = options.prior?.intent ?? null;
+  // Topics and website sections are read first, so that "articles" or "network security" is not taken for something else.
+  const { found: categories, rest } = detectCategories(withoutLiterals(text), client.id);
+  const names = [...new Set(categories.map(item => item.category.name))].slice(0, 5);
+  const core = rest.replace(/\s+/g, ' ').trim();
   const explicitClient = client.aliases.some(alias => text.includes(alias));
   const sources = detectSources(text, client);
 
   // Period: the question, then the conversation, then the previous complete month.
-  let found = resolvePeriod(prompt, options.finalizedThrough);
+  // "What about the previous month?" in a conversation means the month before the one just discussed.
+  const earlier = options.prior ? precedingInConversation(text, options.prior.range) : null;
+  let found = earlier ?? resolvePeriod(prompt, options.finalizedThrough);
   // A follow-up naming a period inside the previous answer's longer period ("how did November compare with
   // the peak month?") is answered from that period's data, not a new, narrower retrieval. Any other question that
   // names a period ("show performance for November 2026") is about exactly that period.
@@ -456,9 +514,9 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   // Weeks, days and dates written out always apply, and "more than 100 clicks" compares nothing.
   if (found && prior && !found.comparison && wholeMonths(found.range) > 0 && /\b(compar\w*|vs\.?|versus|against|than(?!\s+[\d,.]+)|relative to)\b/.test(text) && found.range.start >= prior.start && found.range.end <= prior.end && dayCount(found.range) < dayCount(prior)) found = null;
   const followUp = Boolean(options.prior) && !found;
-  const range = found?.range ?? options.prior?.range ?? previousCompleteMonth(options.finalizedThrough);
-  const basis = found ? 'question' : options.prior ? 'conversation' : 'default';
-  const reason = found ? found.reason : options.prior ? 'same period as the previous answer' : 'previous complete calendar month (no period was specified)';
+  let range = found?.range ?? options.prior?.range ?? previousCompleteMonth(options.finalizedThrough);
+  let basis: QueryIntent['period']['basis'] = found ? 'question' : options.prior ? 'conversation' : 'default';
+  let reason = found ? found.reason : options.prior ? 'same period as the previous answer' : 'previous complete calendar month (no period was specified)';
   let clarification: string | null = null; let issue: AskIssue | null = null;
   const available = formatRange({ start: options.finalizedThrough, end: options.finalizedThrough });
   if (found?.invalid) { clarification = found.invalid; issue = { kind: 'invalid_period', suggestions: [] }; }
@@ -474,39 +532,83 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   const comparesSources = sources.selected.length + sources.unavailable.length >= 2 && /\b(compar\w*|vs\.?|versus|against)\b/.test(text) && !found?.comparison;
   let comparison: ComparisonPolicy = comparesSources ? { requested: false, kind: null, reason: 'the question compares data sources, not periods' } : found?.comparison
     ? { requested: true, kind: 'custom', custom: found.comparison, reason: `question compares ${describePeriod(range)} with ${describePeriod(found.comparison)}` }
-    : comparisonPolicy(found?.consumed.some(re => re.source.includes('(last|previous|prior) (calendar )?month') || re.source.includes('week\\b') || re.source.includes('?year\\b')) ? stripped : text, range);
+    : comparisonPolicy(earlier || found?.consumed.some(re => re.source.includes('(last|previous|prior) (calendar )?month') || re.source.includes('week\\b') || re.source.includes('?year\\b')) ? stripped : text, range);
 
-  let entity = detectEntity(text);
+  // "Compared with the previous month" during a longer period: its last month against the month before, not three months against one.
+  if (!found && prior && comparison.kind === 'previous_month' && wholeMonths(range) > 1) {
+    range = { start: `${range.end.slice(0, 7)}-01`, end: range.end }; basis = 'question'; reason = 'last month of the period under discussion, to compare it with the month before';
+  }
+
+  const COMPARES = /\b(?:compar\w*|vs\.?|versus|against|difference between)\b/;
+  const topicNames = names.filter(name => findCategory(name, client.id)?.kind === 'topic'); const sectionNames = names.filter(name => !topicNames.includes(name));
+  let entity = detectEntity(core);
+  if (entity === 'overview' && RANK_MOVEMENT.test(core)) entity = 'keywords';
+  // "Top articles", "which product pages lost clicks": the section itself names the pages.
+  if (entity === 'overview' && sectionNames.length && (detectLimit(core) || detectSort(core, 'pages').explicit || /\b(?:top|best|worst|list|which)\b/.test(core))) entity = 'pages';
+  const pagesNamed = categories.some(item => new RegExp(`${item.text.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s+(?:(?:category|section|content|landing|web|website|product|solution)\\s+)*(?:pages?|urls?|section|content|category|articles?)\\b`).test(text));
+  // "SASE page performance": the totals of those pages, with the pages listed.
+  const withPages = names.length > 0 && entity === 'pages' && !detectLimit(core) && !detectSort(core, 'pages').explicit && !COMPARES.test(core) && /\bpages?\s+(?:performance|summary|overview|report|traffic)\b|\bperformance\s+(?:of|for)\b/.test(core) && !/\b(?:top|best|worst|which|list)\b/.test(core);
+  if (withPages) entity = 'overview';
+  // "SASE keyword trend": the topic's keywords over time, not a list.
+  const keywordTrend = names.length > 0 && entity === 'keywords' && /\b(?:trends?|over time|histor\w*|month by month|(?:by|per|each) (?:day|week|month|quarter)|daily|weekly|monthly|quarterly)\b/.test(core) && !detectLimit(core) && !detectSort(core, 'keywords').explicit;
+  if (keywordTrend) entity = 'trend';
   // "Now show them by clicks": a follow-up that refers back keeps the previous subject.
-  const previousIntent = options.prior?.intent ?? null;
   const namedMetrics = METRIC_WORDS.filter(([, re]) => new RegExp(`\\b(?:${re.source})\\b`).test(text));
+  const refersToAnswer = /\b(?:this|that)\b(?!\s+(?:week|month|quarter|year|period|day))/.test(core);
   const refersBack = /\b(them|those|these|they|it|same|that list|the list|instead)\b/.test(text);
   // "And last week?" or "What about October?" asks the previous question again for another period.
   const samePeriodless = Boolean(found) && /^(?:and|also|now|then|what about|how about|ok|okay)\b/.test(text) && !namedMetrics.length && text.split(' ').length <= 8;
-  const continues = Boolean(previousIntent) && entity === 'overview' && ((followUp && (refersBack || (/\b(?:only|just)\b/.test(text) && !namedMetrics.length && text.split(' ').length <= 6))) || (Boolean(found) && refersBack && /\b(same|them|those|these)\b/.test(text)) || samePeriodless);
+  const continues = Boolean(previousIntent) && entity === 'overview' && ((followUp && (refersBack || (/\b(?:only|just)\b/.test(text) && !namedMetrics.length && text.split(' ').length <= 6))) || (Boolean(found) && refersBack && /\b(same|them|those|these)\b/.test(text)) || samePeriodless
+    // "What about SD-WAN?", "Compare that with ZTNA": the same question about another topic.
+    || (names.length > 0 && !withPages && !keywordTrend && (/^(?:and|also|now|then|what about|how about|ok|okay)\b/.test(text) || /^(?:please )?compare (?:with|to|against)\b/.test(text) || refersBack || refersToAnswer))
+    || (followUp && /^(?:now |and |then |please )*(?:exclude|excluding|without|remove|only|just)\b/.test(text)));
   if (continues) entity = previousIntent!.entity;
-  let sort = detectSort(text, entity);
+  let sort = detectSort(core, entity);
   // The same list keeps its ranking unless the question names another one.
   if ((followUp || continues) && previousIntent && entity === previousIntent.entity && !sort.explicit && previousIntent.sort.explicit && previousIntent.sort.metric !== 'click_change' && previousIntent.sort.metric !== 'position_change') sort = previousIntent.sort;
-  const filters = detectFilters(prompt, text, entity);
-  const limit = detectLimit(text);
+  const filters = detectFilters(prompt, text, entity, client.id);
+  const limit = detectLimit(core);
   // "Top 10 for last week" names no subject: keywords are the usual list, and the answer says so.
   const assumedKeywords = entity === 'overview' && limit !== null && /\b(?:top|best|worst|leading|bottom)\b/.test(text);
   if (assumedKeywords) entity = 'keywords';
-  const metrics = METRIC_WORDS.filter(([, re]) => new RegExp(`\\b(?:${re.source})\\b`).test(text)).map(([metric]) => metric);
-  const granularity = /\b(daily|by day|per day|each day)\b/.test(text) ? 'day' : /\b(weekly|by week|per week|each week|week[- ]over[- ]week)\b/.test(text) ? 'week' : /\b(monthly|by month|per month|each month|month[- ]over[- ]month|month by month)\b/.test(text) ? 'month' : null;
+  // Topics: those in the question, else those under discussion, unless the question is about the whole site or starts afresh.
+  const previousNames = previousIntent ? [...previousIntent.compareTopics, ...(previousIntent.compareTopics.length ? [] : [...(previousIntent.filters.topics ?? []), ...(previousIntent.filters.sections ?? [])])] : [];
+  const wholeSite = /\b(?:overall|entire|whole|site[- ]?wide|property[- ]level|all (?:of )?(?:the )?(?:site|website|topics|categories))\b/.test(core) || new RegExp(`\\b(?:${client.aliases.map(alias => alias.replace(/\./g, '\\.')).join('|')})(?:'s)?\\s+(?:(?:total|search|organic|website|site)\\s+)*(?:performance|traffic|clicks|impressions|visibility)\\b`).test(core);
+  const startsAfresh = Boolean(found) && !earlier && entity !== 'overview' && !continues && !refersBack && !refersToAnswer && !/^(?:and|also|now|then|what about|how about|ok|okay)\b/.test(text);
+  // "The keywords for those pages": exactly the pages in the previous answer, not their topic.
+  const thosePages = entity === 'keywords' && !names.length && /\b(?:those|these|them|the same|the listed|the above|the declining|the losing|(?:its|their))\b[^.?!]*\bpages?\b|\bpages?\s+(?:above|listed)\b/.test(core) ? options.prior?.pages ?? [] : [];
+  const inherits = !names.length && !thosePages.length && previousNames.length > 0 && !wholeSite && !startsAfresh;
+  const isSection = (name: string) => findCategory(name, client.id)?.kind === 'section';
+  const asksComparison = COMPARES.test(core) && !found?.comparison;
+  // "SASE compared with the previous month" compares periods of one topic, whatever was discussed before.
+  const comparesPeriods = (Boolean(comparison.kind) && !refersBack) || /\b(?:compar\w*(?:\s+(?:to|with|against))?|vs\.?|versus|against)\s+(?:the\s+|a\s+|its\s+)?(?:last|previous|prior|preceding|earlier|same|year|month|week|quarter|january|february|march|april|may|june|july|august|september|october|november|december)\b/.test(core);
+  let compareTopics: string[] = [];
+  if (names.length >= 2 && !(topicNames.length && sectionNames.length === 1) && (asksComparison || entity === 'overview' || entity === 'trend')) compareTopics = names;
+  else if (names.length === 1 && asksComparison && !comparesPeriods && previousNames.length && !previousNames.includes(names[0])) compareTopics = [...previousNames, ...names].slice(0, 5);
+  else if (inherits && previousIntent!.compareTopics.length && entity !== 'pages' && !(entity === 'keywords' && !continues)) compareTopics = previousIntent!.compareTopics;
+  // "Only the Cyberglossary pages" narrows the topic under discussion; any other name replaces it.
+  const narrows = sectionNames.length === names.length && /\b(?:only|just|within)\b/.test(core) && !compareTopics.length;
+  const subject = compareTopics.length ? [] : names.length ? [...(narrows ? previousNames.filter(name => !isSection(name)) : []), ...names] : inherits ? previousNames : [];
+  const subjectFilters = { topics: subject.filter(name => !isSection(name)), sections: subject.filter(isSection), excludeCategories: filters.excludeCategories ?? [], related: /\b(?:related|semantic\w*|similar|associated)\b/.test(core) && entity === 'keywords' && !pagesNamed };
+  // Lists of keywords match a topic on the keyword; performance and pages match it on the page URL.
+  const matchOn: MatchOn | null = !(subject.length || compareTopics.length) ? null : pagesNamed || withPages || entity === 'pages' ? 'pages' : entity === 'keywords' || keywordTrend || /\b(?:keywords?|quer(?:y|ies)|search terms?|searches)\b/.test(core) ? 'queries' : inherits && previousIntent!.entity !== 'pages' && previousIntent!.filters.matchOn && previousIntent!.entity !== 'overview' ? previousIntent!.filters.matchOn : 'pages';
+  // Topics compared with each other, not periods, unless a period to compare with is named as well.
+  if (compareTopics.length && !comparison.kind) comparison = { requested: false, kind: null, reason: 'the question compares topics, not periods' };
+  const metrics = namedMetrics.map(([metric]) => metric);
+  const granularity: Grain | null = /\b(quarterly|by quarter|per quarter|each quarter|quarter[- ]over[- ]quarter|quarter by quarter)\b/.test(text) ? 'quarter' : /\b(yearly|annual(?:ly)?|by year|per year|each year)\b/.test(text) ? 'year' : /\b(daily|by day|per day|each day)\b/.test(text) ? 'day' : /\b(weekly|by week|per week|each week|week[- ]over[- ]week)\b/.test(text) ? 'week' : /\b(monthly|by month|per month|each month|month[- ]over[- ]month|month by month)\b/.test(text) ? 'month' : null;
   const wantsDistribution = /\b(ranking|position|rank)s?\s+distribution\b|\bdistribution of (?:rankings?|positions?)\b|\bhow many (?:keywords?|quer(?:y|ies)) (?:rank|are in|sit)\b/.test(text);
 
   let answerKind: AnswerKind;
-  const changeQuestion = comparison.requested || sort.metric === 'click_change';
+  const changeQuestion = comparison.requested || sort.metric === 'click_change' || sort.metric === 'position_change';
   // Asked about change without naming a period: whole months are compared with whole calendar months.
   // (A follow-up inside a longer history, e.g. "compare with the peak month", is answered from that history instead.)
   if (changeQuestion && !comparison.kind && !comparesSources && !(basis === 'conversation' && wholeMonths(range) !== 1)) comparison = withDefaultComparison(comparison, range);
   if (!sources.selected.length) answerKind = 'unavailable';
+  else if (compareTopics.length) answerKind = 'comparison';
   else if (comparesSources || sources.selected.length > 1) answerKind = 'report';
   else if (/\b(report|executive summary|comprehensive|full analysis|marketing performance|deep dive)\b/.test(text)) answerKind = 'report';
   else if (wantsDistribution && !limit && !/\btop\b/.test(text)) answerKind = 'distribution';
-  else if ((entity === 'keywords' || entity === 'pages') && (limit || sort.explicit || /\b(top|best|worst|most|least|highest|lowest|leading)\b/.test(text))) answerKind = changeQuestion && sort.metric === 'click_change' ? 'comparison' : 'ranking';
+  else if ((entity === 'keywords' || entity === 'pages') && (limit || sort.explicit || /\b(top|best|worst|most|least|highest|lowest|leading)\b/.test(text))) answerKind = changeQuestion && (sort.metric === 'click_change' || sort.metric === 'position_change') ? 'comparison' : 'ranking';
   else if (entity === 'country' && (limit || /\btop\b/.test(text))) answerKind = 'ranking';
   else if (entity === 'device' || entity === 'country' || entity === 'searchAppearance') answerKind = 'breakdown';
   else if (changeQuestion) answerKind = 'comparison';
@@ -521,21 +623,33 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
     client: { id: client.id, name: client.name, explicit: explicitClient }, sources,
     period: { range, label: describePeriod(range), basis, reason, partial, ...(found?.requested ? { requested: found.requested } : {}) },
     comparison, entity, metrics, sort, limit: answerKind === 'ranking' || answerKind === 'comparison' ? limit ?? (entity === 'country' ? 20 : entity === 'keywords' || entity === 'pages' ? ((followUp || continues) && previousIntent?.limit ? previousIntent.limit : 10) : limit) : limit,
-    filters, granularity, answerKind, wantsDistribution, clarification, issue, assumption: null, description: '',
-    bothDirections: sort.metric === 'click_change' && /\b(gain\w*|grew|increas\w*|rose|won)\b/.test(text) && /\b(lost|los(?:e|ing|ers?)|declin\w*|drop\w*|decreas\w*|fell)\b/.test(text),
+    filters, granularity, answerKind, wantsDistribution, clarification, issue, assumption: null, description: '', compareTopics, withPages, keywordPages: (entity === 'keywords' || entity === 'pages') && !compareTopics.length && KEYWORD_PAGES.test(core), unresolved: { words: [], term: null, asCategory: false },
+    bothDirections: sort.metric === 'position_change' ? RANK_UP.test(core) === RANK_DOWN.test(core) : sort.metric === 'click_change' && /\b(gain\w*|grew|increas\w*|rose|won)\b/.test(text) && /\b(lost|los(?:e|ing|ers?)|declin\w*|drop\w*|decreas\w*|fell)\b/.test(text),
   };
   // A follow-up keeps the previous question's filters unless it states new ones ("now only mobile").
   if ((followUp || continues) && options.prior?.intent && entity === options.prior.intent.entity) {
     const previous = options.prior.intent.filters;
     intent.filters = { ...previous, ...Object.fromEntries(Object.entries(filters).filter(([, value]) => Array.isArray(value) ? value.length : value !== null && value !== false)) } as IntentFilters;
+  } else if (inherits && previousIntent) {
+    // The same topic seen another way keeps who searched and from where.
+    const previous = previousIntent.filters;
+    intent.filters = { ...filters, device: filters.device ?? (entity === 'device' ? null : previous.device), country: filters.country ?? (entity === 'country' ? null : previous.country), brand: filters.brand ?? (entity === 'keywords' || entity === 'overview' || entity === 'trend' ? previous.brand : null) };
   }
+  intent.filters = { ...intent.filters, ...subjectFilters, matchOn, excludeCategories: subjectFilters.excludeCategories.length ? subjectFilters.excludeCategories : continues || followUp ? previousIntent?.filters.excludeCategories ?? [] : [] };
+  if (thosePages.length) intent.filters.pages = thosePages; else if (names.length || wholeSite) delete intent.filters.pages;
+  intent.unresolved = unresolvedWords(core, client, Boolean(found));
   intent.description = sources.selected.length > 1
     ? `${entity === 'keywords' ? 'Keyword performance' : 'Performance'}: ${sources.selected.map(id => client.sources[id]?.label ?? SOURCE_LABEL[id]).join(' and ')}`
-    : sources.selected[0] === 'semrush' ? `Semrush ${entity === 'keywords' ? 'keyword rankings' : 'search visibility'}` : intent.bothDirections ? `Top ${intent.limit ?? 10} ${entity === 'keywords' ? 'keywords' : 'pages'} gaining and losing clicks` : describe(intent);
+    : sources.selected[0] === 'semrush' ? `Semrush ${entity === 'keywords' ? 'keyword rankings' : 'search visibility'}` : intent.bothDirections && sort.metric === 'click_change' ? `Top ${intent.limit ?? 10} ${subjectNoun(entity === 'keywords' ? 'keywords' : 'pages', intent.filters, client.id)} gaining and losing clicks` : describeRequest(intent, client.id);
   const rankedList = answerKind === 'ranking' && (entity === 'keywords' || entity === 'pages');
   if (rankedList && !sort.explicit && !filters.highImpressionsLowCtr) intent.assumption = `${assumedKeywords ? 'Showing keywords, ranked' : 'Ranked'} by clicks${namedMetrics.some(([metric]) => metric === 'position') ? '; the Avg position column shows where each one ranks' : ''}. You can also ask for a ranking by impressions, CTR or average position.`;
+  const rules = [...compareTopics, ...subject];
+  if (rules.length) {
+    const inheritedNote = inherits ? `Continuing with ${joinNames(rules)} from the previous question; ask for overall performance to see the whole site.` : '';
+    intent.assumption = [inheritedNote, shortRule(rules, matchOn ?? 'pages', client.id, subjectFilters.related), intent.assumption].filter(Boolean).join(' ');
+  }
   // Nothing in the question relates to search performance: ask, instead of answering something else.
-  if (!intent.clarification && answerKind !== 'unavailable' && !found && entity === 'overview') {
+  if (!intent.clarification && answerKind !== 'unavailable' && !found && entity === 'overview' && !names.length) {
     const smallTalk = /^(?:hi|hello|hey|thanks?|thank you|ok|okay|test|testing|help|yes|no|good (?:morning|afternoon|evening))\b[\s!.?a-z]{0,20}$/.test(text);
     if (smallTalk || (!options.prior && !SEARCH_VOCABULARY.test(text))) {
       const short = smallTalk || text.split(' ').length <= 4;
@@ -548,6 +662,64 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   return intent;
 }
 
+/** One line under the answer: what counts as the topic. The full rules are in the report details. */
+export function shortRule(names: string[], on: MatchOn, clientId: string, related: boolean): string {
+  const categories = names.map(name => resolveCategory(name, clientId));
+  const byQuery = categories.filter(item => matchedOn(item, on) === 'queries'); const byPage = categories.filter(item => matchedOn(item, on) === 'pages');
+  const quote = (terms: string[]) => terms.filter(term => /^[\x20-\x7f]+$/.test(term)).map(term => `“${term}”`).join(', ').replace(/, ([^,]*)$/, ' or $1');
+  return [
+    ...byQuery.map(item => `${item.name} keywords are those containing ${quote([...item.keywords, ...(related ? item.related : [])])}.`),
+    ...byPage.map(item => (item.kind === 'section' ? `${pagesOf([item.name])} are those under ${item.paths[0]}.` : `${item.name} pages are those with ${quote(item.urls)} in the URL.`)),
+  ].join(' ');
+}
+
+/** The period before the one under discussion: "what about the previous month?", "and the week before?". */
+function precedingInConversation(text: string, prior: Range): PeriodResult | null {
+  if (/\b(?:compar\w*|vs\.?|versus|against|than)\b/.test(text)) return null;
+  const match = text.match(/\b(?:previous|prior|preceding)\s+(?:calendar\s+)?(week|month|quarter|year|period)\b|\b(week|month|quarter|year)\s+before\b(?:\s+(?:that|it))?/);
+  if (!match || !(/^(?:and|also|now|then|what about|how about|ok|okay|same)\b/.test(text) || text.split(' ').length <= 3)) return null;
+  const unit = match[1] ?? match[2]; const start = parse(prior.start);
+  let range: Range;
+  if (unit === 'month') range = { start: iso(utc(start.getUTCFullYear(), start.getUTCMonth() - 1, 1)), end: iso(utc(start.getUTCFullYear(), start.getUTCMonth(), 0)) };
+  else if (unit === 'week') { const monday = mondayOf(prior.start); range = { start: addDays(monday, -7), end: addDays(monday, -1) }; }
+  else if (unit === 'quarter') { const quarter = Math.floor(start.getUTCMonth() / 3) * 3; range = { start: iso(utc(start.getUTCFullYear(), quarter - 3, 1)), end: iso(utc(start.getUTCFullYear(), quarter, 0)) }; }
+  else if (unit === 'year') { const back = (value: string) => { const date = parse(value); date.setUTCFullYear(date.getUTCFullYear() - 1); return iso(date); }; range = { start: back(prior.start), end: back(prior.end) }; }
+  else range = precedingRange(prior);
+  return { range, reason: `the ${unit} before the previous answer`, consumed: [new RegExp(match[0], 'g')] };
+}
+
+/** Words of a question that code understands or that carry no request of their own. Anything else is reported, never ignored. */
+const KNOWN_WORDS = new Set(`a an the and or of in on at to for from by with without as is are was were be been being am do does did done doing has have had having it its this that these those they them their there here i me my we us our you your he she who what which when where why how can could would should will shall may might must let lets please pls kindly just only also too very really more most much many less least few fewer some any all each every both either other others another same such than then now again still yet not no non yes ok okay hi hello hey thanks thank if so because but about into over under between within during per vs versus against via up down out off
+show shows showing shown give gives get gets got tell find list display see view want need like know look looks looking check pull fetch provide share send bring brings bringing drive drives driving driven make made create generate prepare build put take help explain describe summarize summarise summary summaries analyze analyse analysis analyses report reports reporting overview insight insights detail details detailed deep dive breakdown breakdowns break split splits mix distribution distributions comprehensive full complete completed quick brief short simple simply exactly exact single
+search searches searched searching seo google organic console gsc semrush ga4 bing analytics web website websites site sites property domain traffic visibility performance performances perform performs performed performing result results data dataset table tables csv excel export download chart charts graph number numbers figure figures stat stats statistic statistics metric metrics kpi kpis total totals overall entire whole sum average mean avg rate rates share shares count counts
+click clicks impression impressions ctr ctrs position positions rank ranks ranked ranking rankings keyword keywords query queries term terms phrase phrases page pages url urls landing section sections category categories topic topics content article articles post posts device devices mobile desktop tablet tablets country countries market markets region regions appearance appearances rich feature features
+top best worst leading bottom highest higher high lowest lower low largest larger biggest bigger greatest strongest strong weakest weak poor poorest good better bad great smallest small maximum minimum max min first second third last next past previous prior preceding recent recently latest current currently newest earlier later before after since until till through ago new old
+day days daily week weeks weekly weekend month months monthly quarter quarters quarterly year years yearly annual annually today yesterday date dates period periods time times calendar trailing equivalent equal length ytd mtd qtd wtd yoy mom ending
+change changes changed changing compare compares compared comparing comparison comparisons difference differences different gain gains gained gaining gainers lose loses losing lost loss losses losers grow grows grew grown growing growth increase increases increased increasing decrease decreases decreased decreasing decline declines declined declining drop drops dropped dropping fall falls fell fallen rise rises rose risen improve improves improved improving improvement improvements move moves moved moving movement movements movers mover climbed climb jumped slipped shift shifts fluctuation fluctuations worsen worsened trend trends trending pattern patterns history historical peak
+brand brands branded unbranded nonbranded nonbrand generic filter filters filtered filtering filtered sort sorted order ordered exclude excluding excluded except include includes including included contain contains containing remove removing related relevant associated belonging relating based regarding respect terms
+opportunity opportunities recommend recommendation recommendations recommended suggest suggestion suggestions suggested action actions focus prioritize prioritise priority priorities next steps step plan strategy strategic review assess assessment evaluate evaluation stand stands stood out notable key main important significant interesting finding findings takeaway takeaways reason reasons cause causes caused driver drivers driving affect affected impact happened happening happen going went come comes came work works working well executive marketing channel channels source sources available
+below above beyond observed individual while recorded visits reached led
+striking distance appear appears appeared appearing receive receives received receiving earn earned use uses used using people users visitors audience one two three four five six seven eight nine ten eleven twelve fifteen twenty thirty forty fifty sixty ninety hundred thousand million records rows items item rows them everything anything something thing things stuff client company team percent percentage threshold least across along around how's what's
+jan january feb february mar march apr april may jun june jul july aug august sep sept september oct october nov november dec december q1 q2 q3 q4 st nd rd th vs. ranked snapshot estimate estimates estimated volume difficulty kd cpc cost competitor competitors authority score backlink backlinks serp session sessions conversion conversions engagement bounce users cumulative dimension dimensions combination combinations pair pairs respectively`.split(/\s+/));
+const SUBJECT_AFTER = '(?:keywords?|quer(?:y|ies)|search terms?|searches|terms|pages?|content|traffic|performance|clicks|impressions|visibility|rankings?|positions?|trends?|categor(?:y|ies)|sections?|topics?)';
+function unresolvedWords(core: string, client: ClientConfig, hasPeriod: boolean): QueryIntent['unresolved'] {
+  void hasPeriod;
+  let text = core;
+  for (const alias of [...client.aliases].sort((a, b) => b.length - a.length)) text = text.split(alias).join(' ');
+  const countries = countryNameIndex(); const places = [...countries.keys()].filter(name => text.includes(name)).sort((a, b) => b.length - a.length);
+  for (const name of places) text = text.replace(new RegExp(`(?<![a-z])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z])`, 'g'), ' ');
+  const tokens = text.replace(/['’]s\b/g, '').split(/[^\p{L}\p{N}&+#-]+/u).filter(Boolean);
+  const known = (token: string) => KNOWN_WORDS.has(token) || /^[\d-]+(?:st|nd|rd|th|k|m)?$/.test(token) || /^-+$/.test(token) || token.split('-').every(part => !part || KNOWN_WORDS.has(part) || /^\d+$/.test(part));
+  const words = [...new Set(tokens.filter(token => !known(token)))];
+  if (!words.length) return { words, term: null, asCategory: false };
+  // The longest run of unknown words that stands where a subject stands: "ransomware keywords", "performance for phishing".
+  const runs: string[] = []; let run: string[] = [];
+  for (const token of [...tokens, '']) { if (token && !known(token)) run.push(token); else { if (run.length) runs.push(run.join(' ')); run = []; } }
+  const escaped = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\W+');
+  const subject = runs.filter(item => item.split(' ').length <= 4).sort((a, b) => b.length - a.length).find(item => new RegExp(`${escaped(item)}\\s+(?:landing\\s+|related\\s+|search\\s+)?${SUBJECT_AFTER}\\b|\\b(?:for|about|on|of|around|regarding|to|with|and)\\s+(?:an?\\s+|the\\s+|our\\s+)?${escaped(item)}(?=$|[?.!,]|\\s+(?:in|for|last|this|over|during|from|by)\\b)`).test(core)) ?? null;
+  return { words, term: subject, asCategory: Boolean(subject && new RegExp(`${escaped(subject)}\\s+(?:categor(?:y|ies)|sections?)\\b|\\b(?:category|section)\\s+(?:called\\s+|named\\s+)?${escaped(subject)}`).test(core)) };
+}
+
 const UNRESOLVED_PERIOD = /\b(?:last|past|previous|this|next|coming|upcoming)\s+(?:weekend|night|hour|\d+\s+hours?|season|summer|winter|spring|autumn|decade|week|month|quarter|year)\b|\btomorrow\b/;
 const SEARCH_VOCABULARY = /\b(?:seo|search\w*|google|organic|sites?|website|brand\w*|traffic|perform\w*|rank\w*|position\w*|ctr|click\w*|impression\w*|visib\w*|keywords?|quer(?:y|ies)|terms?|pages?|urls?|content|blogs?|articles?|countr\w*|markets?|regions?|devices?|mobile|desktop|trend\w*|report\w*|summar\w*|overview|data|results?|metrics?|kpis?|numbers|figures|stats|statistics|insights?|analy\w*|opportunit\w*|recommend\w*|grow\w*|grew|improv\w*|declin\w*|drop\w*|increas\w*|decreas\w*|compar\w*|chang\w*|doing|semrush|bing|analytics|audience|visitors?|users?|competitors?|month\w*|week\w*|dail\w*|quarter\w*|year\w*)\b/;
 
@@ -557,11 +729,22 @@ function suggestionsFor(intent: QueryIntent, finalizedThrough: string, corrected
   const count = intent.limit ?? 10;
   if (intent.issue?.kind === 'invalid_period' && corrected && corrected.start <= finalizedThrough && corrected.start !== previousCompleteMonth(finalizedThrough).start) return [`${subject ? `Show the top ${count} ${subject} by clicks` : 'Show search performance'} from ${corrected.start} to ${corrected.end}`];
   if (intent.issue?.kind === 'invalid_period' || intent.issue?.kind === 'period_unavailable') return subject ? [`Show the top ${count} ${subject} by clicks for last week`, `Show the top ${count} ${subject} by clicks for last month`] : ['Show search performance for last week', 'Show search performance for last month'];
+  if (intent.unresolved.asCategory) return ['Show SASE performance for last month', 'Show the top 10 keywords for Cyberglossary pages'].filter(question => detectCategories(question.toLowerCase(), intent.client.id).found.length);
   return ['Show the top 10 keywords by clicks for last week', 'How did search performance change last month?', 'Show clicks by country for last month'];
 }
 
+/** Topic, section and exclusion rules for returned keywords or pages: Search Console applied them already, except those it cannot express. */
+export function categoryMatcher(kind: MatchOn, filters: IntentFilters, clientId = DEFAULT_CLIENT_ID): (text: string) => boolean {
+  const of = (names: string[] | undefined) => (names ?? []).map(name => resolveCategory(name, clientId));
+  const wanted = filters.matchOn ?? kind;
+  const rules = [of(filters.topics).filter(item => matchedOn(item, wanted) === kind), of(filters.sections).filter(() => kind === 'pages')].filter(list => list.length);
+  const required = rules.map(list => list.map(item => ruleMatcher(categoryRule([item], kind, filters.related))));
+  const left = of(filters.excludeCategories).filter(item => matchedOn(item, kind) === kind).map(item => ruleMatcher(categoryRule([item], kind)));
+  return text => required.every(list => list.some(matches => matches(text))) && !left.some(matches => matches(text));
+}
+
 /** Whether a keyword/page row passes the question's filters (applied by code to the complete dataset). */
-export type FilterableRow = { text: string; clicks: number; impressions: number; ctr: number; position: number; branded?: boolean };
+export type FilterableRow = { text: string; clicks: number; impressions: number; ctr: number; position: number; branded?: boolean; };
 export function passesFilters(row: FilterableRow, filters: IntentFilters): boolean {
   if (filters.brand === 'non_branded' && row.branded) return false;
   if (filters.brand === 'branded' && row.branded === false) return false;
@@ -579,14 +762,19 @@ export function passesFilters(row: FilterableRow, filters: IntentFilters): boole
   return true;
 }
 
+export const listedPages = (count: number, keywords = false) => `${keywords ? 'keywords for ' : ''}the ${count} page${count === 1 ? '' : 's'} listed before`;
+
 /** Plain-language list of the filters in effect, for answers and report details. */
 export function describeFilters(filters: IntentFilters): string[] {
   const parts: string[] = [];
   if (filters.brand === 'non_branded') parts.push('Non-branded keywords only');
   if (filters.brand === 'branded') parts.push('Branded keywords only');
   if (filters.highImpressionsLowCtr) parts.push('High impressions and low CTR');
+  if (filters.topics?.length || filters.sections?.length) parts.push(subjectNoun(filters.matchOn === 'queries' ? 'keywords' : 'performance', filters).replace(/^k/, 'K') + (filters.related ? ', including related terms' : ''));
+  for (const name of filters.excludeCategories ?? []) parts.push(`Excluding ${name}`);
   for (const term of filters.queryContains) parts.push(`Containing “${term}”`);
   for (const term of filters.queryExcludes) parts.push(`Excluding “${term}”`);
+  if (filters.pages?.length) parts.push(listedPages(filters.pages.length, true).replace(/^k/, 'K'));
   if (filters.pageContains) parts.push(`Pages containing “${filters.pageContains}”`);
   if (filters.positionMin !== null || filters.positionMax !== null) parts.push(`Average position ${filters.positionMin ?? 1}–${filters.positionMax ?? '∞'}`);
   if (filters.device) parts.push(`${filters.device[0].toUpperCase()}${filters.device.slice(1)} searches`);
@@ -599,5 +787,9 @@ export function describeFilters(filters: IntentFilters): string[] {
   if (filters.maxCtr !== null) parts.push(`CTR of at most ${filters.maxCtr}%`);
   return parts;
 }
+
+/** The matching rules in effect, in full, for the report details. */
+export const explainCategories = (names: readonly string[], on: MatchOn, related = false, clientId = DEFAULT_CLIENT_ID) => names.map(name => explainRule(resolveCategory(name, clientId), on, related));
+export const categoryNames = (clientId = DEFAULT_CLIENT_ID) => categoriesOf(clientId).map(item => item.name);
 
 export { COUNTRY_CODES };

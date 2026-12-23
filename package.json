@@ -2,6 +2,9 @@
   "name": "fortinet-reporting-dashboard",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -9,6 +12,8 @@
     "ledger": "tsx scripts/ledger.ts",
     "production:check": "tsx scripts/production-check.ts",
     "test:production-hardening": "tsx scripts/test-production-hardening.ts",
+    "test:category-agent": "tsx scripts/test-category-agent.ts",
+    "test:shared-storage": "tsx scripts/test-shared-storage.ts",
     "test:reporting-periods": "tsx scripts/test-reporting-periods.ts",
     "lint": "eslint . --ext .js,.mjs,.ts,.tsx",
     "semrush:plan": "tsx scripts/semrush-snapshot.ts plan",

@@ -25,14 +25,14 @@ export type ConversationContext = {
   /** The answer as shown, for exports of exactly what the user saw. */
   deck?: ResolvedDeck;
 };
-type StoredContext = Omit<ConversationContext, 'outcomes'> & { outcomes: (Omit<ToolOutcome, 'datasets'> & { datasetIds: string[] })[] };
+export type StoredContext = Omit<ConversationContext, 'outcomes'> & { outcomes: (Omit<ToolOutcome, 'datasets'> & { datasetIds: string[] })[] };
 
-const ttlMs = () => envNumber('CONTEXT_TTL_MINUTES', 30, 1, 720) * 60_000;
-const store = () => boundedStore<StoredContext>('contexts', { maxBytes: () => envNumber('CONTEXT_STORE_MAX_MB', 64, 1, 2048) * MB, maxEntries: 1000, ttlMs });
+export const contextTtlMs = () => envNumber('CONTEXT_TTL_MINUTES', 30, 1, 720) * 60_000;
+const store = () => boundedStore<StoredContext>('contexts', { maxBytes: () => envNumber('CONTEXT_STORE_MAX_MB', 64, 1, 2048) * MB, maxEntries: 1000, ttlMs: contextTtlMs });
 
 export function saveContext(input: Omit<ConversationContext, 'id' | 'created' | 'expires'>, now = Date.now()): string {
   const id = randomUUID();
-  const context: StoredContext = { ...input, id, created: now, expires: now + ttlMs(), outcomes: input.outcomes.map(({ datasets, ...outcome }) => ({ ...outcome, datasetIds: datasets.map(dataset => dataset.id) })) };
+  const context: StoredContext = { ...input, id, created: now, expires: now + contextTtlMs(), outcomes: input.outcomes.map(({ datasets, ...outcome }) => ({ ...outcome, datasetIds: datasets.map(dataset => dataset.id) })) };
   store().set(id, context, estimateBytes(context), { now });
   return id;
 }
@@ -49,6 +49,13 @@ export function loadContext(id: unknown, owner: string, now = Date.now()): Conve
   }
   return { ...context, outcomes };
 }
+
+/** The stored form (datasets by id), for shared storage. */
+export function contextRecord(id: string, owner: string): StoredContext | null {
+  const context = store().get(id);
+  return context && context.owner === owner ? context : null;
+}
+export function putContextRecord(context: StoredContext) { store().set(context.id, context, estimateBytes(context)); }
 
 export const deleteContextsOf = (owner: string) => store().deleteWhere(context => context.owner === owner);
 export function clearContextsForTests() { store().clear(); }

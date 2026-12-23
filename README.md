@@ -36,15 +36,26 @@ Validated snapshots are written to `data/fortinet/semrush/` and consumed by the 
 
 For the separately authorized current Semrush retrieval plan, review the `domain_rank` schema first, then run exactly one current-row request with `npm run semrush:fetch-current -- --confirm`. It costs 10 API units and writes a validated limited snapshot; it is never called by normal dashboard interactions.
 
+## Ask AI: topics and website sections
+
+Ask AI retrieves from Google Search Console for each question; dashboard selections are not used. What counts as a topic ("SASE") or a section ("Cyberglossary pages") is defined per client under `categories` in `config/clients/<client>.json`:
+
+- `topics`: `keywords` (matched on the search), `urls` (matched on the page address), `aliases` and optional `related` terms.
+- `sections`: `paths` of the website, matched from the start of the address.
+
+"SASE keywords" matches the search, "SASE performance" the pages, and "keywords for Cyberglossary pages" every search that led to those pages. The rule used is shown with each answer. Check a new path against real page addresses in Search Console before adding it. A topic that is not configured is matched by its wording and labelled as such; an unknown category gets no figures. Matching is by words and addresses, so it is not a complete semantic classification.
+
+Questions the code can read completely are retrieved without a paid request. Otherwise Claude chooses the read-only tools and filters, and code does all calculations. `npm run test:category-agent` checks both offline.
+
 ## Production
 
-The approved production setup is a single VPS: see [DEPLOYMENT_VPS.md](DEPLOYMENT_VPS.md). Open dependency advisories: [SECURITY_DEPENDENCIES.md](SECURITY_DEPENDENCIES.md).
+The chosen production setup is Vercel with Upstash Redis: see [DEPLOYMENT_VERCEL.md](DEPLOYMENT_VERCEL.md). A single VPS remains possible: see [DEPLOYMENT_VPS.md](DEPLOYMENT_VPS.md). Open dependency advisories: [SECURITY_DEPENDENCIES.md](SECURITY_DEPENDENCIES.md).
 
-Ask AI does not work on Vercel, because the spend ledger needs a persistent disk. `vercel.json` stops Vercel from building the branch `feature/claude-gsc-conversational-poc`; decide what `main` should do before merging it.
+On Vercel, sign-in and paid AI requests stay off until shared storage is connected and the spend ledger has been moved there. `vercel.json` stops Vercel from building the branch `feature/claude-gsc-conversational-poc` until deployment is approved.
 
 ## Vercel
 
-Import the repository as a private project, add the same environment variables in Vercel, and deploy only after client access protection is configured. No Python service or localhost API is required.
+Follow [DEPLOYMENT_VERCEL.md](DEPLOYMENT_VERCEL.md).
 
 ## Current limitations
 

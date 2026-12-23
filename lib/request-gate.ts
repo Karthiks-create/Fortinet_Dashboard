@@ -41,5 +41,5 @@ export async function withLargeRequestSlot<T>(work: () => Promise<T>): Promise<T
 
 /** Search Console rows kept for follow-up questions about the same period. */
 export function gscCacheStore() {
-  return boundedStore<unknown>('gsc-cache', { maxBytes: () => envNumber('GSC_CACHE_MAX_MB', 384, 1, 4096) * MB, maxEntries: 500, ttlMs: () => envNumber('GSC_CACHE_TTL_MINUTES', 30, 1, 720) * 60_000 });
+  return boundedStore<unknown>('gsc-cache', { maxBytes: () => envNumber('GSC_CACHE_MAX_MB', process.env.VERCEL ? 192 : 384, 1, 4096) * MB, maxEntries: 500, ttlMs: () => envNumber('GSC_CACHE_TTL_MINUTES', 30, 1, 720) * 60_000 });
 }

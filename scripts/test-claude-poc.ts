@@ -99,6 +99,7 @@ async function main() {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fortinet-claude-test-'));
   const previousEnv = { ...process.env };
   const setLedger = async (name: string) => { process.env.ANTHROPIC_BUDGET_LEDGER_PATH = path.join(dir, `${name}.json`); };
+  await setLedger('start');
   try {
     Object.assign(process.env, { AI_PRIMARY_PROVIDER: 'anthropic', AI_CLIENT_DATA_AUTHORIZED: 'true', AI_FALLBACK_ENABLED: 'false', ANTHROPIC_MODEL: MODEL, ANTHROPIC_BUDGET_USD: '5', ANTHROPIC_MAX_COST_PER_INTERACTION_USD: '0.02', ANTHROPIC_MAX_INPUT_TOKENS: '8000', ANTHROPIC_MAX_OUTPUT_TOKENS: '1500', ANTHROPIC_MAX_TOOL_ROUNDS: '3', ANTHROPIC_DAILY_REQUEST_LIMIT: '1000', GSC_SITE_URL: 'https://www.fortinet.com/', GSC_REPORTING_LAG_DAYS: '3' });
     delete process.env.ANTHROPIC_API_KEY; delete process.env.ANTHROPIC_TESTING_CAP_USD; delete process.env.VERCEL; delete process.env.GSC_MAX_PAGES;
@@ -122,7 +123,7 @@ async function main() {
       assert(closed.telemetry.ai === 'not_configured' && closed.deck.answer?.includes('1,000,000 clicks') && /switched off/.test(closed.deck.notice ?? ''), 'the calculated data is still shown');
       process.env.AI_CLIENT_DATA_AUTHORIZED = 'true';
       assert(isAnthropicCreditError({ status: 402, message: 'credit balance is too low' }) && !isAnthropicCreditError({ status: 500, message: 'x' }), 'credit detection');
-      assert(GSC_AI_TOOLS.length === 4 && GSC_AI_TOOLS.every(tool => tool.name.startsWith('gsc_')), 'four read-only GSC tools (the stored-snapshot Semrush tool is offered only for Semrush questions)');
+      assert(GSC_AI_TOOLS.length === 6 && GSC_AI_TOOLS.every(tool => tool.name.startsWith('gsc_')), 'six read-only GSC tools (the stored-snapshot Semrush tool is offered only for Semrush questions)');
       assert((await fs.readFile(path.join(process.cwd(), 'lib', 'anthropic-ask.ts'), 'utf8')).includes('maxRetries: 0'), 'SDK client keeps maxRetries: 0');
     });
 
@@ -141,7 +142,7 @@ async function main() {
       await answerWithClaude({ owner: 'owner-a', prompt: 'Summarize performance', timeline: RANGE, conversation: [{ role: 'user', content: 'earlier question' }, { role: 'assistant', content: 'earlier answer' }] }, { alwaysAskClaude: true, client });
       const second = client.calls.countedBodies[1] as Anthropic.MessageCountTokensParams;
       const json = JSON.stringify(second);
-      assert(typeof second.system === 'string' && second.tools?.length === 4 && json.includes('earlier answer') && json.includes('tool_result') && json.includes('"tool_use"'), 'count request includes every input component');
+      assert(typeof second.system === 'string' && second.tools?.length === 6 && json.includes('earlier answer') && json.includes('tool_result') && json.includes('"tool_use"'), 'count request includes every input component');
       assert(!('max_tokens' in second), 'count request has no max_tokens');
     });
 

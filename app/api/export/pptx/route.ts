@@ -11,6 +11,8 @@ import { internalErrorResponse } from '@/lib/api-errors';
 import { requireAuth } from '@/lib/require-auth';
 import { getSessionOwner } from '@/lib/auth';
 import { loadContext } from '@/lib/ai-context-store';
+import { loadSharedContext } from '@/lib/shared-answers';
+import { streamBytes } from '@/lib/stream-response';
 import { formatDatasetCell } from '@/lib/dataset-layout';
 import type { ResolvedDeck, ResolvedSlide } from '@/lib/report-types';
 import path from 'node:path';
@@ -34,6 +36,7 @@ export async function POST(req: Request) {
     // An Ask AI answer exports exactly what the user saw (stored, owner-bound); dashboards re-resolve their spec.
     let deck: ResolvedDeck;
     if (typeof body.contextId === 'string') {
+      await loadSharedContext(body.contextId, await getSessionOwner(), { datasets: false });
       const context = loadContext(body.contextId, (await getSessionOwner()) ?? '');
       if (!context?.deck) return NextResponse.json({ error: 'This report has expired. Ask the question again to export it.' }, { status: 404 });
       deck = context.deck;
@@ -261,7 +264,7 @@ export async function POST(req: Request) {
 
     const buffer = (await pptx.write({ outputType: 'nodebuffer' })) as Buffer;
 
-    return new NextResponse(new Uint8Array(buffer), {
+    return new NextResponse(streamBytes(new Uint8Array(buffer)), {
       headers: {
         'content-type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
         'content-disposition': `attachment; filename="${deck.title.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}.pptx"`,

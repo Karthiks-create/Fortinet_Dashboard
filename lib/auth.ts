@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { cookies } from 'next/headers';
-import { isRevoked, revokeSession } from './session-revocation';
+import { isRevoked, isRevokedShared, revokeSession, revokeShared } from './session-revocation';
 
 export const SESSION_COOKIE = 'fortinet_session';
 const DEFAULT_TTL = 8 * 60 * 60;
@@ -56,6 +56,18 @@ export function validSession(value?: string | null) {
   return Boolean(session && !isRevoked(session.sid, session.issuedAt));
 }
 
+/** As validSession, and also not signed out on another instance. Throws when that cannot be checked. */
+export async function activeSession(value?: string | null) {
+  const session = readSession(value);
+  return Boolean(session && validSession(value) && !await isRevokedShared(session.sid));
+}
+
+/** Makes a sign-out effective on every instance. */
+export async function endSessionEverywhere(value?: string | null) {
+  const session = readSession(value);
+  if (session) await revokeShared(session.sid, session.expiresAt);
+}
+
 /** Signs a session out on the server: a copy of its cookie no longer works. Returns the owner key of the ended session. */
 export function endSession(value?: string | null) {
   const session = readSession(value);
@@ -66,13 +78,13 @@ export function endSession(value?: string | null) {
 
 export async function getSession() {
   const jar = await cookies();
-  return validSession(jar.get(SESSION_COOKIE)?.value);
+  return activeSession(jar.get(SESSION_COOKIE)?.value);
 }
 
 /** Stable, non-reversible identifier of the current login session (null when signed out). */
 export async function getSessionOwner() {
   const value = (await cookies()).get(SESSION_COOKIE)?.value;
-  return validSession(value) ? sessionOwnerKey(value!) : null;
+  return await activeSession(value) ? sessionOwnerKey(value!) : null;
 }
 export function sessionOwnerKey(sessionValue: string) {
   return createHash('sha256').update(sessionValue).digest('base64url');
