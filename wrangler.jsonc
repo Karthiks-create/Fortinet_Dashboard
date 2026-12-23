@@ -9,12 +9,14 @@
     "binding": "ASSETS"
   },
   "workers_dev": true,
+  "triggers": { "crons": [] },
   "observability": {
     "enabled": true
   },
   "vars": {
     "SHARED_STORAGE": "redis",
     "DATA_REFRESH_SCHEDULE_ENABLED": "false",
+    "AHREFS_SYNTHETIC_DATA": "false",
     "AHREFS_PAID_REQUESTS_ENABLED": "false",
     "AHREFS_PAID_REQUESTS_AUTHORIZED": "false",
     "SEMRUSH_LIVE_RETRIEVAL_ENABLED": "false",

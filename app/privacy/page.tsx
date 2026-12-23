@@ -18,7 +18,7 @@ export const metadata: Metadata = {
 const DETAILS = {
   organization: 'Data Driven services',
   contactEmail: 'datadriven.hostinger@gmail.com',
-  lastUpdated: 'December 23, 2026',
+  lastUpdated: 'December 24, 2026',
 };
 
 const link = 'font-semibold text-[#176655] underline underline-offset-2 hover:text-pine';
@@ -42,7 +42,7 @@ const RETENTION: [string, string][] = [
   ['Failed sign-in counter (coded form of the IP address)', '15 minutes'],
   ['AI usage records (time, model, token counts, cost and status)', 'Kept without a fixed end date to control spending. They contain no questions, answers or Google data'],
   ['Records of Ahrefs and Semrush requests (time, type of report, cost)', 'Kept without a fixed end date to control spending. They contain no report data'],
-  ['Technical logs at Vercel', 'Kept for the log period that applies to our Vercel account'],
+  ['Technical logs at Cloudflare Workers', 'Up to 7 days under Cloudflare Workers Logs retention'],
 ];
 
 const SECTIONS: { id: string; title: string; status?: boolean; body: ReactNode }[] = [
@@ -105,13 +105,14 @@ const SECTIONS: { id: string; title: string; status?: boolean; body: ReactNode }
   { id: 'sharing', title: 'Service providers and sharing', body: <>
     <p>We share data with the providers that run the application, only as far as each service needs it:</p>
     <List>
-      <li><strong>Vercel</strong> hosts the application and processes all requests, including the Google data shown in reports. It also stores our server settings, the Google service account credentials and the Google Analytics credentials. See its <External href="https://vercel.com/legal/privacy-policy">privacy policy</External>.</li>
+      <li><strong>Cloudflare</strong> hosts this password-protected demonstration on workers.dev and processes requests to this deployment, including the data needed to produce reports. It stores the Worker&apos;s server-side environment secrets. Cloudflare Workers Logs may include request metadata such as IP address, URL, method and response outcome; logs are retained for up to 7 days. See its <External href="https://www.cloudflare.com/privacypolicy/">privacy policy</External>.</li>
+      <li><strong>Vercel</strong> continues to host our separate production deployment at fortinet-dashboard.vercel.app. That deployment remains independent, though both deployments use the same Upstash Redis storage. See its <External href="https://vercel.com/legal/privacy-policy">privacy policy</External>.</li>
       <li><strong>Upstash</strong> provides the Redis database that temporarily holds Ask AI questions, answers, conversation context and data tables, and copies of Google Analytics reports. It also holds stored Ahrefs and Semrush reports, and session, sign-in protection and usage records. See its <External href="https://upstash.com/trust/privacy.pdf">privacy policy</External>.</li>
       <li><strong>Anthropic</strong> processes Ask AI requests as described above.</li>
       <li><strong>Ahrefs and Semrush</strong> supply search market data. They receive the website address or project number a report is about, and no Google data.</li>
       <li><strong>Google</strong> provides the reporting data. Pages also load fonts from Google Fonts, so your browser sends Google your IP address and basic browser details.</li>
     </List>
-    <p>Our application server and Redis database are located in the United States (US East).</p>
+    <p>This demonstration runs on Cloudflare&apos;s global network, so requests may be processed at Cloudflare data centers worldwide. Cloudflare Workers Logs may also be stored globally unless an account data boundary is configured. The shared Upstash Redis database remains in the United States (US East).</p>
     <p>Reports are visible to everyone who has access to the dashboard. People who download a report control what happens to that file. We may also disclose data when the law requires it.</p>
   </> },
   { id: 'retention', title: 'How long data is kept', body: <>
@@ -123,7 +124,7 @@ const SECTIONS: { id: string; title: string; status?: boolean; body: ReactNode }
       </table>
     </div>
     <p>Signing out also removes your session&apos;s Ask AI data from Upstash Redis. If that removal fails, the data expires at the times above. Copies held briefly in server memory expire on the same schedule. Cached Google Analytics reports are shared by everyone with access to the dashboard, so signing out does not remove them; they expire at the times above. Files you have downloaded are not affected.</p>
-    <p>These periods cover the application itself. Anthropic, Vercel, Upstash and Google apply their own retention rules to data they process.</p>
+    <p>These periods cover the application itself. Anthropic, Cloudflare, Vercel, Upstash and Google apply their own retention rules to data they process.</p>
   </> },
   { id: 'security', title: 'Security and access', body: <>
     <List>
