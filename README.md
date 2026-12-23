@@ -51,7 +51,7 @@ Questions the code can read completely are retrieved without a paid request. Oth
 
 The chosen production setup is Vercel with Upstash Redis: see [DEPLOYMENT_VERCEL.md](DEPLOYMENT_VERCEL.md). A single VPS remains possible: see [DEPLOYMENT_VPS.md](DEPLOYMENT_VPS.md). Open dependency advisories: [SECURITY_DEPENDENCIES.md](SECURITY_DEPENDENCIES.md).
 
-On Vercel, sign-in and paid AI requests stay off until shared storage is connected and the spend ledger has been moved there. `vercel.json` stops Vercel from building the branch `feature/claude-gsc-conversational-poc` until deployment is approved.
+On Vercel, sign-in and paid AI requests stay off until shared storage is connected and the spend ledger has been moved there. Pushing `main` deploys production.
 
 ## Vercel
 

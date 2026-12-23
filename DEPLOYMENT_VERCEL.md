@@ -9,12 +9,12 @@ Vercel runs several short-lived copies of the application, so the spend ledger, 
 3. **Move the spend ledger**, once, from the computer that holds it. Stop the local application first. Put the two `KV_REST_API_…` values in `.env.shared.local` (ignored by Git), then use the total spend shown in the Anthropic Console:
 
    ```
-   npm run ledger -- --shared move --confirmed-spend-usd 0.0254
+   npm run ledger -- --shared move --confirmed-spend-usd <amount>
    npm run ledger -- --shared status
    ```
 
    Every record is kept. The local ledger is closed, so the budget cannot be spent twice.
-4. **Allow the deployment**: remove `git.deploymentEnabled` and `ignoreCommand` from `vercel.json`, then merge to `main`, the production branch.
+4. **Deploy**: merge to `main`, the production branch. Pushing it starts the production deployment.
 5. **Check** `https://<domain>/api/health`: all four parts must be `ok`.
 
 ## Environment variables
@@ -30,7 +30,7 @@ Vercel runs several short-lived copies of the application, so the spend ledger, 
 | `ANTHROPIC_MAX_OUTPUT_TOKENS` | `1500` |
 | `ANTHROPIC_MAX_TOOL_ROUNDS` | `3` |
 | `ANTHROPIC_DAILY_REQUEST_LIMIT` | `100` |
-| `ANTHROPIC_TESTING_CAP_USD` | `0.05` while testing; remove to use the full budget |
+| `ANTHROPIC_TESTING_CAP_USD` | `0.50` for the demonstration; remove to use the full budget |
 | `AI_PRIMARY_PROVIDER` | `anthropic` |
 | `AI_FALLBACK_ENABLED` | `false` |
 | `AI_CLIENT_DATA_AUTHORIZED` | `true` only with the client's approval |
