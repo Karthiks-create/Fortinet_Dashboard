@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { cache } from 'react';
 import ApprovedDashboard from '@/components/approved/ApprovedDashboard';
 import { getSession } from '@/lib/auth';
+import { providerAvailability } from '@/lib/provider-access';
 
 export const dynamic = 'force-dynamic';
 
@@ -13,5 +14,5 @@ export async function generateMetadata(): Promise<Metadata> {
 }
 
 export default async function Page() {
-  return <ApprovedDashboard initialAuthenticated={await signedIn()} />;
+  return <ApprovedDashboard initialAuthenticated={await signedIn()} providers={providerAvailability()} />;
 }

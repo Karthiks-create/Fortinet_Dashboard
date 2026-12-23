@@ -97,7 +97,7 @@ export function TrendChart({ metrics, series, chart, indexed, granularity, sourc
   if (status === 'single-snapshot') {
     return (
       <div className="rounded-xl border border-dashed border-edge bg-white px-4 py-8 text-center">
-        <p className="text-sm font-medium text-ink">Single snapshot available</p>
+        <p className="text-sm font-medium text-ink">One measurement available</p>
         <p className="mt-1 text-xs text-muted">A trend needs at least two reporting periods. No trend has been inferred.</p>
       </div>
     );

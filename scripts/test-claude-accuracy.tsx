@@ -257,8 +257,9 @@ async function main() {
         const text = verifiedFigures([outcome])!;
         assert(text.startsWith(`November 2026 (Nov 1–30, 2026): ${source.current.clicks.toLocaleString('en-US')} clicks`) && text.includes(`average position ${source.current.position.toFixed(2)} (lower is better)`), `${source.label}: totals line`);
         assert(text.includes('previous equivalent-length period, Oct 2–31, 2026 (30 days)') && text.includes(changeWords('position', source.current.position, source.previous.position)), 'comparison period named explicitly');
-        assert(text.includes('Nov 1 [partial: 1 of 7 days]') && text.includes('Nov 30 [partial: 1 of 7 days]'), 'partial weeks kept and labelled');
-        if (source === recorded) assertRecorded(text, 'keyFigures', 'recorded live figures reproduced exactly');
+        assert(text.includes('Nov 1 (1 of 7 days)') && text.includes('Nov 30 (1 of 7 days)'), 'partial weeks kept and labelled');
+        // The recording was made when shorter weeks were labelled [partial: 1 of 7 days]; every figure must still be the same.
+        if (source === recorded) assertRecorded(text.replace(/ \((\d+ of \d+ days)\)/g, ' [partial: $1]'), 'keyFigures', 'recorded live figures reproduced exactly');
       }
     });
     if (recorded) {
@@ -279,7 +280,7 @@ async function main() {
       assert(answerText.includes(synthetic.current.clicks.toLocaleString('en-US')) && !answerText.includes('Nov 2–8 at'), `verified sentence kept, the period-conflict sentence omitted (${answerText})`);
       assert(/Possible explanation \(not confirmed by the data\): holidays caused the decline/.test(answerText), `unhedged cause presented as a possible explanation (${answerText})`);
       const details = Object.fromEntries((result.deck.details ?? []).map(item => [item.label, item.value]));
-      assert(details['Reference figures']?.startsWith('November 2026') && /^1 statement/.test(details['Omitted statements'] ?? '') && details['Possible explanations'], 'reference figures, omission and qualification disclosed in the report details');
+      assert(details['Reference figures']?.startsWith('November 2026') && !details['Omitted statements'] && details['Possible explanations'], 'reference figures and qualification are in the report details; the omission is a diagnostic');
       assert(!/VERIFIED FIGURES|CLAUDE ANALYSIS|UNVERIFIED/.test(JSON.stringify(result.deck)), 'no verification jargon in the answer');
     });
 
@@ -349,7 +350,7 @@ async function main() {
       const html = renderToStaticMarkup(<TrendChart metrics={GSC_KEYS} series={chart.series} chart="line" indexed={false} granularity="day" />);
       assert(html.includes('data-partial-legend') && html.includes('Partial week (fewer days, not connected, not comparable)'), 'partial legend rendered');
       const dataset = outcome.datasets.find(item => item.kind === 'weekly_trend')!;
-      assert(dataset.rows[0].days === '1 of 7 · partial' && dataset.rows[0].period === 'Nov 1' && dataset.rows[1].days === '7 of 7' && dataset.rows[1].period === 'Nov 2–8', 'weekly table rows labelled');
+      assert(dataset.rows[0].days === '1 of 7' && dataset.rows[0].period === 'Nov 1' && dataset.rows[1].days === '7 of 7' && dataset.rows[1].period === 'Nov 2–8', 'weekly table rows labelled');
     });
 
     console.log('5. responsive tables and exact exports');
@@ -365,7 +366,7 @@ async function main() {
       const html = renderToStaticMarkup(<DatasetTable dataset={describeDataset(weekly)} />);
       assert(!html.includes('min-w-[640px]') && html.includes(`min-width:${width}px`) && html.includes('data-table-scroll') && html.includes('overflow-x-auto'), 'computed min width with scroll container');
       assert(count(html, '<th ') === 6 && count(html, 'aria-label="Sort by') === 6 && !html.includes('Week start (Monday)'), 'six sortable columns, export-only columns not displayed');
-      assert(html.includes('Download CSV') && html.includes('machine-readable column') && html.includes('1 of 7 · partial') && html.includes('whitespace-nowrap'), 'CSV link, export note, partial label, compact cells');
+      assert(html.includes('Download CSV') && html.includes('more column') && html.includes('1 of 7') && html.includes('whitespace-nowrap'), 'CSV link, export note, partial label, compact cells');
       const exact = weekly.rows[1].ctr_pct as number;
       assert(html.includes(`>${exact.toFixed(2)}%<`) && html.includes(`Exact: ${Number(exact.toFixed(6))}%`), 'display rounded to 2 decimals with exact tooltip');
     });

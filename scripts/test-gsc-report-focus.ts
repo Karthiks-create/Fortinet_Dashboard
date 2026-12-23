@@ -44,6 +44,6 @@ assert(search.metrics.length === 4 && search.tableTitle === 'Keyword-level searc
 assert(search.rows[0]?.name === 'low ctr', 'Search Metrics should render query-level rows.');
 assert(/below-average CTR \(9\.00%\): low ctr\./.test(search.insights[1].text), `Low-CTR insight should state its rule and list only high-impression, below-average rows (${search.insights[1].text}).`);
 assert(search.insights.some(item => item.title === 'CTR opportunities'), 'Search Metrics should expose low-CTR opportunities.');
-assert(search.insights.some(item => item.title === 'Search appearance'), 'Search Metrics should disclose search appearance availability.');
+assert(!search.insights.concat(traffic.insights).some(item => /connector|GSC response|not returned/i.test(item.text)), 'Insights should not describe how the data was retrieved.');
 
 console.log(JSON.stringify({ passed: true, trafficKpis: traffic.metrics.map(metric => metric.label), searchKpis: search.metrics.map(metric => metric.label), trafficTables: traffic.supplementalTables?.map(table => table.title) }));

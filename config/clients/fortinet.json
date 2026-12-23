@@ -31,6 +31,12 @@
     ],
     "exclusions": ["fortnite", "fortune", "fort dodge", "fort worth", "fort lauderdale", "fort myers", "fortlex", "fortify", "fortified", "fortification", "fortitude", "fortissimo"]
   },
+  "primaryKeywords": {
+    "$comment": "Only keywords that Fortinet has approved as primary. Used by Primary Keywords, Cyberglossary (Primary) and Articles (Primary). While the list is empty these reports stay unavailable. Fill in approvedBy and approvedOn (YYYY-MM-DD) together with the keywords.",
+    "approvedBy": "",
+    "approvedOn": "",
+    "keywords": []
+  },
   "categories": {
     "version": "2026-12-23",
     "$comment": "Topics (kind topic) are matched by words: \"keywords\" in search queries, \"urls\" as whole words in the page path. Website sections (kind section) are matched by the start of the page path, in every language version (/uk/, /jp/ ...). A space or hyphen in a term also matches the other, or neither (sd-wan, sd wan, sdwan); a plural s is allowed. \"related\" terms are used only when a question asks for related keywords. All URL terms and paths were checked against the pages Search Console reported for November 2026.",

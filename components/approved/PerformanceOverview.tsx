@@ -5,7 +5,7 @@ import {
   Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts'
 import { availableChartTypes, resolveChartType, type ChartType } from '@/lib/visibility'
-import { compact, daysIn, display, grains, longDate, number, type Band, type Filters, type Grain, type KeywordChangeSummary, type Metric, type Report, type TimelineBand } from './reportData'
+import { compact, daysIn, display, grains, hasGrains, longDate, number, type Band, type Filters, type Grain, type KeywordChangeSummary, type Metric, type Report, type TimelineBand } from './reportData'
 import { aggregateReport, axisLabel, chartBuckets, periodLabel, type TimelineBucket } from './reportTimeline'
 import { Segmented, Select } from './controls'
 
@@ -23,14 +23,14 @@ type Share = { label: string; unit: string; bands: Band[] }
 /** Parts of a whole in this report: position groups, devices and countries (the largest five and the rest). */
 export function shareViews(report: Report): Share[] {
   const views: Share[] = []
-  if (report.kind === 'Keywords' && report.bands?.length) views.push({ label: 'Ranking positions', unit: 'Keywords', bands: report.bands })
+  if (report.bands?.length) views.push({ label: report.bandLabel ?? 'Ranking positions', unit: report.bandUnit ?? 'Keywords', bands: report.bands })
   for (const table of report.supplementalTables ?? []) {
-    const subject = /by device$/.test(table.title) ? 'Devices' : /by country$/.test(table.title) ? 'Countries' : null
+    const subject = /by device$/.test(table.title) ? 'Devices' : /by country$/.test(table.title) ? 'Countries' : /by platform$/.test(table.title) && report.shareUnit ? 'Platforms' : null
     if (!subject || !table.rows.length) continue
     const rows = [...table.rows].sort((a, b) => b.values[0] - a.values[0])
     const rest = rows.slice(5).reduce((sum, row) => sum + row.values[0], 0)
     const bands = [...rows.slice(0, 5).map((row, index) => ({ name: row.name, value: row.values[0], color: SHARE_COLORS[index] })), ...(rest > 0 ? [{ name: 'All others', value: rest, color: SHARE_COLORS[5] }] : [])].filter(band => band.value > 0)
-    if (bands.length > 1) views.push({ label: subject, unit: 'Clicks', bands })
+    if (bands.length > 1) views.push({ label: subject, unit: report.shareUnit ?? 'Clicks', bands })
   }
   return views
 }
@@ -38,7 +38,7 @@ export function shareViews(report: Report): Share[] {
 /** One chart at a time. Every type is drawn from the report already loaded, so switching makes no request. */
 export function PerformanceOverview({ report, filters: applied, onFilters }: { report: Report; filters: Filters; onFilters: (value: Filters) => void }) {
   // Stored snapshots are monthly, whatever granularity another report was using.
-  const isGsc = report.disclaimer.startsWith('Google Search Console')
+  const isGsc = hasGrains(report)
   const filters = useMemo(() => isGsc ? applied : { ...applied, grain: 'Monthly' as Grain }, [applied, isGsc])
   const all = useMemo(() => aggregateReport(report, filters.grain, filters), [report, filters])
   const { points, omitted } = useMemo(() => chartBuckets(all), [all])
@@ -63,8 +63,8 @@ export function PerformanceOverview({ report, filters: applied, onFilters }: { r
   const barViews = ['Trend', ...(report.timelineBands?.length ? ['Position groups'] : []), ...(report.keywordChanges ? ['Ranking movement'] : [])]
   const view = type === 'Bar' && barViews.includes(barView) ? barView : 'Trend'
   const share = shares.find(item => item.label === shareLabel) ?? shares[0]
-  const preferred = report.metrics.findIndex(metric => metric.id === 'gsc-top-10')
-  const single = usable.find(index => report.metrics[index].id === metricId) ?? (usable.includes(preferred) ? preferred : usable[0])
+  const preferred = report.metrics.findIndex(metric => metric.id === 'gsc-top-10' || metric.id === 'ah-ai')
+  const single = usable.find(index => report.metrics[index].id === metricId) ?? (usable.includes(preferred) ? preferred : (report.source && usable.find(index => all.some(point => point.current[index]))) || usable[0])
   const combine = together && usable.length > 1 && (sameScale || points.length > 1)
   const selected = combine ? usable : [single]
   const indexed = combine && !sameScale
@@ -79,8 +79,8 @@ export function PerformanceOverview({ report, filters: applied, onFilters }: { r
   const notes = overTime && view === 'Trend' ? [
     indexed ? 'Indexed: each metric starts at 100, so only the direction can be compared. Hover for the real values.' : '',
     !combine && metric?.lower ? 'Lower is better.' : '',
-    omitted.length ? `Incomplete ${filters.grain === 'Weekly' ? 'weeks' : 'intervals'} are left out of the chart and listed in the table (${omitted.map(point => `${axisLabel(point.date, filters.grain)}: ${point.days} of ${point.span} days`).join(', ')}).` : '',
-  ].filter(Boolean) : view === 'Position groups' && type === 'Bar' ? ['Keywords in each group of average positions. A keyword is counted once per interval.'] : view === 'Ranking movement' && type === 'Bar' ? [`Keywords compared with ${report.previousLabel ?? 'the previous period'}. Bars to the left are declines.${report.keywordChanges?.limited ? ' Only keywords returned for both periods can be compared.' : ''}`] : []
+    omitted.length ? `The chart shows full ${filters.grain === 'Weekly' ? 'weeks' : 'intervals'}. The table also lists shorter ones (${omitted.map(point => `${axisLabel(point.date, filters.grain)}: ${point.days} of ${point.span} days`).join(', ')}).` : '',
+  ].filter(Boolean) : view === 'Position groups' && type === 'Bar' ? [report.bandNote ?? 'Keywords in each group of average positions. A keyword is counted once per interval.'] : view === 'Ranking movement' && type === 'Bar' ? [`Keywords compared with ${report.previousLabel ?? 'the previous period'}. Bars to the left are declines.${report.keywordChanges?.note ? ` ${report.keywordChanges.note}` : ''}${report.keywordChanges?.limited ? ' Only keywords returned for both periods can be compared.' : ''}`] : []
 
   return <div className="grid gap-3">
     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
@@ -106,6 +106,7 @@ export function PerformanceOverview({ report, filters: applied, onFilters }: { r
       : view === 'Position groups' ? <PositionGroups intervals={report.timelineBands!} grain={filters.grain} />
         : view === 'Ranking movement' ? <Movement changes={report.keywordChanges!} />
           : <TimeChart metrics={report.metrics} selected={selected} points={points} grain={filters.grain} type={type} indexed={indexed} priorLabel={hasPrior && showPrior ? report.previousLabel ?? 'Previous period' : null} />}
+    {!overTime && report.bandNote && share.bands === report.bands && <p className="text-[12.5px] leading-5 text-muted">{report.bandNote}</p>}
     {notes.length > 0 && <p className="text-[12.5px] leading-5 text-muted">{notes.join(' ')}</p>}
   </div>
 }

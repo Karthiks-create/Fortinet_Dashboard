@@ -20,7 +20,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type Anthropic from '@anthropic-ai/sdk';
 import { answerWithClaude, presentNarrative, type ClaudeAnswer } from '../lib/anthropic-ask';
 import { EvidenceRegistry, familyOf, issueCount, renderNarrative, type Evidence, type EvidenceUnit } from '../lib/ai-evidence';
-import { clearGscCacheForTests, cutoffDate, setGscTransportForTests, sortRows, type GscRawRow } from '../lib/gsc-ai-tools';
+import { clearGscCacheForTests, cutoffDate, setGscTransportForTests, sortRows, type GscRawRow, retainedSince } from '../lib/gsc-ai-tools';
 import { brandMatcherFor, loadClientConfig } from '../lib/client-config';
 import { interpretQuestion, previousCompleteMonth } from '../lib/query-intent';
 import { clearContextsForTests, loadContext } from '../lib/ai-context-store';
@@ -258,11 +258,11 @@ async function main() {
     await test('Semrush: a snapshot from another period is never substituted; the latest one only when asked for', async () => {
       installSynthetic();
       const missing = await ask('Show Semrush keyword rankings for October 2026');
-      assert(missing.deck.answerKind === 'clarification' && /No Semrush estimates are stored for October 2026/.test(missing.deck.answer ?? '') && /November 2026/.test(missing.deck.answer ?? '') && created.length === 0, `gap stated, no paid request (${missing.deck.answer})`);
+      assert(missing.deck.answerKind === 'clarification' && /No Semrush estimates are available for October 2026/.test(missing.deck.answer ?? '') && /November 2026/.test(missing.deck.answer ?? '') && created.length === 0, `gap stated, no paid request (${missing.deck.answer})`);
       const both = await ask('Show overall marketing performance for October 2026', 'Clicks were {{clicks:total}}.');
-      assert(both.telemetry.toolCalls.every(call => call.name !== 'semrush_snapshot') && !JSON.stringify(both.deck.slides).includes('Semrush') && /No Semrush estimates are stored for October 2026/.test(both.deck.notice ?? ''), `Search Console only, with the gap stated (${both.deck.notice})`);
+      assert(both.telemetry.toolCalls.every(call => call.name !== 'semrush_snapshot') && !JSON.stringify(both.deck.slides).includes('Semrush') && /No Semrush estimates are available for October 2026/.test(both.deck.notice ?? ''), `Search Console only, with the gap stated (${both.deck.notice})`);
       const latest = await ask('Show the latest Semrush estimates', 'Here are the estimates.');
-      assert(latest.telemetry.toolCalls[0].input.snapshot === 'latest' && /retrieved/.test(String((table(latest) as { subtitle?: string }).subtitle)), 'latest snapshot when asked for, labelled with its retrieval date');
+      assert(latest.telemetry.toolCalls[0].input.snapshot === 'latest' && /^Updated Dec 1\d, 2026$/.test(String((table(latest) as { subtitle?: string }).subtitle)), 'latest snapshot when asked for, labelled with the date of its update');
     });
 
     console.log('5. follow-ups');
@@ -344,6 +344,11 @@ async function main() {
     });
 
     console.log('7. terminology and narrative presentation');
+    await test('a period Search Console no longer has is not shown as zero; one it has in part says so', async () => {
+      installSynthetic(); const label = (date: Date) => date.toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }); const monthsAgo = (count: number) => { const date = new Date(`${retainedSince().slice(0, 7)}-01T00:00:00Z`); date.setUTCMonth(date.getUTCMonth() - count); return date; };
+      const gone = await ask(`Top 10 keywords by clicks in ${label(monthsAgo(3))}`); assert(/^No data is available for .*16 months/.test(gone.deck.answer!), gone.deck.answer!); assert(gone.deck.answerKind === 'clarification', `kind ${gone.deck.answerKind}`); assert(gscLog.length === 0, 'nothing is requested');
+      const part = await ask(`Top 10 keywords by clicks in ${label(monthsAgo(0))}`); const old = retainedSince().slice(8) !== '01'; assert(/may not be included/.test(part.deck.notice ?? '') === old, `notice: ${part.deck.notice}`); assert(table(part).rows.length === 10, 'ten rows');
+    });
     await test('business wording only; unverified statements omitted, causes qualified', async () => {
       installSynthetic();
       const a = await ask('Summarize search performance last month', 'Clicks were {{clicks:total}}. Clicks jumped 12% because of a holiday.\n\nKey findings:\n- CTR was {{ctr:total}}.\n- Traffic fell due to an algorithm update.');

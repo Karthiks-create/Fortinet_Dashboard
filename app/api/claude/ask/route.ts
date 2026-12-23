@@ -26,14 +26,14 @@ export async function POST(req: Request) {
     await loadSharedContext(body.contextId, owner, { datasets: true });
     const result = await answerWithClaude({ owner, prompt: body.prompt.trim().slice(0, 2000), conversation: Array.isArray(body.conversation) ? body.conversation as never : undefined, contextId: typeof body.contextId === 'string' ? body.contextId : undefined });
     await shareAnswerSafely(owner, result.contextId, [...result.datasets.map(dataset => dataset.id), ...(result.deck.datasets ? [...result.deck.datasets.result, ...result.deck.datasets.full] : [])]);
-    return NextResponse.json({ deck: result.deck, answer: result.text, datasets: result.datasets, ...(showTelemetry() ? { telemetry: result.telemetry } : {}), contextId: result.contextId, provider: 'anthropic', sourceContext: { source: 'GSC', reportingPeriod: result.deck.rangeLabel, coverage: result.deck.notice } });
+    return NextResponse.json({ deck: result.deck, answer: result.text, datasets: result.datasets, ...(showTelemetry() ? { telemetry: result.telemetry } : {}), contextId: result.contextId, provider: 'anthropic', sourceContext: { source: result.deck.context?.sources.join(', ') || 'Google Search Console', reportingPeriod: result.deck.rangeLabel, coverage: result.deck.notice } });
   } catch (error) {
     const expected = expectedErrorResponse(error);
     if (expected) return expected;
     // Problems of the application or its data source are never blamed on the question.
     if (error instanceof DataSourceError) {
-      console.error('[api/claude/ask] data source:', error.reason);
-      return NextResponse.json({ error: "I couldn't reach Google Search Console just now, so there is no data to show yet. Your question is fine. Please try again in a moment.", kind: 'data_source' }, { status: 502 });
+      console.error(`[api/claude/ask] ${error.source}:`, error.reason);
+      return NextResponse.json({ error: `I couldn't reach ${error.source} just now, so there is no data to show yet. Your question is fine. Please try again in a moment.`, kind: 'data_source' }, { status: 502 });
     }
     console.error('[api/claude/ask]', error instanceof Error ? error.message : 'Unknown error');
     return NextResponse.json({ error: 'Something went wrong on our side while preparing this answer. Your question is fine. Please try again, and contact your LeadWalnut team if it keeps happening.', kind: 'internal' }, { status: 500 });

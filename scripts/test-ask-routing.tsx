@@ -125,7 +125,7 @@ async function main() {
       const good = respond; respond = () => { throw Object.assign(new Error('Overloaded secret detail'), { status: 529 }); };
       const failed = await answerWithClaude({ owner: 'o', prompt }, { client }); respond = good;
       assert.deepEqual([failed.telemetry.ai, calls.create], ['failed', 1], 'not retried');
-      for (const result of [large, budget, failed]) { assert.match(result.deck.answer!, /700 clicks/); assert.match(result.deck.notice!, /figures below are complete/); assert.ok(!/secret|narrow|token|rephrase/i.test(JSON.stringify([result.deck.notice, result.deck.answer]))); }
+      for (const result of [large, budget, failed]) { assert.match(result.deck.answer!, /700 clicks/); assert.match(result.deck.notice!, /written insights/i); assert.ok(!/secret|narrow|token|rephrase|budget|credit|switched off/i.test(JSON.stringify([result.deck.notice, result.deck.answer]))); }
     });
     await test('a data source failure is reported as one', async () => {
       clearGscCacheForTests(); setGscTransportForTests(() => Promise.reject(new Error('GSC 500 internal')));

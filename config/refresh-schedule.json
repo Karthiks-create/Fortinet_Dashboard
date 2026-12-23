@@ -1,0 +1,9 @@
+{
+  "jobs": [
+    { "id": "gsc-check", "every": "day", "hour": 6, "timeZone": "America/Los_Angeles", "enabled": true },
+    { "id": "ga4-reports", "every": "day", "hour": 5, "timeZone": "America/Los_Angeles", "enabled": true, "reports": ["all", "organic", "direct", "llm", "conversion"] },
+    { "id": "ahrefs-positions", "every": "week", "weekday": 1, "hour": 6, "timeZone": "UTC", "enabled": true, "reports": ["desktop", "mobile"] },
+    { "id": "ahrefs-estimates", "every": "month", "day": 2, "hour": 6, "timeZone": "UTC", "enabled": false, "reports": [], "approvedUnits": 0 },
+    { "id": "semrush-snapshot", "every": "month", "day": 3, "hour": 6, "timeZone": "UTC", "enabled": false, "reports": [], "approvedUnits": 0 }
+  ]
+}

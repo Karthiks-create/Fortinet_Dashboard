@@ -1,116 +1,73 @@
-import { assertCumulativeBudgetAllowed, assertMeteredRequestAllowed, readSemrushLedger, reserveSemrushBudget, type BudgetLedger } from './semrush-budget';
+import { assertSemrushRequestAllowed, SemrushBudgetError, semrushLedger, semrushLimits, semrushMaximum, semrushPaidRequestsEnabled, SEMRUSH_REPORTS, unitsUsed, unitsUsedOn, type SemrushReport } from './semrush-budget';
 import { SemrushMcpClient, SemrushMcpError, type SemrushMcpErrorDetails } from './semrush-mcp';
-import { readCurrentSnapshot, writeSnapshot, type SemrushSnapshot } from './semrush-snapshots';
+import { availableSnapshotPeriods, readCurrentSnapshot, readSnapshot, writeSnapshot, type SemrushSnapshot } from './semrush-snapshots';
+import { sharedStoreEnabled } from './shared-store';
 
-export type LiveSemrushReport = 'domain_rank' | 'resource_organic';
-export type LiveSemrushMode = 'current' | 'historical';
+/**
+ * Confirmed live retrieval from Semrush, one report at a time: the latest data, or one past month.
+ * The answer is stored as a dated snapshot and reused; opening a report never requests anything.
+ */
+const TARGET = () => (process.env.SEMRUSH_DOMAIN ?? 'fortinet.com').trim();
+const DATABASE = () => (process.env.SEMRUSH_DATABASE ?? 'us').trim().toLowerCase();
+const DAY = 24 * 60 * 60_000;
+const ROWS = 5;
 
-export type LiveSemrushRequest = {
-  report: LiveSemrushReport;
-  mode: LiveSemrushMode;
-  target?: string;
-  database?: string;
-  reportingPeriod?: string;
-  limit?: number;
-  confirm?: boolean;
+export const SEMRUSH_REPORT_TITLES: Record<SemrushReport, string> = { domain_rank: 'Domain overview and ranking distribution', resource_organic: 'Organic keywords (5 rows)', resource_organic_unique: 'Top organic pages (5 rows)', domain_organic_subdomains: 'Subdomains (5 rows)', domain_organic_organic: 'Organic competitors (5 rows)' };
+const COLUMNS: Record<SemrushReport, { sort?: string; columns: string[] }> = {
+  domain_rank: { columns: ['domain', 'rank', 'organic_keywords', 'organic_traffic', 'organic_traffic_cost', 'positions_1_3', 'positions_4_10', 'positions_11_20', 'positions_21_30', 'positions_31_40', 'positions_41_50', 'positions_51_60', 'positions_61_70', 'positions_71_80', 'positions_81_90', 'positions_91_100'] },
+  resource_organic: { sort: 'position_asc', columns: ['keyword', 'position', 'previous_position', 'position_difference', 'volume', 'cpc', 'url', 'traffic_share', 'traffic_cost_share', 'competitive_density', 'results', 'trend'] },
+  resource_organic_unique: { sort: 'traffic_desc', columns: ['url', 'keywords_count', 'traffic', 'traffic_share'] },
+  domain_organic_subdomains: { sort: 'traffic_desc', columns: ['url', 'keywords_count', 'traffic', 'traffic_share'] },
+  domain_organic_organic: { sort: 'common_keywords_desc', columns: ['domain', 'competition_level', 'common_keywords', 'organic_keywords', 'organic_traffic', 'organic_traffic_cost', 'paid_keywords'] },
 };
 
-export type LiveSemrushPlan = {
-  requests: Array<{ report: LiveSemrushReport; mode: LiveSemrushMode; target: string; database: string; reportingPeriod?: string; limit: number; parameters: Record<string, unknown>; estimatedMaxUnits: number }>;
-  estimatedMaxUnits: number;
-  desktopScope: 'not-supported-by-selected-mcp-reports';
-  note: string;
-};
-
-export type LiveSemrushReportResult = {
-  report: LiveSemrushReport;
-  request: Record<string, unknown>;
-  rows: Record<string, unknown>[];
-  retrievedAt: string;
-  estimatedMaxUnits: number;
-  providerUsage?: { api_units?: number; api_units_left?: number };
-  coverage: 'limited';
-};
-
-export type LiveSemrushBundle = {
-  results: LiveSemrushReportResult[];
-  estimatedMaxUnits: number;
-  retrievedAt: string;
-  cached: boolean;
-  providerUsage?: { api_units?: number; api_units_left?: number };
-  snapshot?: SemrushSnapshot;
-};
-
-export type LiveSemrushErrorDetails = SemrushMcpErrorDetails & { billingStatus: 'reported' | 'unknown' };
-
+export type SemrushLiveErrorKind = 'disabled' | 'budget' | 'confirmation' | 'permission' | 'provider' | 'validation';
 export class SemrushLiveError extends Error {
-  constructor(message: string, readonly kind: 'disabled' | 'authorization' | 'budget' | 'permission' | 'provider' | 'validation', readonly details: LiveSemrushErrorDetails = { billingStatus: 'unknown' }) {
-    super(message);
-    this.name = 'SemrushLiveError';
-  }
+  constructor(message: string, readonly kind: SemrushLiveErrorKind, readonly details: SemrushMcpErrorDetails = {}) { super(message); this.name = 'SemrushLiveError'; }
 }
 
-const REPORT_COST_PER_LINE: Record<LiveSemrushReport, number> = { domain_rank: 10, resource_organic: 10 };
-const cache = new Map<string, { expiresAt: number; bundle: LiveSemrushBundle }>();
-const inflight = new Map<string, Promise<LiveSemrushBundle>>();
-const cacheTtlMs = 15 * 60 * 1000;
+const month = (at: Date, back: number) => new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() - back, 1)).toISOString().slice(0, 7);
+/** The last twelve complete months. */
+export const semrushPeriods = (now = new Date()) => Array.from({ length: 12 }, (_, index) => month(now, index + 1));
 
-type ExecuteReport = (report: string, params: Record<string, unknown>, options: { saveDiagnostic: boolean; expectedMaxUnits: number; bounded: boolean }) => Promise<unknown>;
+/** `period`: a month (YYYY-MM), or null for the latest data. Semrush dates its monthly figures on the 15th. */
+export function semrushParams(report: SemrushReport, period: string | null): Record<string, unknown> {
+  const plan = COLUMNS[report];
+  return { target: TARGET(), database: DATABASE(), ...(period ? { display_date: `${period}-15` } : {}), ...(report === 'domain_rank' ? {} : { display_limit: ROWS, display_sort: plan.sort }), export_columns: plan.columns };
+}
+function check(report: string, period: string | null): asserts report is SemrushReport {
+  if (!SEMRUSH_REPORTS.includes(report as SemrushReport)) throw new SemrushLiveError('This Semrush report is not supported.', 'validation');
+  if (period !== null && !semrushPeriods().includes(period)) throw new SemrushLiveError('Choose the latest data or one of the last twelve complete months.', 'validation');
+}
+export const semrushCost = (report: SemrushReport, period: string | null) => semrushMaximum(report, semrushParams(report, period));
 
-export function normalizeLiveRequest(input: LiveSemrushRequest): Required<Pick<LiveSemrushRequest, 'report' | 'mode' | 'target' | 'database'>> & Pick<LiveSemrushRequest, 'reportingPeriod' | 'confirm'> & { limit: number } {
-  const target = (input.target ?? process.env.SEMRUSH_DOMAIN ?? 'fortinet.com').trim();
-  const database = (input.database ?? process.env.SEMRUSH_DATABASE ?? 'us').trim().toLowerCase();
-  if (input.report !== 'domain_rank' && input.report !== 'resource_organic') throw new SemrushLiveError('This live service supports only domain_rank and resource_organic.', 'validation');
-  const requestedLimit = input.limit ?? 5;
-  if (!Number.isFinite(requestedLimit) || requestedLimit < 1) throw new SemrushLiveError('Semrush result limit must be a positive number.', 'validation');
-  const limit = input.report === 'domain_rank' ? 1 : Math.min(5, Math.trunc(requestedLimit));
-  if (!target || !database) throw new SemrushLiveError('Semrush target and database are required.', 'validation');
-  if (input.mode !== 'current' && input.mode !== 'historical') throw new SemrushLiveError('Semrush live mode must be current or historical.', 'validation');
-  if (input.mode === 'current' && input.reportingPeriod) throw new SemrushLiveError('Current Semrush requests must not include a reporting period.', 'validation');
-  if (input.mode === 'historical' && !/^\d{4}-\d{2}$/.test(input.reportingPeriod ?? '')) throw new SemrushLiveError('Historical Semrush requests require reportingPeriod in YYYY-MM format.', 'validation');
-  return { report: input.report, mode: input.mode, target, database, reportingPeriod: input.reportingPeriod, limit, confirm: input.confirm };
+/** Whether a snapshot already contains a report, and since when. */
+function storedAt(snapshot: SemrushSnapshot | null, report: SemrushReport): string | null {
+  if (!snapshot) return null;
+  if (report === 'domain_rank') return snapshot.data[0]?.organic_keywords === undefined ? null : String(snapshot.data[0]._retrieved_at ?? snapshot.retrievedAt);
+  if (report === 'resource_organic') { const row = snapshot.data.slice(1).find(item => typeof item.keyword === 'string'); return row ? String(row._retrieved_at ?? snapshot.retrievedAt) : null; }
+  return snapshot.datasets?.find(item => item.report === report && item.rows.length)?.retrievedAt ?? null;
 }
 
-function parametersFor(request: ReturnType<typeof normalizeLiveRequest>): Record<string, unknown> {
-  const parameters: Record<string, unknown> = { target: request.target, database: request.database };
-  if (request.mode === 'historical') parameters.display_date = `${request.reportingPeriod}-01`;
-  if (request.report === 'resource_organic') {
-    parameters.display_limit = request.limit;
-    parameters.display_sort = 'position_asc';
-    parameters.export_columns = ['keyword', 'position', 'previous_position', 'position_difference', 'volume', 'cpc', 'url', 'traffic_share', 'traffic_cost_share', 'competitive_density', 'results', 'trend'];
-  } else {
-    // `date` is not a valid domain_rank export column. The report's current
-    // response is already the latest available period when display_date is
-    // omitted; historical requests use display_date separately.
-    parameters.export_columns = ['domain', 'rank', 'organic_keywords', 'organic_traffic', 'organic_traffic_cost', 'positions_1_3', 'positions_4_10', 'positions_11_20', 'positions_21_30', 'positions_31_40', 'positions_41_50', 'positions_51_60', 'positions_61_70', 'positions_71_80', 'positions_81_90', 'positions_91_100'];
-  }
-  return parameters;
-}
-
-function requestKey(requests: ReturnType<typeof normalizeLiveRequest>[], persist: boolean) {
-  return JSON.stringify({ requests: requests.map(request => ({ ...request, confirm: undefined })), persist });
-}
-
-export function estimateLiveSemrushRequest(input: LiveSemrushRequest) {
-  const request = normalizeLiveRequest(input);
-  return { ...request, parameters: parametersFor(request), estimatedMaxUnits: REPORT_COST_PER_LINE[request.report] * request.limit };
-}
-
-export function planLiveSemrushTest(): LiveSemrushPlan {
-  const requests = [
-    estimateLiveSemrushRequest({ report: 'domain_rank', mode: 'current', limit: 1 }),
-    estimateLiveSemrushRequest({ report: 'resource_organic', mode: 'current', limit: 5 }),
-  ];
+export type SemrushRefreshStatus = {
+  enabled: boolean; /** Why nothing can be requested, in words for the person. */ reason: string | null;
+  monthlyLimit: number; dailyLimit: number; perRequest: number; used: number | null; usedToday: number | null; lastRetrievedAt: string | null;
+  options: { report: SemrushReport; title: string; latest: { maximumUnits: number; retrievedAt: string | null }; past: { maximumUnits: number; stored: string[] } }[]; periods: string[];
+};
+export async function semrushRefreshStatus(): Promise<SemrushRefreshStatus> {
+  const limits = semrushLimits(); const [current, months, ledger] = await Promise.all([readCurrentSnapshot(), availableSnapshotPeriods(), sharedStoreEnabled() ? semrushLedger.read().catch((error: unknown) => error as Error) : null]);
+  const snapshots = await Promise.all(months.map(readSnapshot)); const readable = ledger && !(ledger instanceof Error) ? ledger : null;
+  const reason = !semrushPaidRequestsEnabled() ? 'Paid Semrush requests are switched off.' : !limits.monthly || !limits.daily ? 'No Semrush unit budget is authorized.' : !readable ? 'The unit budget cannot be read, so nothing can be requested.' : readable.halted ? 'Paid Semrush requests are stopped until an administrator has checked an unexpected cost.' : null;
   return {
-    requests,
-    estimatedMaxUnits: requests.reduce((total, request) => total + request.estimatedMaxUnits, 0),
-    desktopScope: 'not-supported-by-selected-mcp-reports',
-    note: 'Current MCP schemas do not expose a device parameter. No display_date is sent for this current-data test.',
+    enabled: reason === null, reason, monthlyLimit: limits.monthly, dailyLimit: limits.daily, perRequest: limits.perRequest, used: readable ? unitsUsed(readable) : null, usedToday: readable ? unitsUsedOn(readable) : null, lastRetrievedAt: current?.retrievedAt ?? null, periods: semrushPeriods(),
+    options: SEMRUSH_REPORTS.map(report => ({ report, title: SEMRUSH_REPORT_TITLES[report], latest: { maximumUnits: semrushCost(report, null), retrievedAt: storedAt(current, report) }, past: { maximumUnits: semrushCost(report, semrushPeriods()[0]), stored: snapshots.filter(item => storedAt(item, report)).map(item => item!.reportingPeriod!) } })),
   };
 }
 
 function extractRows(value: unknown): Record<string, unknown>[] {
   if (Array.isArray(value)) {
+    // Parts of an MCP answer are not rows: the table is inside their text.
+    if (value.length && value.every(item => item && typeof item === 'object' && typeof (item as Record<string, unknown>).type === 'string' && 'text' in item)) return value.map(item => extractRows((item as Record<string, unknown>).text)).find(rows => rows.length) ?? [];
     const rows = value.filter(row => row && typeof row === 'object').map(row => canonicalizeRow(row as Record<string, unknown>));
     return rows.length ? rows : value.flatMap(extractRows);
   }
@@ -156,120 +113,51 @@ function parseDelimited(text: string): Record<string, unknown>[] {
   return lines.slice(1).map(line => Object.fromEntries(headers.map((header, index) => [header, split(line)[index] ?? ''])));
 }
 
-function cleanKey(key: string) { return key.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, ''); }
+/** "Traffic (%)" is a share, not visits; both columns can be in one answer. */
+function cleanKey(key: string) { return key.replace(/\(%\)/, ' share').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, ''); }
 function canonicalizeRow(row: Record<string, unknown>) { return Object.fromEntries(Object.entries(row).map(([key, value]) => [cleanKey(key), value])); }
 
-function classifyProviderError(error: unknown): SemrushLiveError {
-  if (error instanceof SemrushMcpError) {
-    const details: LiveSemrushErrorDetails = { ...error.details, billingStatus: error.details.billingStatus ?? 'unknown' };
-    const message = details.providerMessage ?? error.message;
-    const kind = details.httpStatus === 403 || /forbidden|permission|unauthor/i.test(message) ? 'permission' : /unit|quota|balance|limit|429/i.test(message) ? 'provider' : 'provider';
-    return new SemrushLiveError(`Semrush ${details.report ?? 'live'} request failed: ${message}`, kind, details);
-  }
-  const message = error instanceof Error ? error.message : 'Semrush live retrieval failed.';
-  if (/403|forbidden|permission|unauthor/i.test(message)) return new SemrushLiveError('Semrush denied the live report request.', 'permission');
-  if (/unit|quota|balance|limit|429/i.test(message)) return new SemrushLiveError('Semrush rejected the live report because of account units or provider limits.', 'provider');
-  return new SemrushLiveError('Semrush live report retrieval failed.', 'provider');
+function classify(error: unknown): SemrushLiveError {
+  if (error instanceof SemrushLiveError) return error;
+  if (error instanceof SemrushBudgetError) return new SemrushLiveError(error.message, /not confirmed/.test(error.reason) ? 'confirmation' : /switched off/.test(error.reason) ? 'disabled' : 'budget');
+  const details = error instanceof SemrushMcpError ? error.details : {}; const text = `${details.providerMessage ?? ''} ${error instanceof Error ? error.message : ''}`;
+  return details.httpStatus === 401 || details.httpStatus === 403 || /forbidden|permission|unauthor/i.test(text)
+    ? new SemrushLiveError('Semrush does not allow this report with the current subscription.', 'permission', details)
+    : new SemrushLiveError('Semrush could not deliver this report. The request is not repeated automatically.', 'provider', details);
 }
 
-function assertExecutionAuthorized(requests: ReturnType<typeof normalizeLiveRequest>[], env: Partial<NodeJS.ProcessEnv>, ledger: BudgetLedger) {
-  if (env.SEMRUSH_LIVE_RETRIEVAL_ENABLED !== 'true') throw new SemrushLiveError('Live Semrush retrieval is disabled.', 'disabled');
-  if (env.SEMRUSH_LIVE_RETRIEVAL_AUTHORIZED !== 'true') throw new SemrushLiveError('Live Semrush retrieval is not explicitly authorized.', 'authorization');
-  if (requests.some(request => request.confirm !== true)) throw new SemrushLiveError('Each live Semrush request requires explicit confirmation.', 'authorization');
-  for (const request of requests) {
-    const estimatedMaxUnits = REPORT_COST_PER_LINE[request.report] * request.limit;
-    try {
-      assertMeteredRequestAllowed({ report: request.report, expectedMaxUnits: estimatedMaxUnits, bounded: true }, env);
-    } catch (error) {
-      throw new SemrushLiveError(error instanceof Error ? error.message : 'Semrush metered request authorization failed.', 'budget');
-    }
-  }
-  const total = requests.reduce((sum, request) => sum + REPORT_COST_PER_LINE[request.report] * request.limit, 0);
-  try {
-    assertCumulativeBudgetAllowed({ report: 'live-bundle', expectedMaxUnits: total }, ledger);
-  } catch (error) {
-    throw new SemrushLiveError(error instanceof Error ? error.message : 'Semrush cumulative budget validation failed.', 'budget');
-  }
-}
-
-async function persistBundle(requests: ReturnType<typeof normalizeLiveRequest>[], results: LiveSemrushReportResult[], retrievedAt: string): Promise<SemrushSnapshot> {
-  const first = requests[0];
-  const samePeriod = requests.every(request => request.mode === first.mode && request.reportingPeriod === first.reportingPeriod);
-  if (!samePeriod) throw new SemrushLiveError('A persisted live bundle must use one reporting mode and period.', 'validation');
-  const existing = first.mode === 'current' ? await readCurrentSnapshot() : null;
-  const aggregateResult = results.find(result => result.report === 'domain_rank');
-  const keywordResult = results.find(result => result.report === 'resource_organic');
-  const aggregate = aggregateResult?.rows[0] ? { ...aggregateResult.rows[0], _retrieved_at: aggregateResult.retrievedAt } : undefined;
-  const keywordRows = keywordResult?.rows.map(row => ({ ...row, _retrieved_at: keywordResult.retrievedAt })) ?? [];
-  const aggregateRow = aggregate ?? existing?.data[0];
-  const data = first.mode === 'current'
-    ? [aggregateRow, ...(keywordRows.length ? keywordRows : (existing?.data.slice(1) ?? []))].filter((row): row is Record<string, unknown> => Boolean(row)).map((row, index) => ({ ...row, _semrush_report: index === 0 && aggregateRow ? 'domain_rank' : 'resource_organic' }))
-    : results.flatMap(result => result.rows.map(row => ({ ...row, _semrush_report: result.report })));
-  const reportTypes = [...(existing?.reportType.split('+') ?? []), ...requests.map(request => request.report)];
-  const reportType = [...new Set(reportTypes)].filter(Boolean).join('+');
-  const actualUnits = (existing?.apiUnits ?? 0) + results.reduce((sum, result) => sum + (result.providerUsage?.api_units ?? 0), 0);
-  const snapshot: SemrushSnapshot = {
-    client: 'fortinet', domain: first.target, database: first.database,
-    snapshotType: first.mode, reportingPeriod: first.mode === 'historical' ? first.reportingPeriod! : null,
-    period: first.mode === 'historical' ? first.reportingPeriod! : null, sourcePeriod: first.mode === 'historical' ? first.reportingPeriod! : null,
-    retrievedAt, reportType, sourceReport: reportType, coverage: 'limited', rowCount: data.length, apiUnits: actualUnits || null,
-    notes: [...(existing?.notes ?? []), `Explicit live retrieval; ${data.length} returned rows across ${requests.length} report(s).`, 'Current keyword results are a limited sample and are not a complete organic keyword export.'], data,
+/** Adds one report to the snapshot of its month, or of the latest data. Other parts keep their own retrieval dates. */
+function merge(existing: SemrushSnapshot | null, report: SemrushReport, period: string | null, rows: Record<string, unknown>[], retrievedAt: string, units: number | null): SemrushSnapshot {
+  const stamp = (list: Record<string, unknown>[], at: string) => list.map(row => ({ ...row, _retrieved_at: row._retrieved_at ?? at })); const kept = existing ? stamp(existing.data, existing.retrievedAt) : [];
+  const tagged = rows.map(row => ({ ...row, _semrush_report: report, _retrieved_at: retrievedAt }));
+  const aggregate = report === 'domain_rank' ? tagged[0] : kept[0] ?? { _semrush_report: 'domain_rank' };
+  const data = [aggregate, ...(report === 'resource_organic' ? tagged : kept.slice(1))];
+  const datasets = [...(existing?.datasets ?? []).filter(item => item.report !== report), ...(report === 'domain_rank' || report === 'resource_organic' ? [] : [{ report, reportingPeriod: period, retrievedAt, coverage: 'limited' as const, apiUnits: units, rows }])];
+  const reportType = [...new Set([...(existing?.reportType.split('+') ?? []), report])].filter(Boolean).join('+');
+  const dates = [...data.map(row => row._retrieved_at), ...datasets.map(item => item.retrievedAt)].filter((value): value is string => typeof value === 'string').sort();
+  return {
+    client: 'fortinet', domain: TARGET(), database: DATABASE(), snapshotType: period ? 'historical' : 'current', reportingPeriod: period, period, sourcePeriod: period, retrievedAt, ...(dates[0] && dates[0] < retrievedAt ? { oldestRetrievedAt: dates[0] } : {}),
+    reportType, sourceReport: reportType, coverage: 'limited', rowCount: data.length, apiUnits: (existing?.apiUnits ?? 0) + (units ?? 0) || null, notes: existing?.notes ?? ['Tables are limited samples, not complete exports.'], data, ...(datasets.length ? { datasets } : {}),
   };
-  await writeSnapshot(snapshot);
-  return snapshot;
 }
 
-export async function retrieveLiveSemrushBundle(input: LiveSemrushRequest[], options: { env?: Partial<NodeJS.ProcessEnv>; ledger?: BudgetLedger; executeReport?: ExecuteReport; persist?: boolean; now?: () => Date } = {}): Promise<LiveSemrushBundle> {
-  if (!input.length) throw new SemrushLiveError('At least one Semrush report is required.', 'validation');
-  const requests = input.map(normalizeLiveRequest);
-  const persist = options.persist === true;
-  const key = requestKey(requests, persist);
-  const cached = cache.get(key);
-  if (cached && cached.expiresAt > Date.now()) return { ...cached.bundle, cached: true };
-  const existing = inflight.get(key);
-  if (existing) return { ...(await existing), cached: true };
-  const task = (async () => {
-    const env = options.env ?? process.env;
-    const ledger = options.ledger ?? await readSemrushLedger();
-    assertExecutionAuthorized(requests, env, ledger);
-    if (!options.executeReport && !env.SEMRUSH_API_KEY?.trim()) throw new SemrushLiveError('SEMRUSH_API_KEY is not configured for live retrieval.', 'authorization');
-    const expectedTotal = requests.reduce((sum, request) => sum + REPORT_COST_PER_LINE[request.report] * request.limit, 0);
-    let release: (() => void) | undefined;
-    try {
-      try {
-        release = reserveSemrushBudget({ report: 'live-bundle', expectedMaxUnits: expectedTotal }, ledger);
-      } catch (error) {
-        throw new SemrushLiveError(error instanceof Error ? error.message : 'Semrush cumulative budget reservation failed.', 'budget');
-      }
-      const defaultClient = options.executeReport ? null : new SemrushMcpClient();
-      const executor = options.executeReport ?? defaultClient!.executeReport.bind(defaultClient);
-      const retrievedAt = (options.now ?? (() => new Date()))().toISOString();
-      const results: LiveSemrushReportResult[] = [];
-      try {
-      for (const request of requests) {
-        const estimatedMaxUnits = REPORT_COST_PER_LINE[request.report] * request.limit;
-        const parameters = parametersFor(request);
-        const response = await executor(request.report, parameters, { saveDiagnostic: true, expectedMaxUnits: estimatedMaxUnits, bounded: true });
-        const rows = extractRows(response);
-        if (!rows.length) throw new SemrushLiveError(`Semrush returned no parseable rows for ${request.report}.`, 'provider');
-        const providerUsage = defaultClient?.getLastUsage();
-        results.push({ report: request.report, request: parameters, rows: rows.slice(0, request.limit), retrievedAt, estimatedMaxUnits, providerUsage, coverage: 'limited' });
-      }
-      } catch (error) {
-        if (error instanceof SemrushLiveError) throw error;
-        throw classifyProviderError(error);
-      }
-      const snapshot = persist ? await persistBundle(requests, results, retrievedAt) : undefined;
-      const providerUnits = results.reduce((sum, result) => sum + (result.providerUsage?.api_units ?? 0), 0);
-      const lastRemaining = results.at(-1)?.providerUsage?.api_units_left;
-      const bundle = { results, estimatedMaxUnits: results.reduce((sum, result) => sum + result.estimatedMaxUnits, 0), providerUsage: providerUnits || lastRemaining !== undefined ? { api_units: providerUnits || undefined, api_units_left: lastRemaining } : undefined, retrievedAt, cached: false, snapshot };
-      for (const [known, entry] of cache) if (entry.expiresAt <= Date.now()) cache.delete(known);
-      cache.set(key, { expiresAt: Date.now() + cacheTtlMs, bundle });
-      return bundle;
-    } finally {
-      release?.();
-    }
-  })();
-  inflight.set(key, task);
-  try { return await task; } finally { inflight.delete(key); }
+export type SemrushRetrieval = { reused: boolean; units: number | null; retrievedAt: string; snapshot: SemrushSnapshot };
+/**
+ * One paid request, with exactly the maximum the person confirmed. The latest data is reused for a day;
+ * a past month does not change any more, so a stored one is never bought again.
+ */
+export async function retrieveSemrush(input: { report: string; period?: string | null; confirmedUnits: number; interactionId?: string }): Promise<SemrushRetrieval> {
+  const period = input.period ?? null; const report = input.report; check(report, period);
+  try {
+    const params = semrushParams(report, period); const maximum = assertSemrushRequestAllowed(report, params);
+    if (input.confirmedUnits !== maximum) throw new SemrushLiveError(`This request uses up to ${maximum} Semrush units and needs a confirmation of that amount.`, 'confirmation');
+    const existing = period ? await readSnapshot(period) : await readCurrentSnapshot(); const stored = storedAt(existing, report);
+    if (existing && stored && (period || Date.now() - Date.parse(stored) < DAY)) return { reused: true, units: 0, retrievedAt: stored, snapshot: existing };
+    const client = new SemrushMcpClient(); const response = await client.executeReport(report, params, { confirmedUnits: maximum, saveDiagnostic: true, interactionId: input.interactionId });
+    const rows = extractRows(response).slice(0, report === 'domain_rank' ? 1 : ROWS);
+    if (!rows.length) throw new SemrushLiveError('Semrush returned no data for this request.', 'provider');
+    const retrievedAt = new Date().toISOString(); const units = client.getLastUsage().api_units ?? null;
+    const snapshot = merge(existing, report, period, rows, retrievedAt, units); await writeSnapshot(snapshot);
+    return { reused: false, units, retrievedAt, snapshot };
+  } catch (error) { throw classify(error); }
 }

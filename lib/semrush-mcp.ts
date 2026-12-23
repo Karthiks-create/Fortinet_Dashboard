@@ -15,14 +15,16 @@ function findUsage(value: unknown): { api_units?: number; api_units_left?: numbe
   const object = value as Json;
   if (object.usage && typeof object.usage === 'object') return findUsage(object.usage);
   if (object.metadata && typeof object.metadata === 'object') return findUsage(object.metadata);
-  if (typeof object.api_units === 'number' || typeof object.api_units_left === 'number') return { api_units: Number(object.api_units), api_units_left: Number(object.api_units_left) };
+  if (typeof object.api_units === 'number' || typeof object.api_units_left === 'number') return { ...(Number.isInteger(object.api_units) ? { api_units: object.api_units as number } : {}), ...(Number.isInteger(object.api_units_left) ? { api_units_left: object.api_units_left as number } : {}) };
   return Object.values(object).reduce<{ api_units?: number; api_units_left?: number }>((found, item) => ({ ...found, ...findUsage(item) }), {});
 }
 
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { dataPath } from './persistent-data';
-import { assertMeteredRequestAllowed, recordSemrushUsage } from './semrush-budget';
+import { assertSemrushRequestAllowed, semrushBalance, SemrushBudgetError, semrushFingerprint, semrushLedger } from './semrush-budget';
+import { serverless } from './shared-store';
+import type { Outcome } from './unit-ledger';
 
 export class SemrushMcpError extends Error {
   constructor(message: string, readonly details: SemrushMcpErrorDetails = {}) {
@@ -47,7 +49,7 @@ export class SemrushMcpClient {
     return { Authorization: `Apikey ${key}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' };
   }
 
-  private async post(message: Json, chargeable = false): Promise<Json> {
+  private async post(message: Json): Promise<Json> {
     const response = await fetch(this.endpoint, { method: 'POST', headers: this.headers(), body: JSON.stringify(message), signal: AbortSignal.timeout(Number(process.env.SEMRUSH_MCP_TIMEOUT_MS ?? 30000)) });
     const contentType = response.headers.get('content-type') ?? '';
     const text = await response.text();
@@ -71,8 +73,8 @@ export class SemrushMcpClient {
     return payload;
   }
 
-  private async request(method: string, params: Json = {}, chargeable = false) {
-    return this.post({ jsonrpc: '2.0', id: this.id++, method, params }, chargeable);
+  private async request(method: string, params: Json = {}) {
+    return this.post({ jsonrpc: '2.0', id: this.id++, method, params });
   }
 
   async initialize() {
@@ -108,41 +110,53 @@ export class SemrushMcpClient {
     return body.structuredContent ?? body.content ?? body;
   }
 
-  async executeReport(report: string, arguments_: Json, options: { saveDiagnostic?: boolean; expectedMaxUnits?: number; bounded?: boolean } = {}) {
-    assertMeteredRequestAllowed({ report, expectedMaxUnits: options.expectedMaxUnits, bounded: options.bounded });
-    const tools = await this.listTools();
+  /**
+   * The only way to a paid Semrush request. The highest possible cost is reserved in the shared ledger
+   * before it is sent, and corrected to the reported cost afterwards. It is never sent a second time.
+   */
+  async executeReport(report: string, arguments_: Json, options: { confirmedUnits: number; saveDiagnostic?: boolean; interactionId?: string }) {
+    const maximum = assertSemrushRequestAllowed(report, arguments_);
+    if (options.confirmedUnits !== maximum) throw new SemrushBudgetError('cost not confirmed', `This request uses up to ${maximum} Semrush units and needs a confirmation of that amount.`);
+    const tools = await this.listTools(); // free, and shows that the connection works before anything is reserved
     if (!tools.some(tool => tool.name === 'execute_report')) throw new SemrushMcpError('Semrush execute_report was not discovered.');
-    let response: Json;
+    const providerReadAt = new Date().toISOString(); const providerRemaining = await semrushBalance();
+    const entry = await semrushLedger.reserve({ fingerprint: semrushFingerprint(report, arguments_), endpoint: report, maximum, providerRemaining, providerReadAt, refresh: true, ...(options.interactionId ? { interactionId: options.interactionId } : {}) });
+    const settle = (outcome: Outcome) => semrushLedger.settle(entry.id, outcome);
+    let response: Json; this.lastPayload = null; this.lastUsage = {};
     try {
-      response = await this.request('tools/call', { name: 'execute_report', arguments: { report, params: arguments_ } }, true);
+      response = await this.request('tools/call', { name: 'execute_report', arguments: { report, params: arguments_ } });
     } catch (error) {
-      const failedUsage = findUsage(this.lastPayload ?? {});
-      this.lastUsage = failedUsage;
-      await recordSemrushUsage({ capturedAt: new Date().toISOString(), report, requestedMaxUnits: options.expectedMaxUnits ?? 0, actualUnits: failedUsage.api_units ?? null, remainingBalance: failedUsage.api_units_left ?? null, status: 'error' });
+      const usage = findUsage(this.lastPayload ?? {}); this.lastUsage = usage;
+      const status = error instanceof SemrushMcpError ? error.details.httpStatus : undefined;
+      await settle(usage.api_units !== undefined ? { kind: 'settled', units: usage.api_units, balance: usage.api_units_left } : status === 401 || status === 403 || status === 404 ? { kind: 'released', note: `refused (${status})` } : { kind: 'uncertain', note: status ? `status ${status}` : 'no usable answer' });
       const enriched = error instanceof SemrushMcpError
-        ? new SemrushMcpError(error.message, { ...error.details, report, parameters: redactValue(arguments_), apiUnits: failedUsage.api_units, apiUnitsLeft: failedUsage.api_units_left, billingStatus: failedUsage.api_units !== undefined || failedUsage.api_units_left !== undefined ? 'reported' : error.details.billingStatus ?? 'unknown' })
+        ? new SemrushMcpError(error.message, { ...error.details, report, parameters: redactValue(arguments_), apiUnits: usage.api_units, apiUnitsLeft: usage.api_units_left, billingStatus: usage.api_units !== undefined ? 'reported' : error.details.billingStatus ?? 'unknown' })
         : error;
       if (options.saveDiagnostic) await this.saveDiagnostic(report, arguments_, this.lastPayload ?? {}, { error: enriched instanceof Error ? enriched.message : 'unknown error', details: enriched instanceof SemrushMcpError ? enriched.details : undefined });
       throw enriched;
     }
     const body = (response.result ?? {}) as Json;
+    const usage = findUsage(response); this.lastUsage = usage;
+    // Without a reported cost the full reservation stays booked.
+    await settle(usage.api_units !== undefined ? { kind: 'settled', units: usage.api_units, balance: usage.api_units_left } : { kind: 'uncertain', note: 'cost not reported' });
     if (options.saveDiagnostic) await this.saveDiagnostic(report, arguments_, response, body);
-    const usage = findUsage(response);
-    this.lastUsage = usage;
     if (body.isError) {
       const provider = parseProviderError(body);
-      const details: SemrushMcpErrorDetails = { report, parameters: redactValue(arguments_), mcpCode: provider.code, providerMessage: provider.message ?? 'Semrush report returned an error.', apiUnits: usage.api_units, apiUnitsLeft: usage.api_units_left, billingStatus: usage.api_units !== undefined || usage.api_units_left !== undefined ? 'reported' : 'unknown' };
-      await recordSemrushUsage({ capturedAt: new Date().toISOString(), report, requestedMaxUnits: options.expectedMaxUnits!, actualUnits: usage.api_units ?? null, remainingBalance: usage.api_units_left ?? null, status: 'error' });
+      const details: SemrushMcpErrorDetails = { report, parameters: redactValue(arguments_), mcpCode: provider.code, providerMessage: provider.message ?? 'Semrush report returned an error.', apiUnits: usage.api_units, apiUnitsLeft: usage.api_units_left, billingStatus: usage.api_units !== undefined ? 'reported' : 'unknown' };
       throw new SemrushMcpError(`Semrush report ${report} failed${provider.code ? ` (${provider.code})` : ''}: ${provider.message ?? 'provider returned an error.'}`, details);
     }
-    await recordSemrushUsage({ capturedAt: new Date().toISOString(), report, requestedMaxUnits: options.expectedMaxUnits!, actualUnits: usage.api_units ?? null, remainingBalance: usage.api_units_left ?? null, status: 'success' });
     return body.structuredContent ?? body.content ?? body;
   }
 
   getLastUsage() { return this.lastUsage; }
 
 
+  /** Keeps the answer for later checks. A paid answer is never lost because this file cannot be written. */
   private async saveDiagnostic(report: string, arguments_: Json, response: Json, body: Json) {
+    if (serverless()) return;
+    await this.writeDiagnostic(report, arguments_, response, body).catch(() => console.error('[semrush] the diagnostic copy could not be written'));
+  }
+  private async writeDiagnostic(report: string, arguments_: Json, response: Json, body: Json) {
     const directory = dataPath('fortinet', 'semrush', 'diagnostics');
     await mkdir(directory, { recursive: true });
     const safeReport = report.replace(/[^a-z0-9_-]/gi, '_');

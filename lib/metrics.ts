@@ -15,7 +15,7 @@ export type Section =
   | 'llm_metrics'
   | 'operational';
 
-export type Source = 'semrush' | 'ga4' | 'gsc' | 'bing' | 'internal';
+export type Source = 'semrush' | 'ga4' | 'gsc' | 'bing' | 'ahrefs' | 'internal';
 
 export type Unit = 'count' | 'percent' | 'position' | 'currency';
 
@@ -89,9 +89,9 @@ export const METRICS: MetricDef[] = [
   { key: 'blog_organic', label: 'Blog Organic Traffic', section: 'traffic', source: 'ga4', unit: 'count', higherIsBetter: true, hasPageBreakdown: true, description: 'Organic sessions landing on blog pages.' },
   { key: 'international_organic', label: 'International Pages Organic Traffic', section: 'traffic', source: 'ga4', unit: 'count', higherIsBetter: true, hasPageBreakdown: true, description: 'Organic sessions on localised (/jp, /lat, /tw ...) pages.' },
   { key: 'semrush_organic_traffic', label: 'Organic Traffic (Semrush est.)', section: 'traffic', source: 'semrush', unit: 'count', higherIsBetter: true, monthlyOnly: true, description: 'Semrush-estimated monthly organic visits from its keyword database. Modelled, not measured: use GA4 organic_traffic for actual sessions when available.' },
-  { key: 'semrush_rank', label: 'Semrush Rank', section: 'traffic', source: 'semrush', unit: 'count', higherIsBetter: false, agg: 'last', monthlyOnly: true, description: 'Semrush domain rank from the stored snapshot.' },
+  { key: 'semrush_rank', label: 'Semrush Rank', section: 'traffic', source: 'semrush', unit: 'count', higherIsBetter: false, agg: 'last', monthlyOnly: true, description: 'Semrush domain rank.' },
   { key: 'semrush_traffic_cost', label: 'Organic Traffic Cost (Semrush est.)', section: 'traffic', source: 'semrush', unit: 'currency', higherIsBetter: true, agg: 'last', monthlyOnly: true, description: 'Semrush-estimated cost of the organic traffic.' },
-  { key: 'semrush_top_10_keywords', label: 'Keywords in Positions 1-10', section: 'keywords', source: 'semrush', unit: 'count', higherIsBetter: true, agg: 'last', monthlyOnly: true, description: 'Sum of stored Semrush ranking distribution bands for positions 1-10.' },
+  { key: 'semrush_top_10_keywords', label: 'Keywords in Positions 1-10', section: 'keywords', source: 'semrush', unit: 'count', higherIsBetter: true, agg: 'last', monthlyOnly: true, description: 'Sum of the Semrush ranking distribution bands for positions 1-10.' },
   { key: 'semrush_top_3_keywords', label: 'Keywords in Positions 1-3', section: 'keywords', source: 'semrush', unit: 'count', higherIsBetter: true, agg: 'last', monthlyOnly: true, description: 'Stored Semrush ranking distribution band for positions 1-3.' },
   { key: 'google_aio_keywords', label: 'Keywords with an AI Overview', section: 'llms_ai', source: 'semrush', unit: 'count', higherIsBetter: true, agg: 'last', monthlyOnly: true, description: 'Ranking keywords whose SERP shows a Google AI Overview, whether or not the domain is cited.' },
   { key: 'direct_traffic', label: 'Direct Traffic', section: 'traffic', source: 'ga4', unit: 'count', higherIsBetter: true, description: 'Sessions with no referrer.' },
@@ -125,8 +125,22 @@ export const METRICS: MetricDef[] = [
   { key: 'referring_domains', label: 'Referring Domains', section: 'operational', source: 'semrush', unit: 'count', higherIsBetter: true, agg: 'last', monthlyOnly: true, description: 'Unique referring domains reported by Semrush.' },
 ];
 
+/**
+ * Figures of the connected GA4 and Ahrefs reports, for charts and cards in Ask AI answers.
+ * They are not in METRICS, because they are never stored in the metric database.
+ */
+const provider = (source: 'ga4' | 'ahrefs', key: string, label: string, unit: Unit = 'count', higherIsBetter = true): MetricDef => ({ key: `${source}_${key}`, label, section: 'traffic', source, unit, higherIsBetter, agg: 'last', description: label });
+const PROVIDER_METRICS: MetricDef[] = [
+  provider('ga4', 'sessions', 'Sessions'), provider('ga4', 'users', 'Total Users'), provider('ga4', 'active_users', 'Active Users'), provider('ga4', 'engaged_sessions', 'Engaged Sessions'), provider('ga4', 'engagement_rate', 'Engagement Rate', 'percent'), provider('ga4', 'page_views', 'Page Views'),
+  provider('ga4', 'key_events', 'Key Events'), provider('ga4', 'key_event_rate', 'Session Key Event Rate', 'percent'), provider('ga4', 'file_downloads', 'File Downloads'), provider('ga4', 'chats_started', 'Chats Started'),
+  provider('ahrefs', 'tracked_keywords', 'Keywords Tracked'), provider('ahrefs', 'ai_placements', 'AI Overview Placements'), provider('ahrefs', 'organic_top3', 'Organic Top 3'), provider('ahrefs', 'organic_top10', 'Organic Top 10'), provider('ahrefs', 'ai_overview_keywords', 'Keywords With AI Overview'), provider('ahrefs', 'placement_rate', 'Placement Rate', 'percent'), provider('ahrefs', 'placed_first', 'Placed First'),
+  provider('ahrefs', 'improved', 'Improved'), provider('ahrefs', 'declined', 'Declined', 'count', false), provider('ahrefs', 'newly_found', 'Newly Found'), provider('ahrefs', 'no_longer_found', 'No Longer Found', 'count', false),
+  provider('ahrefs', 'estimated_visits', 'Estimated Organic Visits'), provider('ahrefs', 'discovered_top3', 'Discovered Keywords in Top 3'), provider('ahrefs', 'discovered_top10', 'Discovered Keywords in Top 10'), provider('ahrefs', 'discovered_keywords', 'Discovered Keywords'),
+  provider('ahrefs', 'referring_domains', 'Referring Domains'), provider('ahrefs', 'domain_rating', 'Domain Rating'), provider('ahrefs', 'live_backlinks', 'Live Backlinks'), provider('ahrefs', 'all_time_backlinks', 'All-Time Backlinks'),
+];
+
 export const METRIC_BY_KEY: Record<string, MetricDef> = Object.fromEntries(
-  METRICS.map((m) => [m.key, m])
+  [...METRICS, ...PROVIDER_METRICS].map((m) => [m.key, m])
 );
 
 export const METRIC_KEYS = METRICS.map((m) => m.key);

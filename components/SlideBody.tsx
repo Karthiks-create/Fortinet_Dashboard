@@ -25,6 +25,7 @@ export function sourceOf(metricKeys: string[]): string | undefined {
     gsc: 'Search Console',
     semrush: 'Semrush',
     bing: 'Bing Webmaster',
+    ahrefs: 'Ahrefs',
     internal: 'Internal',
   };
   return names[sources[0] as string];

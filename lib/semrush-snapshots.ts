@@ -2,11 +2,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { dataPath } from './persistent-data';
+import { updateSharedJson } from './shared-json';
+import { redisRead, sharedKey, sharedStoreEnabled } from './shared-store';
 
 export type SemrushSnapshot = {
   client: 'fortinet'; domain: string; database: string;
   snapshotType: 'historical' | 'current'; reportingPeriod: string | null;
-  period: string | null; sourcePeriod: string | null; retrievedAt: string;
+  period: string | null; sourcePeriod: string | null; retrievedAt: string; /** Set when parts were retrieved earlier. */ oldestRetrievedAt?: string;
   reportType: string; sourceReport?: string; notes?: string[];
   coverage: 'complete' | 'limited'; rowCount: number; apiUnits: number | null;
   data: Record<string, unknown>[];
@@ -25,6 +27,14 @@ const domainRankBucketAliases: Record<string, string> = {
   x6: 'positions_51_60', x7: 'positions_61_70', x8: 'positions_71_80',
   x9: 'positions_81_90', xa: 'positions_91_100',
 };
+
+/** Semrush sends "Traffic" (visits) and "Traffic (%)". Older files kept only the percentage, under the name of the visits. */
+function shareNotVisits(row: Record<string, unknown>): Record<string, unknown> {
+  if (row.traffic_share !== undefined || row.traffic === undefined) return row;
+  const { traffic, traffic_cost, ...rest } = row;
+  return { ...rest, traffic_share: traffic, ...(traffic_cost !== undefined ? { traffic_cost_share: traffic_cost } : {}) };
+}
+const SHARE_DATASETS = ['domain_organic_subdomains', 'resource_organic_unique'];
 
 function normalizeSnapshotRow(row: Record<string, unknown>): Record<string, unknown> {
   if (row._semrush_report !== 'domain_rank' && typeof row.domain !== 'string') return row;
@@ -86,29 +96,46 @@ export function validateSnapshot(value: unknown): SemrushSnapshot {
   if (snapshotType === 'current' && reportingPeriod !== null) throw new Error('Current snapshots must have reportingPeriod=null.');
   if (!snapshot.domain || !snapshot.database || !snapshot.reportType || !Array.isArray(snapshot.data)) throw new Error('Snapshot metadata or data is incomplete.');
   if (snapshot.rowCount !== snapshot.data.length) throw new Error('Snapshot row count does not match data.');
-  return { ...snapshot, snapshotType, reportingPeriod, period: reportingPeriod, sourcePeriod: reportingPeriod, sourceReport: snapshot.sourceReport ?? snapshot.reportType, data: snapshot.data.map(normalizeSnapshotRow) } as SemrushSnapshot;
+  return { ...snapshot, snapshotType, reportingPeriod, period: reportingPeriod, sourcePeriod: reportingPeriod, sourceReport: snapshot.sourceReport ?? snapshot.reportType, data: snapshot.data.map(normalizeSnapshotRow).map(row => snapshotType === 'current' && row._semrush_report === 'resource_organic' ? shareNotVisits(row) : row), ...(snapshot.datasets ? { datasets: snapshot.datasets.map(dataset => SHARE_DATASETS.includes(dataset.report) ? { ...dataset, rows: dataset.rows.map(shareNotVisits) } : dataset) } : {}) } as SemrushSnapshot;
 }
 
-export async function readSnapshot(period: string): Promise<SemrushSnapshot | null> {
-  try { return validateSnapshot(JSON.parse(await fs.readFile(snapshotPath(period), 'utf8'))); }
-  catch (error: any) {
-    if (error?.code !== 'ENOENT') throw error;
-    return environmentSnapshots().find(snapshot => snapshot.period === period) ?? null;
+// Snapshots retrieved by a hosted server: one record, by month or "current". Read at most once a minute.
+type Shared = Record<string, SemrushSnapshot>;
+const snapshotsKey = () => sharedKey('semrush', 'snapshots');
+let shared: { key: string; at: number; value: Promise<Shared> } | null = null;
+const parseShared = (raw: string | null): Shared => raw === null ? {} : Object.fromEntries(Object.entries(JSON.parse(raw) as Record<string, unknown>).map(([id, value]) => [id, validateSnapshot(value)]));
+function sharedSnapshots(): Promise<Shared> {
+  if (!sharedStoreEnabled()) return Promise.resolve({});
+  if (!shared || shared.key !== snapshotsKey() || Date.now() - shared.at > 60_000) {
+    const next = { key: snapshotsKey(), at: Date.now(), value: redisRead(['GET', snapshotsKey()]).then(raw => parseShared(raw as string | null)) };
+    // A stored copy that cannot be read must not hide the snapshots that came with the application.
+    next.value = next.value.catch(() => { console.error('[semrush] shared snapshots could not be read'); if (shared === next) shared = null; return {}; });
+    shared = next;
   }
+  return shared.value;
+}
+export function resetSharedSnapshots() { shared = null; }
+
+async function fromFile(file: string): Promise<SemrushSnapshot | null> {
+  try { return validateSnapshot(JSON.parse(await fs.readFile(file, 'utf8'))); }
+  catch (error: any) { if (error?.code !== 'ENOENT') throw error; return null; }
+}
+const newest = (items: (SemrushSnapshot | null | undefined)[]) => items.filter((item): item is SemrushSnapshot => Boolean(item)).sort((a, b) => b.retrievedAt.localeCompare(a.retrievedAt))[0] ?? null;
+
+export async function readSnapshot(period: string): Promise<SemrushSnapshot | null> {
+  return newest([(await sharedSnapshots())[period], await fromFile(snapshotPath(period)) ?? environmentSnapshots().find(snapshot => snapshot.period === period)]);
 }
 
 export async function readCurrentSnapshot(): Promise<SemrushSnapshot | null> {
-  try { return validateSnapshot(JSON.parse(await fs.readFile(currentSnapshotPath(), 'utf8'))); }
-  catch (error: any) {
-    if (error?.code !== 'ENOENT') throw error;
-    return environmentSnapshots().find(snapshot => snapshot.snapshotType === 'current') ?? null;
-  }
+  return newest([(await sharedSnapshots()).current, await fromFile(currentSnapshotPath()) ?? environmentSnapshots().find(snapshot => snapshot.snapshotType === 'current')]);
 }
 
 export async function writeSnapshot(snapshot: SemrushSnapshot) {
   validateSnapshot(snapshot);
+  const id = snapshot.snapshotType === 'current' ? 'current' : snapshot.reportingPeriod!;
+  if (sharedStoreEnabled()) { await updateSharedJson(snapshotsKey(), parseShared, all => ({ value: { ...all, [id]: snapshot }, result: true }), { repeatable: true }); shared = null; return; }
   await fs.mkdir(snapshotDirectory, { recursive: true });
-  const target = snapshot.snapshotType === 'current' ? currentSnapshotPath() : snapshotPath(snapshot.reportingPeriod!);
+  const target = id === 'current' ? currentSnapshotPath() : snapshotPath(id);
   const temporary = `${target}.${process.pid}.tmp`;
   await fs.writeFile(temporary, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8');
   await fs.rename(temporary, target);
@@ -118,5 +145,5 @@ export async function availableSnapshotPeriods() {
   let local: string[] = [];
   try { local = (await fs.readdir(snapshotDirectory)).filter(name => /^\d{4}-\d{2}\.json$/.test(name)).map(name => name.slice(0, 7)); }
   catch (error: any) { if (error?.code !== 'ENOENT') throw error; }
-  return [...new Set([...local, ...environmentSnapshots().filter(snapshot => snapshot.snapshotType === 'historical' && snapshot.reportingPeriod).map(snapshot => snapshot.reportingPeriod!)])].sort();
+  return [...new Set([...Object.keys(await sharedSnapshots()).filter(id => id !== 'current'), ...local, ...environmentSnapshots().filter(snapshot => snapshot.snapshotType === 'historical' && snapshot.reportingPeriod).map(snapshot => snapshot.reportingPeriod!)])].sort();
 }

@@ -19,13 +19,14 @@ export async function startFakeUpstash(runScript?: ScriptRunner): Promise<FakeSt
       case 'PING': return 'PONG';
       case 'GET': return text(key);
       case 'MGET': return rest.map(text);
-      case 'SET': data.set(key, { value: rest[1], expires: rest[2]?.toUpperCase() === 'EX' ? Date.now() + Number(rest[3]) * 1000 : Infinity }); return 'OK';
+      case 'SET': { const options = rest.slice(2).map(item => item.toUpperCase()); if (options.includes('NX') && live(key)) return null; const ex = options.indexOf('EX'); data.set(key, { value: rest[1], expires: ex >= 0 ? Date.now() + Number(options[ex + 1]) * 1000 : Infinity }); return 'OK'; }
       case 'EXISTS': return rest.filter(live).length;
       case 'DEL': case 'UNLINK': return rest.filter(item => live(item) && data.delete(item)).length;
       case 'EXPIRE': { const entry = live(key); if (!entry) return 0; entry.expires = Date.now() + Number(rest[1]) * 1000; return 1; }
       case 'TTL': { const entry = live(key); return !entry ? -2 : entry.expires === Infinity ? -1 : Math.ceil((entry.expires - Date.now()) / 1000); }
       case 'INCR': case 'DECR': { const entry = live(key); const value = Number(entry?.value ?? 0) + (name.toUpperCase() === 'INCR' ? 1 : -1); data.set(key, { value: String(value), expires: entry?.expires ?? Infinity }); return value; }
       case 'SADD': { const entry = live(key) ?? { value: new Set<string>(), expires: Infinity }; const before = (entry.value as Set<string>).size; rest.slice(1).forEach(item => (entry.value as Set<string>).add(item)); data.set(key, entry); return (entry.value as Set<string>).size - before; }
+      case 'SCAN': { const match = String(rest[rest.findIndex(item => item.toUpperCase() === 'MATCH') + 1]); const pattern = new RegExp(`^${match.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`); return ['0', [...data.keys()].filter(item => live(item) && pattern.test(item))]; }
       case 'SMEMBERS': return [...((live(key)?.value as Set<string> | undefined) ?? [])];
       default: throw new Error(`ERR unknown command '${name}'`);
     }
@@ -37,6 +38,8 @@ export async function startFakeUpstash(runScript?: ScriptRunner): Promise<FakeSt
       if (args[0] === '' && args[3] !== 'replace' && get(keys[0]) !== null) return 0;
       call(['SET', keys[0], args[1]]); call(['SET', keys[1], args[2]]); return 1;
     }
+    if (script.includes('[[swap]]')) { if ((get(keys[0]) ?? '') !== args[0]) return 0; call(['SET', keys[0], args[1]]); return 1; }
+    if (script.includes('[[release]]')) return get(keys[0]) === args[0] ? call(['DEL', keys[0]]) : 0;
     if (script.includes("'INCR'")) {
       const wait = Math.max(...keys.map((key, index) => Number(get(key) ?? 0) >= Number(args[index]) ? Math.max(Number(call(['TTL', key])), 1) : 0));
       if (wait > 0) return wait;

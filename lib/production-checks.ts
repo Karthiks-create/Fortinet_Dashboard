@@ -5,6 +5,7 @@ import { authConfigured } from './auth';
 import { dataDirectory } from './persistent-data';
 import { redis, serverless, sharedStoreEnabled, sharedStoreMissing } from './shared-store';
 import { serverStopping } from './shutdown';
+import { ahrefsPaidRequestsEnabled, aiAccessAuthorized, ga4Configured } from './provider-access';
 
 const set = (name: string) => Boolean(process.env[name]?.trim());
 const placeholder = (name: string) => /^replace-with/i.test(process.env[name] ?? '');
@@ -45,5 +46,10 @@ export async function productionProblems(): Promise<{ blocking: string[]; adviso
   if (process.env.AI_CLIENT_DATA_AUTHORIZED !== 'true') advisory.push('AI_CLIENT_DATA_AUTHORIZED is not true: Ask AI stays off until the client data approval is recorded.');
   if (!shared && !process.env.ANTHROPIC_LEDGER_GUARD_PATH) advisory.push(`ANTHROPIC_LEDGER_GUARD_PATH is not set; the guard file is ${guardPath()}. Keep it out of backups.`);
   if (process.env.ANTHROPIC_TESTING_CAP_USD) advisory.push('ANTHROPIC_TESTING_CAP_USD is set: Ask AI stops at the testing cap, below the full budget.');
+  if (process.env.GA4_REPORTS_ENABLED === 'true' && !ga4Configured()) advisory.push('GA4_REPORTS_ENABLED is true but the GA4 connection is incomplete: GA4 reports stay hidden.');
+  if (process.env.AHREFS_REPORTS_ENABLED === 'true' && process.env.AHREFS_DISPLAY_AUTHORIZED !== 'true') advisory.push('AHREFS_REPORTS_ENABLED is true without AHREFS_DISPLAY_AUTHORIZED: Ahrefs reports stay hidden until Ahrefs has permitted showing its data.');
+  if (process.env.AHREFS_SYNTHETIC_DATA === 'true') (serverless() ? advisory : blocking).push(serverless() ? 'AHREFS_SYNTHETIC_DATA is set. It has no effect on this hosting; remove it.' : 'AHREFS_SYNTHETIC_DATA must not be set in production: the Ahrefs reports would show invented figures.');
+  if (ahrefsPaidRequestsEnabled() && !shared) advisory.push('Paid Ahrefs requests are enabled without shared storage: every one of them will be refused.');
+  if (aiAccessAuthorized('ga4') || aiAccessAuthorized('ahrefs')) advisory.push('Ask AI may send summaries of GA4 or Ahrefs data to Claude. Keep this on only while the client’s authorization and the published privacy policy cover it.');
   return { blocking, advisory };
 }

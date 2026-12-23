@@ -1,49 +1,34 @@
+import { randomUUID } from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { readSemrushLedger } from '@/lib/semrush-budget';
-import { planLiveSemrushTest, retrieveLiveSemrushBundle, SemrushLiveError, type LiveSemrushReport } from '@/lib/semrush-live-service';
-import { readCurrentSnapshot } from '@/lib/semrush-snapshots';
+import { z } from 'zod';
+import { retrieveSemrush, semrushRefreshStatus, SemrushLiveError } from '@/lib/semrush-live-service';
 import { requireAuth } from '@/lib/require-auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 90;
 
-async function status() {
-  const [ledger, current] = await Promise.all([readSemrushLedger(), readCurrentSnapshot()]);
-  return {
-    enabled: process.env.SEMRUSH_LIVE_RETRIEVAL_ENABLED === 'true',
-    authorized: process.env.SEMRUSH_LIVE_RETRIEVAL_AUTHORIZED === 'true' && process.env.SEMRUSH_METERED_REQUESTS_ENABLED === 'true' && process.env.SEMRUSH_METERED_REQUESTS_AUTHORIZED === 'true',
-    ledgerStatus: ledger.status,
-    confirmedConsumedUnits: ledger.confirmedConsumedUnits,
-    authorizedAdditionalUnits: ledger.authorizedAdditionalUnits,
-    lastRetrievedAt: current?.retrievedAt ?? null,
-    currentSnapshotType: current?.snapshotType ?? null,
-    currentCoverage: current?.coverage ?? null,
-  };
-}
+const Body = z.object({ report: z.string().regex(/^[a-z_]{1,40}$/), period: z.string().regex(/^\d{4}-\d{2}$/).nullable().optional(), confirmUnits: z.number().int().positive().max(5000), /** From an Ask AI answer: the limit per question applies as well. */ fromQuestion: z.literal(true).optional() }).strict();
+const STATUS = { disabled: 403, permission: 403, budget: 409, confirmation: 409, validation: 400, provider: 502 } as const;
+const headers = { 'cache-control': 'private, no-store' };
 
 export async function GET() {
   const denied = await requireAuth();
   if (denied) return denied;
-  try {
-    return NextResponse.json({ source: 'semrush', plan: planLiveSemrushTest(), live: await status() });
-  } catch { return NextResponse.json({ error: 'Semrush live retrieval status is unavailable.' }, { status: 503 }); }
+  try { return NextResponse.json(await semrushRefreshStatus(), { headers }); } catch { return NextResponse.json({ error: 'The Semrush refresh options are not available.' }, { status: 503 }); }
 }
 
+/** One paid request, only with the exact maximum the person confirmed. */
 export async function POST(req: Request) {
   const denied = await requireAuth();
   if (denied) return denied;
+  const parsed = Body.safeParse(await req.json().catch(() => null));
+  if (!parsed.success) return NextResponse.json({ error: 'Choose a Semrush report and confirm its maximum cost.' }, { status: 400 });
   try {
-    const body = await req.json() as { report?: LiveSemrushReport; confirm?: boolean };
-    if (body.report !== 'domain_rank' && body.report !== 'resource_organic') return NextResponse.json({ error: 'Choose domain_rank or resource_organic.' }, { status: 400 });
-    const limit = body.report === 'domain_rank' ? 1 : 5;
-    const result = await retrieveLiveSemrushBundle([{ report: body.report, mode: 'current', target: process.env.SEMRUSH_DOMAIN ?? 'fortinet.com', database: process.env.SEMRUSH_DATABASE ?? 'us', limit, confirm: body.confirm === true }], { persist: true });
-    return NextResponse.json({ source: 'semrush', report: body.report, result: { rows: result.results[0]?.rows ?? [], retrievedAt: result.retrievedAt, estimatedMaxUnits: result.estimatedMaxUnits, providerUsage: result.providerUsage ?? null, cached: result.cached, snapshot: result.snapshot ? { snapshotType: result.snapshot.snapshotType, reportingPeriod: result.snapshot.reportingPeriod, retrievedAt: result.snapshot.retrievedAt, coverage: result.snapshot.coverage, rowCount: result.snapshot.rowCount } : null }, live: await status() });
+    const { reused, units, retrievedAt } = await retrieveSemrush({ report: parsed.data.report, period: parsed.data.period ?? null, confirmedUnits: parsed.data.confirmUnits, ...(parsed.data.fromQuestion ? { interactionId: `question-${randomUUID()}` } : {}) });
+    return NextResponse.json({ reused, units, retrievedAt }, { headers });
   } catch (error) {
-    const liveError = error instanceof SemrushLiveError ? error : new SemrushLiveError('Semrush live retrieval failed.', 'provider');
-    const statusCode = liveError.kind === 'budget' ? 409 : liveError.kind === 'disabled' || liveError.kind === 'authorization' || liveError.kind === 'permission' ? 403 : liveError.kind === 'validation' ? 400 : 502;
-    const message = liveError.kind === 'provider' || liveError.kind === 'permission'
-      ? 'Semrush live data is temporarily unavailable. No snapshot was written.'
-      : liveError.message;
-    return NextResponse.json({ error: message, kind: liveError.kind }, { status: statusCode });
+    if (error instanceof SemrushLiveError) { if (error.kind === 'provider' || error.kind === 'permission') console.error(`[semrush] ${error.kind}: ${error.details.mcpCode ?? error.details.httpStatus ?? 'no code'}`); return NextResponse.json({ error: error.message, kind: error.kind }, { status: STATUS[error.kind] }); }
+    console.error('[semrush] live retrieval failed'); return NextResponse.json({ error: 'The Semrush data could not be retrieved.' }, { status: 502 });
   }
 }

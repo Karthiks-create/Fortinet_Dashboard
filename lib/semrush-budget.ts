@@ -1,74 +1,56 @@
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import { dataPath } from './persistent-data';
+import { createHash } from 'node:crypto';
+import { sharedKey, sharedStoreEnabled } from './shared-store';
+import { createUnitLedger, unitLimit, UnitBudgetError } from './unit-ledger';
 
-export const SEMRUSH_ADDITIONAL_BUDGET = 2000;
-export const semrushLedgerPath = dataPath('fortinet', 'semrush', 'usage-ledger.json');
+/**
+ * Unit budget for paid Semrush requests, in the shared store (rules: lib/unit-ledger.ts).
+ *
+ * There is no default allowance: without SEMRUSH_MONTHLY_UNIT_LIMIT and SEMRUSH_DAILY_UNIT_LIMIT, or
+ * without the shared store, nothing paid is sent, on a hosted server and on a computer alike.
+ * Semrush does not report units used per month but the units left in the account, so that balance is
+ * asked for (free of charge) before every request. An older recorded balance is never relied on.
+ */
+export { unitMonth, unitsUsed, unitsUsedOn, type LedgerEntry } from './unit-ledger';
+export class SemrushBudgetError extends UnitBudgetError {
+  constructor(reason: string, message = 'No further paid Semrush requests can be made at the moment.') { super(reason, message); this.name = 'SemrushBudgetError'; }
+}
+export const semrushLimits = () => { const perRequest = unitLimit('SEMRUSH_MAX_UNITS_PER_REQUEST', 100); return { monthly: unitLimit('SEMRUSH_MONTHLY_UNIT_LIMIT', 0), daily: unitLimit('SEMRUSH_DAILY_UNIT_LIMIT', 0), perRequest, perInteraction: perRequest }; };
+export const semrushLedgerKey = () => sharedKey('semrush', 'ledger');
+export const semrushLedger = createUnitLedger({ provider: 'Semrush', key: semrushLedgerKey, initCommand: 'npm run semrush:budget -- init', limits: semrushLimits, error: SemrushBudgetError });
 
-export type UsageRecord = { capturedAt: string; report: string; requestedMaxUnits: number; actualUnits: number | null; remainingBalance: number | null; status: 'success' | 'error' };
-export type BudgetAuthorization = { authorizedAt: string; units: number; observedBalance: number | null; scope: string };
-export type BudgetLedger = { status: 'stopped' | 'enabled'; startingBalance: number | null; authorizedAdditionalUnits: number; confirmedConsumedUnits: number; records: UsageRecord[]; authorizationHistory?: BudgetAuthorization[] };
+/** Units per returned row, current and past data. The past prices equal what was charged on 2026-12-12 (4,000 and 1,000 units for 20 rows). */
+const PRICE = { domain_rank: [10, 50], resource_organic: [10, 50], resource_organic_unique: [10, 50], domain_organic_subdomains: [10, 50], domain_organic_organic: [40, 200] } as const;
+export type SemrushReport = keyof typeof PRICE;
+export const SEMRUSH_REPORTS = Object.keys(PRICE) as SemrushReport[];
+/** The highest possible cost. Unknown reports and unlimited requests have none, so they are refused. */
+export function semrushMaximum(report: string, params: Record<string, unknown>): number {
+  const price = PRICE[report as SemrushReport]; const rows = report === 'domain_rank' ? 1 : Number(params.display_limit);
+  if (!price) throw new SemrushBudgetError(`no verified price for ${report}`, 'The cost of this Semrush request is not known, so it was not sent.');
+  if (!Number.isInteger(rows) || rows < 1 || rows > 100) throw new SemrushBudgetError(`no row limit for ${report}`, 'The cost of this Semrush request is not limited, so it was not sent.');
+  return price[params.display_date === undefined ? 0 : 1] * rows;
+}
+export const semrushFingerprint = (report: string, params: Record<string, unknown>) => createHash('sha256').update(JSON.stringify([report, Object.entries(params).map(([name, value]) => [name, JSON.stringify(value)]).sort(([a], [b]) => a.localeCompare(b))])).digest('hex').slice(0, 32);
 
-// This protects concurrent requests within one Node.js process. A persistent
-// ledger/database is intentionally not introduced; Vercel instances must keep
-// live retrieval disabled unless the caller explicitly authorizes each request.
-let reservedUnits = 0;
-
-export async function readSemrushLedger(): Promise<BudgetLedger> {
-  try {
-    return JSON.parse(await fs.readFile(semrushLedgerPath, 'utf8')) as BudgetLedger;
-  } catch (error: any) {
-    if (error?.code !== 'ENOENT') throw error;
-    return { status: 'stopped', startingBalance: null, authorizedAdditionalUnits: SEMRUSH_ADDITIONAL_BUDGET, confirmedConsumedUnits: 0, records: [] };
-  }
+const FLAGS = ['SEMRUSH_LIVE_RETRIEVAL_ENABLED', 'SEMRUSH_LIVE_RETRIEVAL_AUTHORIZED', 'SEMRUSH_METERED_REQUESTS_ENABLED', 'SEMRUSH_METERED_REQUESTS_AUTHORIZED'];
+/** Every switch is on, there is a key, a budget and a place to keep it. */
+export const semrushPaidRequestsEnabled = () => FLAGS.every(name => process.env[name]?.trim() === 'true') && Boolean(process.env.SEMRUSH_API_KEY?.trim());
+export function assertSemrushRequestAllowed(report: string, params: Record<string, unknown>): number {
+  if (!semrushPaidRequestsEnabled()) throw new SemrushBudgetError('switched off', 'Paid Semrush requests are switched off.');
+  const maximum = semrushMaximum(report, params); const limits = semrushLimits();
+  if (!limits.monthly || !limits.daily) throw new SemrushBudgetError('no unit limit configured', 'No Semrush unit budget is authorized for this dashboard.');
+  if (maximum > limits.perRequest) throw new SemrushBudgetError(`limit per request: ${maximum} > ${limits.perRequest}`, `This request could cost ${maximum} Semrush units, more than the ${limits.perRequest} allowed for one request.`);
+  if (!sharedStoreEnabled()) throw new SemrushBudgetError('shared budget storage is not available');
+  return maximum;
 }
 
-export function meteredRequestsEnabled(env: Partial<NodeJS.ProcessEnv> = process.env) {
-  return env.SEMRUSH_METERED_REQUESTS_ENABLED === 'true' && env.SEMRUSH_METERED_REQUESTS_AUTHORIZED === 'true';
-}
-
-export function assertMeteredRequestAllowed(input: { report: string; expectedMaxUnits?: number; bounded?: boolean }, env: Partial<NodeJS.ProcessEnv> = process.env) {
-  // The unit ledger is a local file: serverless instances could not see each other's consumption.
-  if (env.VERCEL) throw new Error('Metered Semrush requests are not available on serverless hosting.');
-  if (!meteredRequestsEnabled(env)) throw new Error(`Metered Semrush requests are disabled for ${input.report}. Set both explicit authorization flags only after reviewing the provider cost.`);
-  if (!input.bounded || !Number.isFinite(input.expectedMaxUnits)) throw new Error(`Semrush request ${input.report} has no conservative bounded cost; authorization is required before execution.`);
-  if (input.expectedMaxUnits! > SEMRUSH_ADDITIONAL_BUDGET) throw new Error(`Semrush request ${input.report} exceeds the configured additional budget.`);
-}
-
-export function assertCumulativeBudgetAllowed(input: { report: string; expectedMaxUnits: number }, ledger: BudgetLedger) {
-  if (ledger.status !== 'enabled') throw new Error(`Semrush budget ledger is stopped for ${input.report}.`);
-  const remaining = Math.max(0, ledger.authorizedAdditionalUnits - ledger.confirmedConsumedUnits);
-  if (input.expectedMaxUnits > remaining) throw new Error(`Semrush request ${input.report} requires ${input.expectedMaxUnits} units but only ${remaining} authorized units remain.`);
-}
-
-export function reserveSemrushBudget(input: { report: string; expectedMaxUnits: number }, ledger: BudgetLedger) {
-  assertCumulativeBudgetAllowed(input, ledger);
-  const remaining = Math.max(0, ledger.authorizedAdditionalUnits - ledger.confirmedConsumedUnits - reservedUnits);
-  if (input.expectedMaxUnits > remaining) throw new Error(`Semrush request ${input.report} requires ${input.expectedMaxUnits} units but only ${remaining} authorized units remain after active requests.`);
-  reservedUnits += input.expectedMaxUnits;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    reservedUnits = Math.max(0, reservedUnits - input.expectedMaxUnits);
-  };
-}
-
-export async function authorizeSemrushBudget(input: { units: number; observedBalance?: number | null; scope: string }) {
-  if (!Number.isInteger(input.units) || input.units < 1 || input.units > SEMRUSH_ADDITIONAL_BUDGET) throw new Error(`Semrush authorization must be between 1 and ${SEMRUSH_ADDITIONAL_BUDGET} units.`);
-  const ledger = await readSemrushLedger();
-  const authorizationHistory = [...(ledger.authorizationHistory ?? []), { authorizedAt: new Date().toISOString(), units: input.units, observedBalance: input.observedBalance ?? null, scope: input.scope }];
-  const cap = Math.max(ledger.authorizedAdditionalUnits, ledger.confirmedConsumedUnits) + input.units;
-  const updated: BudgetLedger = { ...ledger, status: 'enabled', authorizedAdditionalUnits: cap, authorizationHistory };
-  await fs.mkdir(path.dirname(semrushLedgerPath), { recursive: true });
-  await fs.writeFile(semrushLedgerPath, `${JSON.stringify(updated, null, 2)}\n`, 'utf8');
-  return updated;
-}
-
-export async function recordSemrushUsage(record: UsageRecord) {
-  const ledger = await readSemrushLedger();
-  ledger.records.push(record);
-  if (record.actualUnits !== null) ledger.confirmedConsumedUnits += record.actualUnits;
-  await fs.mkdir(path.dirname(semrushLedgerPath), { recursive: true });
-  await fs.writeFile(semrushLedgerPath, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8');
+const LOCAL = /^http:\/\/127\.0\.0\.1:\d+$/;
+/** Units left in the account. Semrush documents this request as free ("0 API units per request"). */
+export async function semrushBalance(): Promise<number> {
+  const key = process.env.SEMRUSH_API_KEY?.trim(); if (!key) throw new SemrushBudgetError('no key');
+  const test = process.env.SEMRUSH_TEST_BASE_URL?.trim(); const base = test && LOCAL.test(test) ? test : 'https://www.semrush.com';
+  let text: string;
+  // The address contains the key, so neither it nor the original error is passed on.
+  try { const response = await fetch(`${base}/users/countapiunits.html?key=${encodeURIComponent(key)}`, { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15_000) }); text = response.ok ? (await response.text()).trim() : ''; } catch { throw new SemrushBudgetError('account balance not available'); }
+  if (!/^\d{1,3}(?:,?\d{3})*$/.test(text)) throw new SemrushBudgetError('account balance not readable');
+  return Number(text.replaceAll(',', ''));
 }

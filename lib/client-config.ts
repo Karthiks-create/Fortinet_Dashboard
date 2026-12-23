@@ -15,8 +15,10 @@ export type BrandRules = {
 };
 /** A topic (matched by words) or a website section (matched by path). See lib/categories.ts. */
 export type Category = { id: string; name: string; kind: 'topic' | 'section'; aliases: string[]; keywords: string[]; excludeKeywords: string[]; related: string[]; urls: string[]; excludeUrls: string[]; paths: string[]; note: string };
+/** The keywords the client has approved as primary. Counts only with who approved it and when. */
+export type PrimaryKeywords = { approvedBy: string; approvedOn: string; keywords: string[] };
 export type ClientConfig = {
-  id: string; name: string; domain: string; aliases: string[]; brand: BrandRules; categories: Category[];
+  id: string; name: string; domain: string; aliases: string[]; brand: BrandRules; categories: Category[]; primaryKeywords: PrimaryKeywords | null;
   sources: Record<string, { status: SourceStatus; label: string; note?: string; property?: string }>;
 };
 
@@ -40,8 +42,17 @@ export function parseClientConfig(raw: unknown): ClientConfig {
     id: value.id, name: value.name, domain: typeof value.domain === 'string' ? value.domain : '', aliases: list(value.aliases),
     brand: { version: typeof brand.version === 'string' ? brand.version : 'unversioned', note: typeof brand.note === 'string' ? brand.note : '', brandNames: list(brand.brandNames), productNames: list(brand.productNames), aliases: list(brand.aliases), misspellings: list(brand.misspellings), inferredPatterns: patterns, exclusions: list(brand.exclusions) },
     categories: parseCategories((value.categories as { items?: unknown } | undefined)?.items),
+    primaryKeywords: parsePrimaryKeywords(value.primaryKeywords),
     sources: (value.sources && typeof value.sources === 'object' ? value.sources : {}) as ClientConfig['sources'],
   };
+}
+
+/** An empty list means that none was approved. A list without its approval is not used, and says so in the server log. */
+function parsePrimaryKeywords(raw: unknown): PrimaryKeywords | null {
+  const value = (raw ?? {}) as Record<string, unknown>; const keywords = list(Array.isArray(value.keywords) ? value.keywords.map(item => (typeof item === 'string' ? item.replace(/\s+/g, ' ') : item)) : []);
+  if (!keywords.length) return null;
+  if (typeof value.approvedBy !== 'string' || !value.approvedBy.trim() || typeof value.approvedOn !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value.approvedOn)) { console.error('[client profile] the primary keyword list is not used: it needs approvedBy and approvedOn (YYYY-MM-DD)'); return null; }
+  return { approvedBy: value.approvedBy.trim(), approvedOn: value.approvedOn, keywords };
 }
 
 function parseCategories(raw: unknown): Category[] {
@@ -58,6 +69,8 @@ function parseCategories(raw: unknown): Category[] {
 export function loadClientConfig(id = DEFAULT_CLIENT_ID): ClientConfig {
   return loadEntry(id).config;
 }
+
+export const approvedPrimaryKeywords = (id = DEFAULT_CLIENT_ID) => loadClientConfig(id).primaryKeywords;
 
 export function brandMatcherFor(id = DEFAULT_CLIENT_ID): BrandMatcher {
   return loadEntry(id).matcher;

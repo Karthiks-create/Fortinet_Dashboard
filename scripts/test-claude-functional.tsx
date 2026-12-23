@@ -195,14 +195,14 @@ async function main() {
       const firstUser = String((a.rounds.at(-1)!.body.messages as { role: string; content: unknown }[]).find(m => m.role === 'user' && typeof m.content === 'string')!.content);
       const sent = (JSON.parse(firstUser.split('\n').find(line => line.startsWith('[{"tool"'))!) as { summary: { top_keywords: { rows: unknown[]; showing: string }; input_limit_note?: string } }[])[0].summary;
       assert(/ of 3000$/.test(sent.top_keywords.showing) && Number(sent.top_keywords.showing.split(' ')[0]) < 100 && sent.input_limit_note, `explicit coverage after shortening (${sent.top_keywords.showing})`);
-      assert(/summarized for the written analysis/.test(detail(a, 'Analysis scope')) && getDataset(role(a, 'full').id, 'owner-a')!.rows.length === 3000 && getDataset(role(a, 'result').id, 'owner-a')!.rows.length === 100, 'disclosed in report details; result and full datasets stay complete');
+      assert(!a.deck.details?.some(item => item.label === 'Analysis scope') && getDataset(role(a, 'full').id, 'owner-a')!.rows.length === 3000 && getDataset(role(a, 'result').id, 'owner-a')!.rows.length === 100, 'shortening is a diagnostic only; result and full datasets stay complete');
       assert(noIssues(a), JSON.stringify(issues(a)));
     });
 
     await test('an answer cut off at the output limit says so', async () => {
       installGsc();
       const cut = await run(PROMPTS.C, { tool: { name: 'gsc_breakdown', input: { dimension: 'device' } }, answer: 'Desktop drew {{clicks:device:DESKTOP}} clicks. Recommendations: 1. Protect the', finalStop: 'max_tokens' });
-      assert(cut.telemetry.outputCutOff && /cut short/.test(cut.deck.notice ?? ''), 'visible cut-off notice');
+      assert(cut.telemetry.outputCutOff && /written analysis is shortened/.test(cut.deck.notice ?? ''), 'visible cut-off notice');
     });
 
     console.log('B. page comparison');
@@ -348,7 +348,7 @@ async function main() {
       const firstUser = JSON.stringify((f.rounds[0].body.messages as { role: string; content: unknown }[]).at(-1)!.content);
       assert(firstUser.includes('Data retrieved earlier in this conversation') && firstUser.includes('monthly_trend'), 'previous summaries sent once');
       assert(noIssues(f) && /lower|higher/.test(f.deck.answer ?? '') && !f.text.includes('{{'), `cites render (${JSON.stringify(issues(f))}): ${f.deck.answer}`);
-      assert(/previous question/.test(detail(f, 'Data reuse')) && slides(f, 'trend_chart').some(slide => slide.title === 'Monthly trend'), 'deck reuses the monthly data and says so in the report details');
+      assert(!f.deck.details?.some(item => item.label === 'Data reuse') && slides(f, 'trend_chart').some(slide => slide.title === 'Monthly trend'), 'deck reuses the monthly data; the reuse is a diagnostic only');
       assert(loadContext(contextId, 'owner-b') === null && loadContext('not-an-id', 'owner-a') === null, 'context is owner-bound');
       assert(maxTokens(f) < 8000, `input under 8,000 tokens (est. ${maxTokens(f)})`);
       console.log(`    (est. ${maxTokens(f)} input tokens)`);

@@ -1,3 +1,4 @@
+import { cleanForAi } from './private-text';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getGoogleAccessToken } from './connectors/google-auth';
@@ -14,6 +15,9 @@ import { categoryRule, findCategory, joinNames, matchedOn, resolveCategory, subj
 import { describeLowCtrCriteria, isHighImpressionLowCtr, lowCtrCriteria, type LowCtrCriteria } from './low-ctr';
 import { loadSemrushAiContext } from './semrush-ai-context';
 import { availableSnapshotPeriods } from './semrush-snapshots';
+import { PROVIDER_TOOLS, providerSchemas, runProviderTool, semrushList, type ProviderDeckData, type ProviderToolContext, type ProviderToolName, type SemrushList } from './provider-ai-tools';
+import { providerCallInput } from './provider-intent';
+import { DataSourceError, ToolInputError } from './tool-errors';
 import { dayCount, defaultComparison, describePeriod, formatRange, resolveComparison, wholeMonths, type ComparisonKind, type ComparisonPolicy, type Range, type ResolvedComparison } from './reporting-periods';
 
 /**
@@ -28,7 +32,8 @@ export type GscTransport = (body: Record<string, unknown>) => Promise<{ rows?: G
 export type Metrics = { clicks: number; impressions: number; ctr: number; position: number };
 export type KeyedRow = Metrics & { key: string };
 export type { Range };
-export type ToolName = 'gsc_search_performance' | 'gsc_keyword_rankings' | 'gsc_page_performance' | 'gsc_breakdown' | 'gsc_topic_comparison' | 'gsc_keyword_page_performance' | 'semrush_snapshot';
+export type ToolName = 'gsc_search_performance' | 'gsc_keyword_rankings' | 'gsc_page_performance' | 'gsc_breakdown' | 'gsc_topic_comparison' | 'gsc_keyword_page_performance' | 'semrush_snapshot' | ProviderToolName;
+type GscToolName = Exclude<ToolName, ProviderToolName>;
 
 // ---------------------------------------------------------------- transport
 
@@ -43,10 +48,10 @@ let transport: GscTransport = defaultTransport;
 export const gscTransportForTests = () => transport;
 export function setGscTransportForTests(value: GscTransport | null) { transport = value ?? defaultTransport; }
 
-export class GscRequestLog { requests = 0; cacheHits = 0; rowsRetrieved = 0; }
+export class GscRequestLog { requests = 0; cacheHits = 0; rowsRetrieved = 0; /** When Search Console supplied each list that was used. */ times: string[] = []; }
 
 /** `id` identifies one retrieval, so datasets built from the same rows can share them. */
-type FetchResult = { rows: KeyedRow[]; requests: number; truncated: boolean; id: string };
+type FetchResult = { rows: KeyedRow[]; requests: number; truncated: boolean; id: string; at: string };
 // Finished retrievals are kept by size and time; requests in progress are shared.
 const cache = () => gscCacheStore() as BoundedStore<FetchResult>;
 const globalPending = globalThis as typeof globalThis & { __gscPending?: Map<string, Promise<FetchResult>> };
@@ -56,6 +61,8 @@ export function clearGscCacheForTests() { cache().clear(); pending.clear(); }
 export function cutoffDate() { const date = new Date(); date.setUTCDate(date.getUTCDate() - Number(process.env.GSC_REPORTING_LAG_DAYS ?? 3)); return date.toISOString().slice(0, 10); }
 /** Search Console keeps about 16 months of data. */
 const RETENTION_DAYS = 486;
+/** The first day Search Console certainly still has. `margin` allows for the days it often keeps longer. */
+export function retainedSince(margin = 0) { const date = new Date(`${cutoffDate()}T00:00:00Z`); date.setUTCDate(date.getUTCDate() - RETENTION_DAYS - margin); return date.toISOString().slice(0, 10); }
 export const NO_COMPARISON = 'No comparison is shown:';
 const rowLimit = () => Math.min(Math.max(Number(process.env.GSC_ROW_LIMIT ?? 25000) || 25000, 1), 25000);
 const maxPages = () => Math.min(Math.max(Number(process.env.GSC_MAX_PAGES ?? 20) || 20, 1), 40);
@@ -66,8 +73,8 @@ type FetchParams = Range & { dimensions: string[]; filters?: GscFilter[] };
 async function fetchRows(log: GscRequestLog, params: FetchParams): Promise<FetchResult> {
   const key = JSON.stringify([process.env.GSC_SITE_URL ?? '', params, rowLimit(), maxPages()]);
   const hit = cache().get(key) ?? pending.get(key);
-  if (hit) { log.cacheHits += 1; return hit; }
-  const id = randomUUID();
+  if (hit) { log.cacheHits += 1; const kept = await hit; log.times.push(kept.at); return kept; }
+  const id = randomUUID(); const at = new Date().toISOString(); log.times.push(at);
   const promise = (async (): Promise<FetchResult> => {
     const body: Record<string, unknown> = { startDate: params.start, endDate: params.end, type: 'web', dataState: 'final', dimensions: params.dimensions };
     if (params.filters?.length) body.dimensionFilterGroups = [{ groupType: 'and', filters: params.filters.map(filter => ({ dimension: filter.dimension, operator: filter.operator, expression: filter.expression })) }];
@@ -76,7 +83,7 @@ async function fetchRows(log: GscRequestLog, params: FetchParams): Promise<Fetch
       log.requests += 1;
       const rows = ((await transport(body)).rows ?? []).map(row => toRow(row));
       log.rowsRetrieved += rows.length;
-      return { rows, requests: 1, truncated: false, id };
+      return { rows, requests: 1, truncated: false, id, at };
     }
     const limit = rowLimit(); const pages = maxPages(); const rows: KeyedRow[] = []; const seen = new Set<string>();
     for (let page = 0; page < pages; page += 1) {
@@ -84,9 +91,9 @@ async function fetchRows(log: GscRequestLog, params: FetchParams): Promise<Fetch
       const batch = (await transport({ ...body, rowLimit: limit, startRow: page * limit })).rows ?? [];
       for (const raw of batch) { const row = toRow(raw); if (!seen.has(row.key)) { seen.add(row.key); rows.push(row); } }
       log.rowsRetrieved += batch.length;
-      if (batch.length < limit) return { rows, requests: page + 1, truncated: false, id };
+      if (batch.length < limit) return { rows, requests: page + 1, truncated: false, id, at };
     }
-    return { rows, requests: pages, truncated: true, id };
+    return { rows, requests: pages, truncated: true, id, at };
   })();
   pending.set(key, promise);
   const settled = () => { if (pending.get(key) === promise) pending.delete(key); };
@@ -144,7 +151,7 @@ const schemas = {
   gsc_keyword_rankings: z.object({ ...base, ...rowFilters, ...scope, sort_by: z.enum(['clicks', 'impressions', 'ctr', 'position', 'position_change', 'click_change']).default('clicks'), sort_direction: direction, include_distribution: z.boolean().default(false), limit }).strict(),
   gsc_page_performance: z.object({ ...base, ...rowFilters, ...scope, sort_by: z.enum(['clicks', 'impressions', 'ctr', 'position', 'click_change']).default('clicks'), sort_direction: direction, limit }).strict(),
   gsc_breakdown: z.object({ ...base, ...scope, dimension: z.enum(['device', 'country', 'searchAppearance']), limit }).strict(),
-  semrush_snapshot: z.object({ report: z.enum(['overview', 'keywords']).default('overview'), limit: z.number().int().min(1).max(50).default(20), snapshot: z.enum(['period', 'latest']).default('period') }).strict(),
+  semrush_snapshot: z.object({ report: z.enum(['overview', 'keywords', 'competitors', 'pages', 'subdomains']).default('overview'), limit: z.number().int().min(1).max(50).default(20), snapshot: z.enum(['period', 'latest']).default('period') }).strict(),
 } as const;
 
 // The shared parameters are explained once (TOOL_GUIDE) rather than in every schema: definitions count as input tokens.
@@ -182,7 +189,7 @@ export const GSC_AI_TOOLS = [
 ] as const;
 
 /** Offered to Claude only when the question involves Semrush (stored snapshots, zero API units). */
-export const SEMRUSH_AI_TOOL = { name: 'semrush_snapshot', description: 'Stored Semrush snapshot for the client (no live Semrush request, no API units): estimated organic keywords, estimated organic traffic, traffic cost, Semrush rank, the Semrush ranking distribution and a limited keyword sample. Semrush values are third-party estimates; never add them to Search Console figures.', input_schema: { type: 'object', properties: { report: { type: 'string', enum: ['overview', 'keywords'] }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } } as const;
+export const SEMRUSH_AI_TOOL = { name: 'semrush_snapshot', description: 'Stored Semrush snapshot for the client (no live Semrush request, no API units): estimated organic keywords, estimated organic traffic, traffic cost, Semrush rank, the Semrush ranking distribution and a limited keyword sample; report competitors, pages or subdomains lists those. Semrush values are third-party estimates; never add them to Search Console figures.', input_schema: { type: 'object', properties: { report: { type: 'string', enum: ['overview', 'keywords', 'competitors', 'pages', 'subdomains'] }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } } as const;
 
 // ---------------------------------------------------------------- results
 
@@ -210,7 +217,9 @@ export type OutcomeScope = { label: string; matchOn: MatchOn | null; names: stri
 export type SemrushDeckData = { kind: 'semrush_snapshot'; period: string | null; snapshotType: string; retrievedAt: string; coverage: string; notes: string[]; aggregate: { label: string; value: number | null; cite: string }[]; keywords: { keyword: string; position: number | null; searchVolume: number | null; traffic: number | null; url: string }[] };
 export type ToolOutcome = {
   tool: ToolName; input: Record<string, unknown>; range: Range; comparison: ResolvedComparison | null; comparisonNote: string | null;
-  summary: Record<string, unknown>; datasets: StoredDataset[]; deckData: SearchPerformanceDeckData | PageDeckData | BreakdownDeckData | KeywordDeckData | TopicComparisonDeckData | KeywordPageDeckData | SemrushDeckData | null;
+  summary: Record<string, unknown>; datasets: StoredDataset[]; deckData: SearchPerformanceDeckData | PageDeckData | BreakdownDeckData | KeywordDeckData | TopicComparisonDeckData | KeywordPageDeckData | SemrushDeckData | ProviderDeckData | null;
+  /** When Search Console supplied the oldest list of this result. */
+  updatedAt?: string;
   /** Set when the result covers part of the property only. */
   scope?: OutcomeScope | null;
   recordsRetrieved: number; recordsSentToClaude: number; gscRequests: number; cacheHits: number; truncated: boolean;
@@ -222,7 +231,7 @@ type ToolResult = Omit<ToolOutcome, 'gscRequests' | 'cacheHits' | 'recordsRetrie
 function coverageNote(truncated: boolean, rows: number, scope: string) {
   const noun = ({ 'query rows': 'keywords', 'page rows': 'pages', 'device rows': 'device types', 'country rows': 'countries', 'searchAppearance rows': 'search appearance types' } as Record<string, string>)[scope] ?? scope;
   return truncated
-    ? `Incomplete: retrieval stopped at the configured limit after ${rows.toLocaleString('en-US')} ${noun}; Search Console has more.`
+    ? `Showing ${rows.toLocaleString('en-US')} available ${noun}.`
     : `All ${rows.toLocaleString('en-US')} ${noun} Search Console reported for this period.${noun === 'keywords' || noun === 'pages' ? ' Google does not report anonymized queries, so these are observed searches, not every ranking.' : ''}`;
 }
 
@@ -298,11 +307,21 @@ export class GscToolSession {
   }
 
   /** Evidence from an earlier answer in the same conversation, so its cite keys stay valid. */
-  preloadEvidence(records: readonly Evidence[]) { for (const record of records) this.evidence.add(record); }
+  preloadEvidence(records: readonly Evidence[]) { for (const record of records) { this.evidence.add(record); this.scopes.add(record.key.split(':')[1] ?? ''); } }
+  /** Cite scopes in use; the same report for other input gets a new one ("organic2"), so earlier cites keep their value. */
+  private readonly scopes = new Set<string>();
+  private scopeId(base: string) { let id = base; for (let n = 2; this.scopes.has(id); n += 1) id = `${base}${n}`; this.scopes.add(id); return id; }
 
+  /** One tool call. The summary is what an AI provider may read, so personal details are removed from it here. */
   async execute(name: string, rawInput: unknown): Promise<ToolOutcome> {
+    const outcome = await this.retrieve(name, rawInput);
+    if (!outcome.duplicate) outcome.summary = cleanForAi(outcome.summary);
+    return outcome;
+  }
+  private async retrieve(name: string, rawInput: unknown): Promise<ToolOutcome> {
+    if (PROVIDER_TOOLS.includes(name)) return this.provider(name as ProviderToolName, rawInput);
     if (!(name in schemas)) throw new ToolInputError(`Unknown tool ${name}.`);
-    const parsed = schemas[name as ToolName].safeParse(rawInput ?? {});
+    const parsed = schemas[name as GscToolName].safeParse(rawInput ?? {});
     if (!parsed.success) throw new ToolInputError(parsed.error.issues.map(issue => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; '));
     const input = parsed.data as ToolInput;
     if (name === 'semrush_snapshot') return this.remember(name, input, await this.semrushSnapshot(input as never));
@@ -314,12 +333,12 @@ export class GscToolSession {
     if (range.end > cutoffDate()) throw new ToolInputError(`GSC data is finalized through ${cutoffDate()}.`);
     if (dayCount(range) > RETENTION_DAYS) throw new ToolInputError('GSC retains about 16 months of data; use a shorter range.');
     if (input.position_min !== undefined && input.position_max !== undefined && Number(input.position_min) > Number(input.position_max)) throw new ToolInputError('position_min must not exceed position_max.');
+    if (range.end < retainedSince(15)) throw new ToolInputError('No data is available: GSC keeps about 16 months of data; use a more recent period.');
     const needsComparison = (name === 'gsc_keyword_rankings' && /change/.test(String(input.sort_by))) || (name === 'gsc_page_performance' && input.sort_by === 'click_change');
     let { comparison: resolved, note } = this.chooseComparison(input, range, needsComparison);
     // A comparison period that Search Console no longer keeps would be incomplete, so it is stated instead of shown.
-    const oldest = new Date(`${cutoffDate()}T00:00:00Z`); oldest.setUTCDate(oldest.getUTCDate() - RETENTION_DAYS);
-    if (resolved && resolved.range.start < iso(oldest)) { note = `${NO_COMPARISON} Search Console keeps about 16 months of data, which does not cover ${formatRange(resolved.range)}.`; resolved = null; }
-    const before = { requests: this.log.requests, cacheHits: this.log.cacheHits, rows: this.log.rowsRetrieved };
+    if (resolved && resolved.range.start < retainedSince()) { note = `${NO_COMPARISON} Search Console keeps about 16 months of data, which does not cover ${formatRange(resolved.range)}.`; resolved = null; }
+    const before = { requests: this.log.requests, cacheHits: this.log.cacheHits, rows: this.log.rowsRetrieved, times: this.log.times.length };
     const part = scopeOf(input as ScopeInput, name as ToolName, this.clientId);
     let outcome: ToolResult;
     if (name === 'gsc_search_performance') outcome = await withLargeRequestSlotIf((input as ScopeInput).brand !== 'all', () => this.searchPerformance(range, resolved, input as never, part));
@@ -331,9 +350,35 @@ export class GscToolSession {
     outcome.summary.comparison_period = resolved ? { kind: resolved.kind, label: resolved.label, start: resolved.range.start, end: resolved.range.end } : 'none';
     if (note) outcome.summary.comparison_note = note;
     if (part) outcome.summary.covers = { label: part.label, rules: part.rules, note: part.note };
-    const result: ToolOutcome = { ...outcome, scope: part, input, comparisonNote: note, gscRequests: this.log.requests - before.requests, cacheHits: this.log.cacheHits - before.cacheHits, recordsRetrieved: this.log.rowsRetrieved - before.rows };
+    const result: ToolOutcome = { ...outcome, updatedAt: this.updatedSince(before.times), scope: part, input, comparisonNote: note, gscRequests: this.log.requests - before.requests, cacheHits: this.log.cacheHits - before.cacheHits, recordsRetrieved: this.log.rowsRetrieved - before.rows };
     this.outcomes.push(result);
     this.executed.set(dedupeKey, result);
+    return result;
+  }
+
+  private updatedSince(count: number): string | undefined { return this.log.times.slice(count).sort()[0]; }
+
+  /** GA4, Ahrefs and pages compared across sources (lib/provider-ai-tools.ts). */
+  private async provider(name: ProviderToolName, rawInput: unknown): Promise<ToolOutcome> {
+    const parsed = providerSchemas[name].safeParse(rawInput ?? {});
+    if (!parsed.success) throw new ToolInputError(parsed.error.issues.map(issue => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; '));
+    const input = parsed.data as unknown as ToolInput; const range = { start: input.start ?? this.defaultRange.start, end: input.end ?? this.defaultRange.end };
+    const key = JSON.stringify([name, { ...input, ...range }]); const earlier = this.executed.get(key);
+    if (earlier) return { ...earlier, gscRequests: 0, cacheHits: 0, recordsRetrieved: 0, duplicate: true };
+    if (range.start > range.end) throw new ToolInputError('start must be on or before end.');
+    if (range.end > cutoffDate() && name !== 'ahrefs_report') throw new ToolInputError(`Data is finalized through ${cutoffDate()}.`);
+    if (name === 'page_comparison' && dayCount(range) > RETENTION_DAYS) throw new ToolInputError('GSC retains about 16 months of data; use a shorter range.');
+    const { comparison: resolved, note } = this.chooseComparison(input, range, name === 'page_comparison' || input.sort_by === 'change');
+    const before = { requests: this.log.requests, cacheHits: this.log.cacheHits, rows: this.log.rowsRetrieved, times: this.log.times.length };
+    const ctx: ProviderToolContext = {
+      owner: this.owner, clientId: this.clientId, range, comparison: resolved, scopeId: base => this.scopeId(base),
+      register: (cite, metric, value, unit, period, entity, comparison, complete) => this.register(cite, metric, value, unit, period, entity, name, comparison, complete),
+      registerGsc: (scope, row, previous, period, comparison, entity) => { this.registerMetrics(scope, row, period, entity, name); if (previous && comparison) { this.registerMetrics(`${scope}:comparison`, previous, comparison.range, entity, name); this.registerChanges(scope, row, previous, period, entity, name, comparison); } },
+      gscPages: (period, scoped) => fetchRows(this.log, { ...period, dimensions: ['page'], filters: scopeFilters(scoped, 'pages', this.clientId) }),
+    };
+    const run = () => runProviderTool(name, ctx, parsed.data); const outcome = name === 'page_comparison' ? await withLargeRequestSlot(run) : await run();
+    const result: ToolOutcome = { tool: name, ...outcome, updatedAt: this.updatedSince(before.times), input, comparisonNote: note, gscRequests: this.log.requests - before.requests, cacheHits: this.log.cacheHits - before.cacheHits, recordsRetrieved: name === 'page_comparison' ? this.log.rowsRetrieved - before.rows : outcome.recordsSentToClaude };
+    this.outcomes.push(result); this.executed.set(key, result);
     return result;
   }
 
@@ -376,10 +421,10 @@ export class GscToolSession {
     catch (error) { throw new ToolInputError((error as Error).message); }
   }
 
-  private register(key: string, metric: string, value: number | null, unit: EvidenceUnit, period: Range, entity: Entity, source: ToolName, comparison?: { ref: ComparisonRef; currentValue: number; previousValue: number }) {
+  private register(key: string, metric: string, value: number | null, unit: EvidenceUnit, period: Range, entity: Entity, source: ToolName, comparison?: { ref: ComparisonRef; currentValue: number; previousValue: number }, complete?: boolean) {
     if (value === null || !Number.isFinite(value)) return;
     this.evidence.add({
-      key, metric, family: familyOf(metric), value, unit, period, entity, source,
+      key, metric, family: familyOf(metric), value, unit, period, entity, source, ...(complete ? { complete } : {}),
       ...(comparison ? { comparison: { kind: comparison.ref.kind, label: comparison.ref.label, period: { ...comparison.ref.range, label: formatRange(comparison.ref.range) }, currentValue: comparison.currentValue, previousValue: comparison.previousValue } } : {}),
     });
   }
@@ -545,8 +590,8 @@ export class GscToolSession {
         { key: 'last_day', label: 'Last day', type: 'text', exportOnly: true }, { key: 'day_count', label: 'Days in period', type: 'integer', exportOnly: true },
         { key: 'full_week', label: 'Full week', type: 'text', exportOnly: true },
       ],
-      rows: weeks.map(week => ({ period: formatRange({ start: week.first, end: week.last }).replace(/, \d{4}$/, ''), days: week.complete ? '7 of 7' : `${week.days} of 7 · partial`, ...metricCells(week), week_start: week.weekStart, first_day: week.first, last_day: week.last, day_count: week.days, full_week: week.complete ? 'yes' : 'no' })),
-      coverage: { rows: weeks.length, gscRequests: trend.requests, truncated: false, note: 'Monday–Sunday weeks clipped to the selected period. Partial weeks are included and marked; their totals cover fewer days. Values are aggregated from daily Search Console data (CTR = clicks ÷ impressions; position impression-weighted).' },
+      rows: weeks.map(week => ({ period: formatRange({ start: week.first, end: week.last }).replace(/, \d{4}$/, ''), days: week.complete ? '7 of 7' : `${week.days} of 7`, ...metricCells(week), week_start: week.weekStart, first_day: week.first, last_day: week.last, day_count: week.days, full_week: week.complete ? 'yes' : 'no' })),
+      coverage: { rows: weeks.length, gscRequests: trend.requests, truncated: false, note: 'Weeks run from Monday to Sunday. The Days column shows how many days of a week belong to the selected period. Values are aggregated from daily Search Console data (CTR = clicks ÷ impressions; position impression-weighted).' },
     });
     const monthlyDataset = months.length ? saveDataset({
       owner: this.owner, kind: 'monthly_trend', title: `Monthly search performance${about}`, range,
@@ -556,8 +601,8 @@ export class GscToolSession {
         { key: 'last_day', label: 'Last day', type: 'text', exportOnly: true }, { key: 'day_count', label: 'Days in period', type: 'integer', exportOnly: true },
         { key: 'full_month', label: 'Full month', type: 'text', exportOnly: true },
       ],
-      rows: months.map(month => ({ period: periodLabel(month, 'month'), days: month.complete ? `${month.days} of ${month.daysInMonth}` : `${month.days} of ${month.daysInMonth} · partial`, ...metricCells(month), month: month.month, first_day: month.first, last_day: month.last, day_count: month.days, full_month: month.complete ? 'yes' : 'no' })),
-      coverage: { rows: months.length, gscRequests: trend.requests, truncated: false, note: 'Calendar months clipped to the selected period. Partial months are included and marked. Values are aggregated from daily Search Console data (CTR = clicks ÷ impressions; position impression-weighted).' },
+      rows: months.map(month => ({ period: periodLabel(month, 'month'), days: month.complete ? `${month.days} of ${month.daysInMonth}` : `${month.days} of ${month.daysInMonth}`, ...metricCells(month), month: month.month, first_day: month.first, last_day: month.last, day_count: month.days, full_month: month.complete ? 'yes' : 'no' })),
+      coverage: { rows: months.length, gscRequests: trend.requests, truncated: false, note: 'The Days column shows how many days of a month belong to the selected period. Values are aggregated from daily Search Console data (CTR = clicks ÷ impressions; position impression-weighted).' },
     }) : null;
     const dataset = saveDataset({ owner: this.owner, kind: 'daily_trend', title: `Daily search performance${about}`, range, columns: [{ key: 'date', label: 'Date', type: 'text', width: 'label' }, ...METRIC_COLUMNS], rows: trendRows.map(row => ({ date: row.date, ...metricCells(row) })), coverage: { rows: trendRows.length, gscRequests: total.requests + trend.requests + (previousTotal?.requests ?? 0), truncated: false, note: `${trendRows.length} of ${dayCount(range)} days reported by Search Console.` } });
     return { tool: source, range, comparison: resolved, summary, datasets: [...(monthlyDataset ? [monthlyDataset] : []), ...(byBrand ? [] : [weeklyDataset, dataset])], deckData: { kind: 'search_performance', ...(byBrand ? { fromKeywords: true } : {}), totals, dateAggregate, previousTotals, trend: trendRows, weekly: weeks, monthly: months, comparison: resolved }, recordsSentToClaude: (daily ? trendRows.length : 0) + (long ? 0 : weeks.length) + months.length + 1 + (previousTotals ? 1 : 0), truncated: byBrand && Boolean(total.truncated || previousTotal?.truncated) };
@@ -768,7 +813,7 @@ export class GscToolSession {
     const brandWord = input.brand === 'non_branded' ? 'non-branded ' : input.brand === 'branded' ? 'branded ' : '';
     const resultTitle = criteria ? `${top.length < matching.length ? `Top ${top.length} ` : ''}${brandWord}${noun} with high impressions and low CTR`.replace(/^./, c => c.toUpperCase()) : `${top.length < matching.length ? `Top ${top.length} ` : ''}${brandWord}${noun} by ${direction === 'asc' && input.sort_by !== 'position' ? 'lowest ' : ''}${metricWord}`.replace(/^./, c => c.toUpperCase());
     const leftOut = Boolean(criteria && passing.some(item => isHighImpressionLowCtr(item.row, criteria) && SEARCH_OPERATOR.test(item.row.key)));
-    const resultNote = `${criteria ? `${describeLowCtrCriteria(criteria, 'keywords')} ${leftOut ? 'Automated searches using operators such as “-word” are left out. ' : ''}` : ''}${top.length.toLocaleString('en-US')} of ${matching.length.toLocaleString('en-US')} ${noun === 'keywords' ? 'matching keywords' : noun}${matching.length !== current.rows.length ? ` (from ${current.rows.length.toLocaleString('en-US')} retrieved)` : ''}, ${direction === 'asc' ? 'lowest' : 'highest'} ${metricWord} first.${input.sort_by === 'position_change' ? ` Only keywords with at least ${moverMinimum} impressions in both periods.` : ''}${truncated ? ' Retrieval reached the configured row limit, so more keywords exist in Search Console.' : ''}`;
+    const resultNote = `${criteria ? `${describeLowCtrCriteria(criteria, 'keywords')} ${leftOut ? 'Automated searches using operators such as “-word” are left out. ' : ''}` : ''}${top.length.toLocaleString('en-US')} of ${matching.length.toLocaleString('en-US')} ${noun === 'keywords' ? 'matching keywords' : noun}${matching.length !== current.rows.length ? ` (from ${current.rows.length.toLocaleString('en-US')} available)` : ''}, ${direction === 'asc' ? 'lowest' : 'highest'} ${metricWord} first.${input.sort_by === 'position_change' ? ` Only keywords with at least ${moverMinimum} impressions in both periods.` : ''}`;
     const resultDataset = saveDataset({ owner: this.owner, kind: 'keywords_result', role: 'result', title: resultTitle, range, columns: [{ key: 'rank', label: '#', type: 'integer', width: 'rank' }, { key: 'query', label: 'Keyword', type: 'text', width: 'wide' }, ...METRIC_COLUMNS, ...(previous ? COMPARE_COLUMNS : [])], rows: top.map((row, index) => ({ rank: index + 1, ...row })) as Record<string, DatasetCell>[], coverage: { rows: top.length, gscRequests, truncated, note: resultNote } });
     const fullRows = sortRows(classified.map(toRow), input.sort_by, input.sort_direction);
     const fullDataset = saveDataset({ shared: { key: `keywords|${current.id}|${previous?.id ?? ''}|${createHash('sha256').update(JSON.stringify(rules)).digest('base64url')}`, rowKey: 'query' }, owner: this.owner, kind: 'keywords', role: 'full', title: 'All retrieved keywords', range, columns: [{ key: 'query', label: 'Keyword', type: 'text', width: 'wide' }, ...METRIC_COLUMNS, { key: 'brand', label: 'Brand classification', type: 'text', width: 'label' }, { key: 'brand_term', label: 'Matched brand term', type: 'text', exportOnly: true }, ...(previous ? COMPARE_COLUMNS : [])], rows: fullRows as Record<string, DatasetCell>[], coverage: { rows: fullRows.length, gscRequests, truncated, note: coverageNote(truncated, fullRows.length, 'query rows') } });
@@ -868,15 +913,20 @@ export class GscToolSession {
   }
 
   /** Stored Semrush snapshot (zero API units): third-party estimates, never combined with GSC values. */
-  private async semrushSnapshot(input: { report: 'overview' | 'keywords'; limit: number; snapshot: 'period' | 'latest' }): Promise<ToolResult> {
+  private async semrushSnapshot(input: { report: 'overview' | 'keywords' | SemrushList; limit: number; snapshot: 'period' | 'latest' }): Promise<ToolResult> {
     const source = 'semrush_snapshot' as const;
     // Only the snapshot of the requested month (or the latest one when asked for); another period is never substituted.
     const gap = await semrushPeriodGap(this.defaultRange, input.snapshot);
     if (gap) throw new ToolInputError(gap);
     const context = input.snapshot === 'latest' ? await loadSemrushAiContext('current') : await loadSemrushAiContext('historical', this.defaultRange.end.slice(0, 7));
-    if (!context) throw new ToolInputError('No stored Semrush snapshot is available for this client.');
+    if (!context) throw new ToolInputError('No Semrush data is available for this client.');
     const snapshot = context.snapshot;
     const evidencePeriod: Range = snapshot.reportingPeriod ? { start: `${snapshot.reportingPeriod}-01`, end: new Date(Date.UTC(Number(snapshot.reportingPeriod.slice(0, 4)), Number(snapshot.reportingPeriod.slice(5, 7)), 0)).toISOString().slice(0, 10) } : { start: snapshot.retrievedAt.slice(0, 10), end: snapshot.retrievedAt.slice(0, 10) };
+    if (input.report !== 'overview' && input.report !== 'keywords') {
+      const ctx = { owner: this.owner, scopeId: (base: string) => this.scopeId(base), register: (cite, metric, value, unit, period, entity, comparison, complete) => this.register(cite, metric, value, unit, period, entity, source, comparison, complete) } as ProviderToolContext;
+      const { scope: _scope, ...listed } = semrushList(ctx, input.report, input.limit, { datasets: context.datasets, retrievedAt: snapshot.retrievedAt, range: evidencePeriod, label: snapshot.reportingPeriod ? monthLabel(snapshot.reportingPeriod) : `latest data (${formatRange({ start: snapshot.retrievedAt.slice(0, 10), end: snapshot.retrievedAt.slice(0, 10) })})` });
+      return { tool: source, ...listed };
+    }
     const number = (value: unknown) => { const parsed = typeof value === 'number' ? value : Number(String(value ?? '').replace(/,/g, '')); return Number.isFinite(parsed) ? parsed : null; };
     const entity: Entity = { dimension: 'semrush', value: 'domain', label: `Semrush estimate for ${loadClientConfig(this.clientId).domain || 'the domain'}` };
     const aggregate = [
@@ -894,14 +944,14 @@ export class GscToolSession {
     });
     const bands = Object.entries(context.rankingDistribution).map(([key, value]) => ({ band: key.replace('positions_', '').replace('_', '–'), keywords: value }));
     const summary: Record<string, unknown> = {
-      tool: source, source: 'Semrush stored snapshot (third-party estimates; no live Semrush request was made)',
-      snapshot: { type: snapshot.snapshotType, reporting_period: snapshot.reportingPeriod, retrieved: snapshot.retrievedAt.slice(0, 10), coverage: snapshot.coverage, notes: snapshot.notes ?? [] },
+      tool: source, source: 'Semrush (third-party estimates)',
+      estimates_for: { reporting_period: snapshot.reportingPeriod ?? 'latest data', updated: snapshot.retrievedAt.slice(0, 10) },
       citation_guide: 'Cite Semrush values as {{semrush_organic_keywords:snapshot}}, {{semrush_estimated_traffic:snapshot}}, {{semrush_traffic_cost:snapshot}}, {{semrush_rank:snapshot}}, {{semrush_position:k1}}, {{semrush_search_volume:k1}}. Call them estimates. Never add or subtract them from Search Console clicks or impressions; present the two sources side by side.',
       metrics: aggregate.map(item => ({ name: item.label, cite: `${item.key}:snapshot`, value: item.value })),
-      ...(input.report === 'overview' ? { ranking_distribution: { note: 'Semrush position bands; their total can differ from the organic keyword estimate (partial distribution).', bands } } : {}),
-      keyword_sample: { note: `A limited sample of ${keywords.length} keywords from the stored snapshot, not a complete keyword export. Do not describe it as the top keywords.`, columns: ['cite', 'keyword', 'position', 'search_volume', 'estimated_traffic'], rows: keywords.map((row, index) => [`k${index + 1}`, row.keyword, row.position, row.searchVolume, row.traffic]) },
+      ...(input.report === 'overview' ? { ranking_distribution: { note: 'Semrush position bands; they cover part of the keywords, so do not comment on their total.', bands } } : {}),
+      keyword_sample: { note: `${keywords.length} available keywords, not all keywords of the website. Do not describe them as the top keywords.`, columns: ['cite', 'keyword', 'position', 'search_volume', 'estimated_traffic'], rows: keywords.map((row, index) => [`k${index + 1}`, row.keyword, row.position, row.searchVolume, row.traffic]) },
     };
-    const dataset = saveDataset({ owner: this.owner, kind: 'semrush_keywords', role: input.report === 'keywords' ? 'result' : 'supporting', title: 'Semrush keyword sample (estimates)', range: evidencePeriod, columns: [{ key: 'keyword', label: 'Keyword', type: 'text', width: 'wide' }, { key: 'position', label: 'Semrush position', type: 'number' }, { key: 'search_volume', label: 'Search volume', type: 'integer' }, { key: 'traffic', label: 'Est. traffic', type: 'number' }, { key: 'url', label: 'Ranking URL', type: 'text', exportOnly: true }], rows: keywords.map(row => ({ keyword: row.keyword, position: row.position, search_volume: row.searchVolume, traffic: row.traffic, url: row.url })), coverage: { rows: keywords.length, gscRequests: 0, truncated: true, note: `Limited Semrush sample from the stored ${snapshot.snapshotType} snapshot${snapshot.reportingPeriod ? ` for ${monthLabel(snapshot.reportingPeriod)}` : ''}; not a complete keyword export.` } });
+    const dataset = saveDataset({ owner: this.owner, kind: 'semrush_keywords', role: input.report === 'keywords' ? 'result' : 'supporting', title: 'Semrush keywords (estimates)', range: evidencePeriod, columns: [{ key: 'keyword', label: 'Keyword', type: 'text', width: 'wide' }, { key: 'position', label: 'Semrush position', type: 'number' }, { key: 'search_volume', label: 'Search volume', type: 'integer' }, { key: 'traffic', label: 'Est. traffic', type: 'number' }, { key: 'url', label: 'Ranking URL', type: 'text', exportOnly: true }], rows: keywords.map(row => ({ keyword: row.keyword, position: row.position, search_volume: row.searchVolume, traffic: row.traffic, url: row.url })), coverage: { rows: keywords.length, gscRequests: 0, truncated: true, note: `Showing ${keywords.length} available keywords${snapshot.reportingPeriod ? ` for ${monthLabel(snapshot.reportingPeriod)}` : ''}. Semrush estimates.` } });
     return {
       tool: source, range: evidencePeriod, comparison: null, summary, datasets: [dataset],
       deckData: { kind: 'semrush_snapshot', period: snapshot.reportingPeriod, snapshotType: snapshot.snapshotType, retrievedAt: snapshot.retrievedAt, coverage: snapshot.coverage, notes: snapshot.notes ?? [], aggregate: aggregate.map(item => ({ label: item.label, value: item.value, cite: `${item.key}:snapshot` })), keywords },
@@ -962,17 +1012,15 @@ const monthLabel = (value: string) => { const [year, month] = value.split('-').m
 export async function semrushPeriodGap(range: Range, snapshot: 'period' | 'latest'): Promise<string | null> {
   if (snapshot === 'latest') return null;
   const periods = await availableSnapshotPeriods();
-  const stored = `Stored Semrush data: ${[...periods.map(monthLabel), 'the latest snapshot'].join(', ')}.`;
-  if (range.start.slice(0, 7) !== range.end.slice(0, 7)) return `Semrush estimates are stored for single months, so they are not available for ${formatRange(range)}. ${stored}`;
+  const stored = `Available: ${[...periods.map(monthLabel), 'the latest data'].join(', ')}.`;
+  if (range.start.slice(0, 7) !== range.end.slice(0, 7)) return `Semrush estimates cover single months, so none are available for ${formatRange(range)}. ${stored}`;
   const wanted = range.end.slice(0, 7);
-  return periods.includes(wanted) ? null : `No Semrush estimates are stored for ${monthLabel(wanted)}. ${stored}`;
+  return periods.includes(wanted) ? null : `No Semrush estimates are available for ${monthLabel(wanted)}. ${stored}`;
 }
 
 const titleCase = (value: string) => value.toLowerCase().replace(/_/g, ' ').replace(/(^|\s)([a-z])/g, (_m, sep: string, c: string) => `${sep}${c.toUpperCase()}`);
 
-/** The data source did not answer (network, sign-in or service error). The cause is for the server log only. */
-export class DataSourceError extends Error { constructor(readonly reason: string) { super('Search Console data could not be retrieved.'); this.name = 'DataSourceError'; } }
-export class ToolInputError extends Error { constructor(message: string) { super(message); this.name = 'ToolInputError'; } }
+export { DataSourceError, ToolInputError };
 
 const iso = (date: Date) => date.toISOString().slice(0, 10);
 
@@ -1023,7 +1071,7 @@ export function collectNumbers(value: unknown, into: number[] = []): number[] {
 // ---------------------------------------------------------------- row filters
 
 type BrandFilter = 'all' | 'branded' | 'non_branded';
-type ScopeInput = { topics?: string[]; sections?: string[]; exclude_categories?: string[]; match_topics_on?: 'keywords' | 'pages'; include_related?: boolean; query_contains?: string | string[]; query_excludes?: string | string[]; path_contains?: string; path_excludes?: string; pages?: string[]; brand?: BrandFilter; device?: 'mobile' | 'desktop' | 'tablet'; country?: string };
+export type ScopeInput = { topics?: string[]; sections?: string[]; exclude_categories?: string[]; match_topics_on?: 'keywords' | 'pages'; include_related?: boolean; query_contains?: string | string[]; query_excludes?: string | string[]; path_contains?: string; path_excludes?: string; pages?: string[]; brand?: BrandFilter; device?: 'mobile' | 'desktop' | 'tablet'; country?: string };
 type RowToolInput = ScopeInput & { sort_by: string; sort_direction?: 'asc' | 'desc'; limit: number; position_min?: number; position_max?: number; min_clicks?: number; max_clicks?: number; min_impressions?: number; max_impressions?: number; min_ctr?: number; max_ctr?: number; high_impressions_low_ctr?: boolean };
 const METRIC_LABEL: Record<string, string> = { clicks: 'clicks', impressions: 'impressions', ctr: 'CTR', position: 'average position', click_change: 'click change', position_change: 'position change' };
 
@@ -1139,6 +1187,7 @@ export function constrainToolInput(name: string, raw: unknown, intent: QueryInte
   const input = { ...((raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>) };
   const adjusted: string[] = [];
   const set = (key: string, value: unknown, why: string) => { if (value === undefined || value === null) return; if (JSON.stringify(input[key]) !== JSON.stringify(value)) { if (input[key] !== undefined) adjusted.push(why); input[key] = value; } };
+  if (PROVIDER_TOOLS.includes(name)) return { input: providerCallInput(name as ProviderToolName, input, intent, false), adjusted };
   if (name === 'semrush_snapshot') { set('snapshot', intent.sources.semrushSnapshot, 'Semrush snapshot set from the question'); return { input, adjusted }; }
   set('start', intent.period.range.start, 'reporting period set to the period in the question');
   set('end', intent.period.range.end, 'reporting period set to the period in the question');
@@ -1196,6 +1245,7 @@ export function constrainToolInput(name: string, raw: unknown, intent: QueryInte
 export function completeToolInput(name: string, raw: unknown, intent: QueryIntent): Record<string, unknown> {
   const given = { ...((raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>) };
   if (name === 'semrush_snapshot') return given;
+  if (PROVIDER_TOOLS.includes(name)) return providerCallInput(name as ProviderToolName, given, intent, true);
   const { input } = constrainToolInput(name, {}, intent);
   // A subject chosen by Claude replaces the whole subject read by code.
   const subject = ['topics', 'sections', 'match_topics_on', 'include_related', 'query_contains', 'path_contains', 'pages'];
@@ -1214,7 +1264,7 @@ export function primaryToolCalls(intent: QueryIntent): { name: ToolName; input: 
   const calls: { name: ToolName; input: Record<string, unknown> }[] = [];
   const chosen = intent.comparison.kind ? intent.comparison : defaultComparison(intent.period.range);
   const comparison = intent.comparison.requested ? (chosen.kind === 'custom' ? { comparison: 'custom', comparison_start: chosen.custom?.start, comparison_end: chosen.custom?.end } : { comparison: chosen.kind }) : {};
-  if (intent.sources.selected.includes('gsc')) {
+  if (intent.sources.selected.includes('gsc') && !intent.providers?.gscIncluded) {
     const base = { start: intent.period.range.start, end: intent.period.range.end };
     if (intent.compareTopics.length) calls.push({ name: 'gsc_topic_comparison', input: { ...base, ...comparison, topics: intent.compareTopics, ...(intent.filters.matchOn ? { match_topics_on: intent.filters.matchOn === 'queries' ? 'keywords' : 'pages' } : {}), ...(intent.entity === 'keywords' ? { top_keywords: Math.min(intent.limit ?? 5, 20) } : {}) } });
     else if (intent.keywordPages) calls.push({ name: 'gsc_keyword_page_performance', input: { ...base, sort_by: 'clicks', limit: intent.limit ?? 10 } });
@@ -1225,7 +1275,8 @@ export function primaryToolCalls(intent: QueryIntent): { name: ToolName; input: 
     if (intent.withPages) calls.push({ name: 'gsc_page_performance', input: { ...base, ...comparison, sort_by: 'clicks', limit: 10 } });
     if (intent.answerKind === 'report' && intent.entity !== 'overview' && intent.entity !== 'trend') calls.push({ name: 'gsc_search_performance', input: { ...base } });
   }
-  if (intent.sources.selected.includes('semrush')) calls.push({ name: 'semrush_snapshot', input: { report: intent.entity === 'keywords' && !intent.sources.selected.includes('gsc') ? 'keywords' : 'overview', limit: 20 } });
+  if (intent.sources.selected.includes('semrush')) calls.push({ name: 'semrush_snapshot', input: { report: intent.providers?.semrush ?? (intent.entity === 'keywords' && !intent.sources.selected.includes('gsc') ? 'keywords' : 'overview'), limit: 20 } });
+  for (const call of intent.providers?.calls ?? []) calls.push({ name: call.name, input: { ...call.input, ...comparison } });
   // The same constraints as Claude's own calls: brand, filters, sort direction, count and period from the question.
   return calls.map(call => ({ name: call.name, input: constrainToolInput(call.name, call.input, intent).input }));
 }

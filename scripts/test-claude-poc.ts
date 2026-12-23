@@ -120,7 +120,7 @@ async function main() {
       const unauthorized = fakeClient(selectingClaude(() => 'x'));
       const closed = await answerWithClaude({ owner: 'owner-a', prompt: 'Summarize performance', timeline: RANGE }, { client: unauthorized });
       assert(unauthorized.calls.create === 0 && unauthorized.calls.count === 0, 'nothing is sent to Claude without authorization');
-      assert(closed.telemetry.ai === 'not_configured' && closed.deck.answer?.includes('1,000,000 clicks') && /switched off/.test(closed.deck.notice ?? ''), 'the calculated data is still shown');
+      assert(closed.telemetry.ai === 'not_configured' && closed.deck.answer?.includes('1,000,000 clicks') && /without written insights/.test(closed.deck.notice ?? '') && !/switched off|budget/.test(closed.deck.notice ?? ''), 'the calculated data is still shown');
       process.env.AI_CLIENT_DATA_AUTHORIZED = 'true';
       assert(isAnthropicCreditError({ status: 402, message: 'credit balance is too low' }) && !isAnthropicCreditError({ status: 500, message: 'x' }), 'credit detection');
       assert(GSC_AI_TOOLS.length === 6 && GSC_AI_TOOLS.every(tool => tool.name.startsWith('gsc_')), 'six read-only GSC tools (the stored-snapshot Semrush tool is offered only for Semrush questions)');
@@ -154,7 +154,7 @@ async function main() {
       process.env.ANTHROPIC_MAX_COST_PER_INTERACTION_USD = String(firstBound + 0.0001); // fits one round, not one actual + one bound
       assert(firstActual + firstBound > firstBound + 0.0001, 'scenario sanity');
       const client = fakeClient(selectingClaude(() => 'x'), { counted: () => 2000 });
-      await answerWithClaude({ owner: 'owner-a', prompt: 'Summarize performance', timeline: RANGE }, { alwaysAskClaude: true, client }).then(result => assert(result.telemetry.ai === 'budget' && /AI budget/.test(result.deck.notice ?? '') && result.deck.slides.length > 0, 'interaction limit: data shown, insights paused'));
+      await answerWithClaude({ owner: 'owner-a', prompt: 'Summarize performance', timeline: RANGE }, { alwaysAskClaude: true, client }).then(result => assert(result.telemetry.ai === 'budget' && /without written insights/.test(result.deck.notice ?? '') && result.deck.slides.length > 0, 'interaction limit: data shown, insights paused'));
       assert(client.calls.create === 1, 'only the first round was sent');
       const ledger = await readLedger();
       assert(ledger.calls.length === 1 && near(ledger.spentUsd, firstActual) && ledger.reservedUsd === 0, 'first round reconciled to actual usage');
@@ -326,9 +326,11 @@ async function main() {
       process.env.GSC_MAX_PAGES = '2';
       const outcome = await new GscToolSession(RANGE, 'owner-a').execute('gsc_keyword_rankings', {});
       const coverage = outcome.summary.coverage as { truncated: boolean; note: string };
-      assert(outcome.truncated && coverage.truncated && coverage.note.startsWith('Incomplete') && outcome.datasets[0].coverage.truncated, 'truncation flagged to Claude and frontend');
+      assert(outcome.truncated && coverage.truncated && /^Showing [\d,]+ available keywords\.$/.test(coverage.note) && outcome.datasets[0].coverage.truncated, 'truncation flagged to Claude and frontend');
       const truncatedDeck = buildDeck([outcome], 'x', 'q', 'month');
-      assert(/more keywords than the retrieval limit/.test(truncatedDeck.notice ?? '') && truncatedDeck.details?.some(item => item.label === 'Coverage' && /row limit/.test(item.value)), 'deck notice (business wording) and report details disclose it');
+      assert(!truncatedDeck.notice && truncatedDeck.details?.some(item => item.label === 'Coverage' && /available keywords/.test(item.value)) && !/limit|Incomplete/.test(JSON.stringify([truncatedDeck.details, outcome.datasets.map(item => item.coverage.note)])), `the most clicked keywords are not affected, so only the details and the table say it (${truncatedDeck.notice})`);
+      const lowest = buildDeck([await new GscToolSession(RANGE, 'owner-a').execute('gsc_keyword_rankings', { sort_by: 'position', sort_direction: 'asc' })], 'x', 'q', 'month');
+      assert(/^This ranking covers the [\d,]+ available keywords\.$/.test(lowest.notice ?? ''), `another order can miss keywords, so the answer says so (${lowest.notice})`);
       delete process.env.GSC_MAX_PAGES; clearGscCacheForTests();
     });
 
@@ -357,7 +359,7 @@ async function main() {
       const result = await answerWithClaude({ owner: 'owner-a', prompt: 'Summarize performance', timeline: RANGE }, { alwaysAskClaude: true, client });
       assert(result.telemetry.toolCalls[0]?.prefetched && result.telemetry.ungroundedNumbers.includes('2,500,000'), 'data retrieved by code; typed figure flagged');
       assert(!result.deck.answer?.includes('2,500,000') && result.deck.answer?.includes('1,000,000 clicks'), `typed figure omitted; deterministic answer instead (${result.deck.answer})`);
-      assert(result.deck.details?.some(item => item.label === 'Omitted statements'), 'omission disclosed in the report details');
+      assert(!result.deck.details?.some(item => item.label === 'Omitted statements') && Object.values(result.telemetry.narrativeIssues ?? {}).some(list => list.length), 'omission recorded for diagnostics, not shown');
     });
     await test('figures not present in tool results are flagged and omitted; tables stay GSC-derived', async () => {
       await setLedger('fabricated');
@@ -365,7 +367,7 @@ async function main() {
       assert(result.telemetry.ungroundedNumbers.includes('73,400,000') && result.telemetry.ungroundedNumbers.includes('4.7%'), `fabricated figures flagged (${result.telemetry.ungroundedNumbers.join(', ')})`);
       assert(result.telemetry.citations === 4 && result.deck.answer?.includes('1,000,000') && result.deck.answer.includes('2.00%') && result.deck.answer.includes('12.50'), `cited figures rendered from evidence (${result.deck.answer})`);
       assert(!JSON.stringify([result.deck.answer, result.deck.findings]).includes('73,400,000') && result.deck.findings?.length === 1, 'the unverified statement is omitted, the verified one kept');
-      assert(result.deck.details?.some(item => item.label === 'Omitted statements' && item.value.startsWith('1 statement')), 'omission disclosed');
+      assert(!result.deck.details?.some(item => item.label === 'Omitted statements') && Object.values(result.telemetry.narrativeIssues ?? {}).some(list => list.length), 'omission recorded for diagnostics');
       assert(result.deck.details?.some(item => item.label === 'Reference figures' && item.value.includes('1,000,000 clicks') && item.value.includes('average position 12.50')), 'key figures generated deterministically (report details)');
       const table = result.deck.slides[result.deck.layout!.primary[0]];
       assert(table?.type === 'data_table' && table.rows[1].current === PROPERTY.impressions.toLocaleString('en-US'), 'summary table unaffected by narrative');

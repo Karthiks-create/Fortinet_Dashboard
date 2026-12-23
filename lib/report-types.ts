@@ -19,8 +19,17 @@ export interface ResolvedDeck { title: string; subtitle?: string; range: { from:
   /** Set when the question could not be answered as asked: what kind of problem, and questions that work. */
   issue?: { kind: string; suggestions: string[] };
   findings?: string[]; recommendations?: string[];
+  /** New data that costs provider units: shown with its price, and requested only after the person confirms it. */
+  paidRequest?: PaidRequest;
+  /** The answer was asked for as a file, so the workbook download comes first. */
+  exportReady?: boolean;
   context?: AnswerContext; details?: { label: string; value: string }[];
   layout?: { primary: number[]; sections: { key: 'kpis' | 'charts' | 'supporting'; title: string; slides: number[] }[] };
   datasets?: { result: string[]; full: string[] };
 }
-export interface AnswerContext { client: string; sources: string[]; period: string; periodDates: string; comparison: string | null; filters: string[]; description: string }
+/** What a source contributed to an answer: coverage, period and how recent it is. */
+/** When figures were retrieved, and the oldest part when that differs. The reader's time zone decides the day. */
+export interface UpdatedAt { at: string; oldest?: string }
+export interface SourceNote { source: string; covers: string; period: string; status: string; updated?: UpdatedAt }
+export interface PaidRequest { provider: 'semrush' | 'ahrefs'; /** Report to request. */ id: string; title: string; period: string | null; periodLabel: string; maximumUnits: number; used: number | null; limit: number; enabled: boolean; /** Why it cannot be requested now. */ reason: string | null }
+export interface AnswerContext { client: string; /** Given when GA4, Ahrefs or several sources are used. */ sourceNotes?: SourceNote[]; sources: string[]; updated?: UpdatedAt; period: string; periodDates: string; comparison: string | null; filters: string[]; description: string }

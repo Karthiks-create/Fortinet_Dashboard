@@ -2,45 +2,47 @@
 import React, { useMemo, useState } from 'react'
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, FileSpreadsheet, FileText, Search } from 'lucide-react'
 import { createCsv, createWorkbook, saveFile, XLSX_TYPE, type Sheet, type SheetCell } from '@/lib/xlsx'
-import { display, rangeLabel, type Filters, type Metric, type Report, type ReportRow } from './reportData'
+import { statusLines } from '@/lib/data-status'
+import { display, hasGrains, rangeLabel, type Filters, type Metric, type Report, type ReportRow } from './reportData'
 import { aggregateReport, periodLabel } from './reportTimeline'
 import { Select } from './controls'
 
-type Row = ReportRow & { /** Sorting value for dates. */ order?: string; note?: string }
+type Row = ReportRow & { /** Sorting value for dates. */ order?: string }
 /** One table of the report: `tab` is its short name, `title` the full one used in files. */
-export type ReportDataset = { tab: string; title: string; nameLabel: string; metrics: Metric[]; rows: Row[]; byDate?: boolean; showUrl?: boolean; showCategory?: boolean }
+export type ReportDataset = { tab: string; title: string; nameLabel: string; metrics: Metric[]; rows: Row[]; byDate?: boolean; showUrl?: boolean; showCategory?: boolean; /** Heading for the row notes in files. */ noteLabel?: string; /** What the table covers, when it does not hold every record. */ note?: string }
 
 const TAB: [RegExp, string, string][] = [
   [/gaining clicks/i, 'Pages gaining', 'Page'], [/losing clicks/i, 'Pages losing', 'Page'], [/by device/i, 'Devices', 'Device'], [/by country/i, 'Countries', 'Country'],
-  [/subdomain/i, 'Subdomains', 'Subdomain'], [/competitor/i, 'Competitors', 'Domain'], [/page/i, 'Pages', 'Page'], [/keyword|query|queries/i, 'Keywords', 'Keyword'], [/semrush metrics/i, 'Snapshots', 'Snapshot'],
+  [/subdomain/i, 'Subdomains', 'Subdomain'], [/competitor/i, 'Competitors', 'Domain'], [/page/i, 'Pages', 'Page'], [/keyword|query|queries/i, 'Keywords', 'Keyword'], [/semrush estimates/i, 'Months', 'Month'],
 ]
 const named = (title: string) => { const match = TAB.find(([pattern]) => pattern.test(title)); return { tab: match?.[1] ?? title, nameLabel: match?.[2] ?? 'Name' } }
 
 /** Every table the report has, the main subject first. Tables that repeat another one are left out. */
 export function reportDatasets(report: Report, applied: Filters): ReportDataset[] {
-  const filters: Filters = report.disclaimer.startsWith('Google Search Console') ? applied : { ...applied, grain: 'Monthly' }
+  const filters: Filters = hasGrains(report) ? applied : { ...applied, grain: 'Monthly' }
   const datasets: ReportDataset[] = []
   const add = (dataset: ReportDataset) => { if (dataset.rows.length && !datasets.some(item => item.tab === dataset.tab)) datasets.push(dataset) }
   const metrics = report.metrics.map((metric, index) => ({ metric, index })).filter(({ index }) => report.now.some(entry => Number.isFinite(entry.values[index])))
   add({ tab: 'Performance', title: 'Performance over time', nameLabel: 'Period', byDate: true, metrics: metrics.map(item => item.metric), rows: aggregateReport(report, filters.grain, filters).map(bucket => ({ name: periodLabel(bucket.date, filters.grain), order: bucket.date, url: '', note: bucket.days < bucket.span ? `${bucket.days} of ${bucket.span} days` : undefined, values: metrics.map(item => bucket.current[item.index]) })) })
   if (report.tableMetrics?.length) {
     const main = report.kind === 'Keywords' && report.keywordRows ? { tab: 'Keywords', nameLabel: 'Keyword' } : named(report.tableTitle)
-    add({ ...main, title: report.tableTitle, metrics: report.tableMetrics, rows: report.rows, showUrl: main.tab === 'Keywords', showCategory: report.rows.some(row => row.category) })
+    add({ ...main, title: report.tableTitle, metrics: report.tableMetrics, rows: report.rows, note: report.tableNote, showUrl: main.tab === 'Keywords', showCategory: report.rows.some(row => row.category) })
   }
-  for (const table of report.supplementalTables ?? []) add({ ...named(table.title), title: table.title, metrics: table.metrics, rows: table.rows })
+  for (const table of report.supplementalTables ?? []) add({ ...named(table.title), ...(table.tab ? { tab: table.tab, nameLabel: table.nameLabel ?? 'Name', noteLabel: table.noteLabel, showUrl: table.showUrl } : {}), title: table.title, metrics: table.metrics, rows: table.rows, note: table.note })
   return datasets
 }
 
 /** The rows as they are saved: exact values, with the page addresses in their own column. */
 export function datasetSheet(dataset: ReportDataset, intro: string[] = []): Sheet {
   const withUrl = dataset.showUrl && dataset.rows.some(row => row.url)
-  const header = [dataset.nameLabel, ...(dataset.byDate ? ['Coverage'] : []), ...(dataset.showCategory ? ['Content type'] : []), ...dataset.metrics.map(metric => metric.unit === 'percent' && !/%/.test(metric.label) ? `${metric.label} (%)` : metric.label), ...(withUrl ? ['Page'] : [])]
-  const rows: SheetCell[][] = dataset.rows.map(row => [row.name, ...(dataset.byDate ? [row.note ?? 'Complete'] : []), ...(dataset.showCategory ? [row.category ?? 'Other'] : []), ...row.values, ...(withUrl ? [(row.urls?.length ? row.urls : [row.url]).join('\n')] : [])])
-  return { name: dataset.tab, intro, rows: [header, ...rows] }
+  const noteLabel = dataset.byDate ? undefined : dataset.noteLabel
+  const header = [dataset.nameLabel, ...(dataset.byDate ? ['Coverage'] : []), ...(noteLabel ? [noteLabel] : []), ...(dataset.showCategory ? ['Content type'] : []), ...dataset.metrics.map(metric => metric.unit === 'percent' && !/%/.test(metric.label) ? `${metric.label} (%)` : metric.label), ...(withUrl ? ['Page'] : [])]
+  const rows: SheetCell[][] = dataset.rows.map(row => [row.name, ...(dataset.byDate ? [row.note ?? 'Complete'] : []), ...(noteLabel ? [row.note ?? ''] : []), ...(dataset.showCategory ? [row.category ?? 'Other'] : []), ...row.values, ...(withUrl ? [(row.urls?.length ? row.urls : [row.url]).join('\n')] : [])])
+  return { name: dataset.tab, intro: [...intro, ...(dataset.note ? [`Note: ${dataset.note}`] : [])], rows: [header, ...rows] }
 }
 
 export function fileIntro(report: Report, filters: Filters, title: string) {
-  return [title, `Reporting period: ${report.now[0]?.date === 'latest' ? 'latest snapshot' : rangeLabel(filters)}`, report.disclaimer]
+  return [title, ...(report.status ? statusLines(report.status) : []), `Reporting period: ${report.now[0]?.date === 'latest' ? 'latest available data' : rangeLabel(filters)}`, ...(report.asOf ? [`Figures for: ${report.asOf}`] : []), report.disclaimer, ...(report.notices ?? []).map(text => `Note: ${text}`)]
 }
 
 const PAGE_SIZES = ['10', '25', '50', '100'] as const
@@ -111,13 +113,14 @@ function ReportTable({ dataset }: { dataset: ReportDataset }) {
       <table className="w-full border-collapse text-[13.5px]" style={{ minWidth: 190 + metrics.length * 88 }}>
         <thead className="border-b border-edge"><tr>{head(dataset.nameLabel, -1)}{dataset.showCategory && <th scope="col" className="px-2.5 text-left text-[12.5px] font-medium text-muted">Content type</th>}{metrics.map((metric, index) => head(metric.label.replace('Average', 'Avg'), index, metric.description))}</tr></thead>
         <tbody>{visible.map((row, rowIndex) => <tr key={`${row.name}-${rowIndex}`} className="border-b border-[#edf1ee] last:border-0 hover:bg-[#f8faf8]">
-          <th scope="row" className="max-w-[190px] px-2.5 py-2 text-left font-medium sm:max-w-[440px]"><span className="block truncate" title={row.name}>{row.name.replace(/^https?:\/\/(?:www\.)?/, '')}{row.note && <span className="ml-2 font-normal text-muted">{row.note}</span>}</span>{dataset.showUrl && row.url && <span className="block truncate text-[12px] font-normal text-muted" title={(row.urls?.length ? row.urls : [row.url]).join('\n')}>{row.url.replace(/^https?:\/\/(?:www\.)?/, '')}{(row.urls?.length ?? 0) > 1 ? ` and ${row.urls!.length - 1} more` : ''}</span>}</th>
+          <th scope="row" className="max-w-[190px] px-2.5 py-2 text-left font-medium sm:max-w-[440px]"><span className="block truncate" title={row.name}>{row.name.replace(/^https?:\/\/(?:www\.)?/, '')}{row.note && !(dataset.noteLabel && dataset.showUrl) && <span className="ml-2 font-normal text-muted">{row.note}</span>}</span>{dataset.showUrl && (row.url || (dataset.noteLabel && row.note)) && <span className="block truncate text-[12px] font-normal text-muted" title={(row.urls?.length ? row.urls : [row.url]).join('\n')}>{dataset.noteLabel && row.note && <span className="font-medium text-[#3c5048]">{row.note}{row.url && ', '}</span>}{row.url.replace(/^https?:\/\/(?:www\.)?/, '')}{(row.urls?.length ?? 0) > 1 ? ` and ${row.urls!.length - 1} more` : ''}</span>}</th>
           {dataset.showCategory && <td className="px-2.5 py-2 text-muted">{row.category ?? 'Other'}</td>}
           {metrics.map((metric, index) => <td key={metric.id} className={`px-2.5 py-2 text-right whitespace-nowrap tabular-nums ${sort?.key === index ? 'font-medium text-ink' : 'text-[#3c5048]'}`}>{display(row.values[index], metric)}</td>)}
         </tr>)}
         {!rows.length && <tr><td colSpan={metrics.length + 2} className="px-3 py-8 text-center text-muted">Nothing matches “{query}”. Try a shorter word.</td></tr>}</tbody>
       </table>
     </div>
+    {dataset.note && <p data-table-note className="py-2 text-[12.5px] leading-5 text-muted">{dataset.note}</p>}
     {dataset.rows.length > 10 && <div className="flex flex-wrap items-center justify-between gap-2 border-t border-edge pt-2.5 text-[13px] text-muted">
       <span>{rows.length ? `${(current * perPage + 1).toLocaleString('en-US')}–${Math.min((current + 1) * perPage, rows.length).toLocaleString('en-US')} of ${rows.length.toLocaleString('en-US')}` : '0 rows'}</span>
       <div className="flex items-center gap-2">

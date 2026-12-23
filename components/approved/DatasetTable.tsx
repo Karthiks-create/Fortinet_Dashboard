@@ -39,7 +39,7 @@ export function DatasetTable({ dataset }: { dataset: DatasetDescriptor }) {
       <span>{formatRange(dataset.range)} · {dataset.totalRows.toLocaleString('en-US')} rows</span>
       <a href={csvHref(dataset.id)} onClick={event => void downloadCsv(event, dataset.id, setError)} className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-edge px-2.5 font-semibold text-ink hover:bg-[#f5f8f4]"><Download size={14} aria-hidden="true" /> Download CSV</a>
     </div>
-    <p className={`rounded-lg px-3 py-2 text-xs ${dataset.coverage.truncated ? 'border border-amber-200 bg-amber-50 text-amber-900' : 'bg-[#f5f8f4] text-muted'}`}>{dataset.coverage.note}</p>
+    {dataset.coverage.note && <p data-table-note className="rounded-lg bg-[#f5f8f4] px-3 py-2 text-xs text-muted">{dataset.coverage.note}</p>}
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
     <div className="relative -mx-1 overflow-x-auto px-1" data-table-scroll>
       <table className="w-full table-auto border-collapse text-[13px]" style={{ minWidth: tableMinWidth(dataset.columns) }} aria-busy={loading}>
@@ -56,7 +56,7 @@ export function DatasetTable({ dataset }: { dataset: DatasetDescriptor }) {
         })}</tr>)}</tbody>
       </table>
     </div>
-    {hiddenInTable > 0 && <p className="text-[11px] text-muted">The CSV also includes {hiddenInTable} machine-readable column{hiddenInTable === 1 ? '' : 's'} (ISO dates, day counts) and unrounded values.</p>}
+    {hiddenInTable > 0 && <p className="text-[11px] text-muted">The CSV also includes {hiddenInTable} more column{hiddenInTable === 1 ? '' : 's'} and unrounded values.</p>}
     {dataset.totalRows > PAGE_SIZE && <div className="flex items-center justify-between gap-2 text-xs text-muted">
       <span>Rows {(offset + 1).toLocaleString('en-US')}–{last.toLocaleString('en-US')} of {dataset.totalRows.toLocaleString('en-US')}</span>
       <div className="flex gap-2">

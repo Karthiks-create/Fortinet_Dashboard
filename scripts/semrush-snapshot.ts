@@ -54,7 +54,7 @@ async function main() {
       target: domain,
       database,
       export_columns: ['domain', 'rank', 'organic_keywords', 'positions_1_3', 'positions_4_10', 'positions_11_20', 'positions_21_30', 'positions_31_40', 'positions_41_50', 'positions_51_60', 'positions_61_70', 'positions_71_80', 'positions_81_90', 'positions_91_100', 'organic_traffic', 'organic_traffic_cost'],
-    }, { saveDiagnostic: true });
+    }, { confirmedUnits: 0, saveDiagnostic: true });
     const rawRows = extractRows(result);
     const rows = rawRows.map(row => normalizeRow({
       ...row,
@@ -87,7 +87,7 @@ async function main() {
       display_limit: 2,
       display_sort: 'date_desc',
       export_columns: ['rank', 'organic_keywords', 'positions_1_3', 'positions_4_10', 'positions_11_20', 'positions_21_30', 'positions_31_40', 'positions_41_50', 'positions_51_60', 'positions_61_70', 'positions_71_80', 'positions_81_90', 'positions_91_100', 'organic_traffic', 'organic_traffic_cost', 'serp_ai_overview_keywords', 'serp_ai_overview_positions', 'date'],
-    }, { saveDiagnostic: true });
+    }, { confirmedUnits: 0, saveDiagnostic: true });
     const rawRows = extractRows(result);
     const rows = rawRows.map(normalizeRow).filter(row => row.period === '2026-11');
     if (rows.length !== 1) throw new Error(`Semrush resource_rank_history returned ${rows.length} November rows; received periods: ${rawRows.map(row => normalizeRow(row).period || 'unknown').join(', ') || 'none'}. No snapshot was written.`);
@@ -114,7 +114,7 @@ async function main() {
       display_offset: 0,
       display_sort: 'position_asc',
       export_columns: ['keyword', 'position', 'volume', 'traffic', 'url', 'timestamp'],
-    }, { saveDiagnostic: true });
+    }, { confirmedUnits: 0, saveDiagnostic: true });
     const rows = extractRows(result).map(row => canonicalizeRow(row));
     const usage = findUsage(result);
     const units = usage.api_units ?? rows.length * 50;
@@ -142,7 +142,7 @@ async function main() {
     display_offset: 1,
     display_sort: 'date_desc',
     export_columns: ['rank', 'organic_keywords', 'organic_traffic', 'organic_traffic_cost', 'date'],
-  }, { saveDiagnostic: true });
+  }, { confirmedUnits: 0, saveDiagnostic: true });
   const rows = extractRows(result);
   const normalized = rows.map(normalizeRow);
   const requested = new Set(months);

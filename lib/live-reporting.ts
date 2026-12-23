@@ -23,4 +23,10 @@ export async function getLiveGscReport(range: LiveRange): Promise<LiveReport> {
   return { source: 'gsc', property: process.env.GSC_SITE_URL!, range, fetchedAt: new Date().toISOString(), totals: aggregate(totals), trend, queries, pages };
 }
 
+/** One small request: shows that the connection works, and the newest day with final data. */
+export async function checkSearchConsole(): Promise<string | null> {
+  const end = cutoffDate(); const start = new Date(Date.parse(end) - 6 * 86_400_000).toISOString().slice(0, 10);
+  return (await query({ startDate: start, endDate: end, type: 'web', dimensions: ['date'], rowLimit: 10, dataState: 'final' })).map(row => row.date!).sort().at(-1) ?? null;
+}
+
 export { aggregate, cutoffDate };

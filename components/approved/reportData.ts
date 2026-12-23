@@ -1,3 +1,4 @@
+import type { DataStatus } from '@/lib/data-status'
 import { formatRange, mondayOf, previousCompleteMonth as completeMonth } from '@/lib/reporting-periods'
 import { Eye, MousePointer2, Percent, Search, Target } from 'lucide-react'
 
@@ -5,24 +6,32 @@ export const grains = ['Daily', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'] as c
 export type Grain = typeof grains[number]
 export type SampleCategory = 'Keywords' | 'Traffic' | 'Search Metrics'
 type Range = { start: string; end: string }
-export type Filters = Range & { grain: Grain; semrushSnapshot?: 'historical' | 'current' }
+/** Filters of the GA4 and Ahrefs reports. */
+export type ProviderOptions = { compare?: 'previous' | 'year'; country?: string; device?: 'desktop' | 'mobile' | 'tablet'; sourceMedium?: string; channel?: string; event?: string; page?: string; category?: string; excludeChat?: boolean; excludePortal?: boolean }
+export type Filters = Range & { grain: Grain; semrushSnapshot?: 'historical' | 'current'; options?: ProviderOptions }
 export type Metric = { id: string; label: string; color: string; tint: string; icon: typeof Eye; unit: 'count' | 'percent' | 'rank'; lower?: boolean; description?: string }
 export type Entry = { date: string; values: number[] }
-export type ReportRow = { name: string; url: string; urls?: string[]; category?: 'Cyberglossary' | 'Articles'; values: number[] }
+export type ReportRow = { name: string; url: string; urls?: string[]; category?: 'Cyberglossary' | 'Articles'; note?: string; values: number[] }
 export type Insight = { title: string; text: string }
 export type Band = { name: string; value: number; color: string }
 export type TimelineBand = { date: string; bands: Band[] }
 export type KeywordChange = { name: string; value: number; color: string }
-export type KeywordChangeSummary = { categories: KeywordChange[]; positionDelta: number; clicksDelta: number; impressionsDelta: number; limited: boolean }
+export type KeywordChangeSummary = { categories: KeywordChange[]; positionDelta: number; clicksDelta: number; impressionsDelta: number; limited: boolean; note?: string }
 export type Report = {
+  /** Provider and age of the figures; the same for every source. */
+  status?: DataStatus;
   kind: SampleCategory | 'LLM Visibility'; metrics: Metric[]; now: Entry[]; before: Entry[];
   totals: number[]; previous: (number | null)[]; /** The comparison period, e.g. "October 2026". */ previousLabel?: string; rows: ReportRow[]; keywordRows?: ReportRow[]; insights: Insight[];
-  supplementalTables?: Array<{ title: string; rows: ReportRow[]; metrics: Metric[] }>;
-  disclaimer: string; tableTitle: string; tableMetrics?: Metric[]; bands?: Band[];
+  supplementalTables?: Array<{ title: string; rows: ReportRow[]; metrics: Metric[]; /** What the table covers, when it does not hold every record. */ note?: string; tab?: string; nameLabel?: string; noteLabel?: string; showUrl?: boolean }>;
+  disclaimer: string; tableTitle: string; tableNote?: string; tableMetrics?: Metric[]; bands?: Band[];
   timelineBands?: TimelineBand[];
   keywordChanges?: KeywordChangeSummary;
   rowLabel?: string; distributionTitle?: string; distributionDescription?: string; timelineTitle?: string;
+  /** Set for reports prepared on the server (GA4, Ahrefs); see lib/provider-report.ts. */
+  source?: 'GA4' | 'Ahrefs'; subject?: string; context?: string; asOf?: string; notices?: string[]; hasGrains?: boolean; snapshots?: boolean; shareUnit?: string; bandNote?: string; bandLabel?: string; bandUnit?: string; categories?: { id: string; name: string }[];
 }
+/** Whether the report can be shown by day, week, month and so on. Stored snapshots are monthly. */
+export const hasGrains = (report: Report) => report.hasGrains ?? report.disclaimer.startsWith('Google Search Console')
 
 const dayMs = 86_400_000
 export const toDate = (value: string) => new Date(`${value}T00:00:00Z`)

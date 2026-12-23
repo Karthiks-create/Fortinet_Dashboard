@@ -18,6 +18,7 @@ exports/
 *.tsbuildinfo
 design_reference/
 data/fortinet/semrush/
+data/fortinet/ahrefs/
 data/imports/semrush/
 data/anthropic/
 data/guard/

@@ -1,17 +1,49 @@
-'use client';
+﻿'use client';
 import { countryName } from '@/lib/country-names';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { searchMetrics, type Filters, type Report } from './reportData';
 import { isHighImpressionLowCtr, lowCtrCriteria } from '@/lib/low-ctr';
-import { businessPeriod, precedingRange } from '@/lib/reporting-periods';
+import type { DataStatus } from '@/lib/data-status';
+import type { SemrushRefreshStatus } from '@/lib/semrush-live-service';
+import type { GscScopeId, GscScopeInfo } from '@/lib/gsc-scope';
+import { toProblem, type Problem } from './providerBindings';
+import { businessPeriod, formatRange, precedingRange } from '@/lib/reporting-periods';
 import { countExactPositionOne, semrushPositionOne } from '@/lib/ranking-metrics';
-import { fetchJsonCached, invalidateCachedJson } from '@/lib/client-response-cache';
+import { fetchJsonCached, invalidateCachedJson, ReportRequestError } from '@/lib/client-response-cache';
 
 type GscPoint = {date: string; clicks:number; impressions:number; ctr:number; position:number};
 type GscApiRow = { query?: string; page?: string; country?: string; device?: string; clicks:number; impressions:number; ctr:number; position:number };
-type GscApiResponse = { totals:GscPoint; trend:GscPoint[]; queries:GscApiRow[]; pages:GscApiRow[]; queryPages?:GscApiRow[]; devices?:GscApiRow[]; countries?:GscApiRow[]; fetchedAt:string; coverage?:{truncated:boolean}; keywordTimeline?:{grain:string;truncated:boolean;intervals:Array<{start:string;end:string;observedKeywords:number;top3:number;top10:number;top20:number;top50:number;top100:number;positionBuckets:{positions1to3:number;positions4to10:number;positions11to20:number;positions21to50:number;positions51to100:number;above100:number};coverage:{rows:number;pages:number;truncated:boolean}}>}};
+/** Whether a list holds every row Search Console has, reported for each list on its own. */
+type GscList = 'queries' | 'pages' | 'queryPages';
+type GscCoverage = { truncated: boolean } & Partial<Record<GscList, { rows: number; truncated: boolean }>>;
+type GscApiResponse = { /** The comparison period has no figures, or only a part of them. */ unavailable?: boolean; scope?: GscScopeInfo; totals:GscPoint; trend:GscPoint[]; queries:GscApiRow[]; pages:GscApiRow[]; queryPages?:GscApiRow[]; devices?:GscApiRow[]; countries?:GscApiRow[]; fetchedAt:string; origin?: 'live' | 'cache'; coverage?: GscCoverage; keywordTimeline?:{grain:string;truncated:boolean;intervals:Array<{start:string;end:string;observedKeywords:number;top3:number;top10:number;top20:number;top50:number;top100:number;positionBuckets:{positions1to3:number;positions4to10:number;positions11to20:number;positions21to50:number;positions51to100:number;above100:number};coverage:{rows:number;pages:number;truncated:boolean}}>}};
 const values = (r:GscPoint) => [r.clicks,r.impressions,r.ctr*100,r.position];
 const gscMetric = (id: string, label: string, unit: 'count'|'percent'|'rank' = 'count', lower = false, description?: string) => ({ ...searchMetrics[0], id, label, unit, lower, description, color: id === 'gsc-position-1' ? '#e52b25' : id === 'gsc-top-3' ? '#17796a' : id === 'gsc-top-10' ? '#20cbb9' : id === 'gsc-top-20' ? '#8dd7b9' : id === 'gsc-top-50' ? '#e9b359' : id === 'gsc-top-100' ? '#d39a2c' : searchMetrics[0].color });
+
+/** Search Console is asked for final data only, so nothing shown here can still change. */
+export const gscStatus = (current: Pick<GscApiResponse, 'fetchedAt' | 'origin'>, range: { start: string; end: string }): DataStatus => ({ source: 'GSC', origin: current.origin ?? 'cache', retrievedAt: current.fetchedAt ?? null, reportingDate: formatRange(range) });
+
+const whole = (value: number) => Math.round(value).toLocaleString('en-US');
+const showing = (count: number) => `Showing ${whole(count)} available records.`;
+/** A longer list than could be retrieved. The totals are asked for separately and are always complete. */
+const cut = (current: GscApiResponse, list: GscList) => Boolean(current.coverage?.[list]?.truncated);
+/** Belongs to a table that shows the page of each keyword. */
+const pageNote = (current: GscApiResponse) => (cut(current, 'queryPages') ? 'Page addresses are shown where available.' : '');
+/** Search Console keeps about 16 months. An older period has no figures, or only those of its last days. */
+const KEPT_DAYS = 470;
+const beginsLate = (answer: GscApiResponse, start: string) => (answer.trend[0]?.date ?? '9999') > start && Date.now() - Date.parse(start) > KEPT_DAYS * 86_400_000;
+export const isEmptyPeriod = (answer: GscApiResponse) => !answer.trend.length && !answer.totals.impressions;
+/** Zeros or a part of the days would make every change wrong, so such a period is not compared with. */
+export const comparablePeriod = (answer: GscApiResponse, start: string): GscApiResponse => (isEmptyPeriod(answer) || beginsLate(answer, start) ? { ...answer, unavailable: true, trend: [], queries: [], pages: [] } : answer);
+const earlier = (previous: GscApiResponse, figures: number[]): (number | null)[] => figures.map(value => (previous.unavailable ? null : value));
+/** Said in the details and in files when the selected period itself starts before the first day Google still has. */
+export const firstDayNote = (answer: GscApiResponse, start: string) => (beginsLate(answer, start) && answer.trend.length ? [`Search Console has figures for this period from ${formatRange({ start: answer.trend[0].date, end: answer.trend[0].date })} on.`] : []);
+const tableNote = (...parts: (string | false)[]) => parts.filter(Boolean).join(' ') || undefined;
+/** Which devices and countries the clicks come from. */
+function breakdownInsight(current: GscApiResponse, devices: { name: string; values: number[] }[], countries: { name: string; values: number[] }[]) {
+  const share = (row: { name: string; values: number[] } | undefined) => (row && current.totals.clicks ? `${row.name} (${Math.round(row.values[0] / current.totals.clicks * 100)}%)` : ''); const leaders = [share(devices[0]), share(countries[0])].filter(Boolean);
+  return leaders.length ? [{ title: 'Devices and countries', text: `Most clicks come from ${leaders.join(' and ')}.` }] : [];
+}
 
 /** Readable names (countries by name, devices in title case), most clicks first. */
 function breakdownRows(rows: GscApiRow[] | undefined, key: 'country' | 'device') {
@@ -21,34 +53,35 @@ function breakdownRows(rows: GscApiRow[] | undefined, key: 'country' | 'device')
 
 export function buildTrafficReport(current: GscApiResponse, previous: GscApiResponse, filters: Filters, start: string, previousLabel = 'the previous period'): Report {
   const clicks = gscMetric('organic-clicks', 'Organic Search Clicks', 'count', false, 'Google Search Console clicks from organic web search; not sessions or users.');
+  const impressions = searchMetrics[1];
   const clickShare = gscMetric('click-share', 'Click Contribution', 'percent', false, 'Page clicks as a percentage of total organic search clicks in the selected period.');
   const clickChange = gscMetric('click-change', 'Click Change', 'count', false, 'Current page clicks minus the comparable previous-period page clicks.');
-  const pageRows = (current.pages ?? []).map(row => ({ name: String(row.page ?? 'Unknown page'), url: String(row.page ?? ''), values: [row.clicks, current.totals.clicks ? row.clicks / current.totals.clicks * 100 : 0] }));
+  const pageRows = (current.pages ?? []).map(row => ({ name: String(row.page ?? 'Unknown page'), url: String(row.page ?? ''), values: [row.clicks, current.totals.clicks ? row.clicks / current.totals.clicks * 100 : 0, row.impressions] }));
   const previousByPage = new Map((previous.pages ?? []).map(row => [row.page, row]));
   const movementRows = (current.pages ?? []).map(row => ({ name: String(row.page ?? 'Unknown page'), url: String(row.page ?? ''), delta: row.clicks - (previousByPage.get(row.page)?.clicks ?? 0), values: [row.clicks, row.clicks - (previousByPage.get(row.page)?.clicks ?? 0)] }));
   const movementMetrics = [clicks, clickChange];
-  const gained = movementRows.filter(row => row.delta > 0).sort((a, b) => b.delta - a.delta).slice(0, 20).map(({ delta: _delta, ...row }) => row);
-  const lost = movementRows.filter(row => row.delta < 0).sort((a, b) => a.delta - b.delta).slice(0, 20).map(({ delta: _delta, ...row }) => row);
+  const gained = movementRows.filter(row => !previous.unavailable && row.delta > 0).sort((a, b) => b.delta - a.delta).slice(0, 20).map(({ delta: _delta, ...row }) => row);
+  const lost = movementRows.filter(row => !previous.unavailable && row.delta < 0).sort((a, b) => a.delta - b.delta).slice(0, 20).map(({ delta: _delta, ...row }) => row);
   const breakdownMetrics = [gscMetric('breakdown-clicks', 'Clicks'), gscMetric('breakdown-impressions', 'Impressions'), gscMetric('breakdown-ctr', 'CTR', 'percent'), gscMetric('breakdown-position', 'Average Position', 'rank', true)];
   const pageCount = pageRows.length;
   const deviceRows = breakdownRows(current.devices, 'device');
   const countryRows = breakdownRows(current.countries, 'country');
   return {
-    kind: 'Traffic', metrics: [clicks], totals: [current.totals.clicks], previous: [previous.totals.clicks],
-    now: current.trend.map(row => ({ date: row.date, values: [row.clicks] })), before: previous.trend.map(row => ({ date: row.date, values: [row.clicks] })),
-    rows: pageRows, tableMetrics: [clicks, clickShare], supplementalTables: [
+    kind: 'Traffic', metrics: [clicks, impressions], totals: [current.totals.clicks, current.totals.impressions], previous: earlier(previous, [previous.totals.clicks, previous.totals.impressions]),
+    now: current.trend.map(row => ({ date: row.date, values: [row.clicks, row.impressions] })), before: previous.trend.map(row => ({ date: row.date, values: [row.clicks, row.impressions] })),
+    rows: pageRows, tableMetrics: [clicks, clickShare, impressions], supplementalTables: [
       gained.length ? { title: 'Pages gaining clicks', metrics: movementMetrics, rows: gained } : null,
       lost.length ? { title: 'Pages losing clicks', metrics: movementMetrics, rows: lost } : null,
       deviceRows.length ? { title: 'Organic clicks by device', metrics: breakdownMetrics, rows: deviceRows } : null,
       countryRows.length ? { title: 'Organic clicks by country', metrics: breakdownMetrics, rows: countryRows } : null,
     ].filter(Boolean) as Report['supplementalTables'],
     insights: [
-      { title: 'Organic search clicks', text: `${current.totals.clicks.toLocaleString()} clicks in the selected period, compared with ${previous.totals.clicks.toLocaleString()} in ${previousLabel}. GSC clicks are not sessions or users.` },
-      { title: 'Landing-page coverage', text: `${pageCount.toLocaleString()} ranking pages were returned. The table shows each page's click contribution to the selected period.` },
-      { title: 'Breakdowns', text: deviceRows.length || countryRows.length ? 'Device and country performance are shown from the same GSC response.' : 'Device and country breakdowns were not returned for this selection.' },
+      { title: 'Organic search clicks', text: `${current.totals.clicks.toLocaleString()} clicks in the selected period${previous.unavailable ? '' : `, compared with ${previous.totals.clicks.toLocaleString()} in ${previousLabel}`}. GSC clicks are not sessions or users.` },
+      { title: 'Landing pages', text: `${pageCount.toLocaleString()} pages appeared in search results. The table shows each page's share of the clicks in the selected period.` },
+      ...breakdownInsight(current, deviceRows, countryRows),
     ],
-    disclaimer: `Google Search Console · finalized data · clicks are not sessions or users${current.coverage?.truncated ? ' · some rows beyond the export limit are not included' : ''}`,
-    tableTitle: 'Top organic landing pages by clicks', timelineTitle: 'Organic Click Trend', distributionDescription: 'Page click contribution within the selected organic-search period.',
+    disclaimer: `Google Search Console Â· finalized data Â· clicks are not sessions or users`,
+    tableNote: tableNote(cut(current, 'pages') && showing(pageCount)), tableTitle: 'Top organic landing pages by clicks', timelineTitle: 'Organic Click Trend', distributionDescription: 'Page click contribution within the selected organic-search period.',
   };
 }
 
@@ -64,96 +97,136 @@ export function buildSearchMetricsReport(current: GscApiResponse, previous: GscA
   const deviceRows = breakdownRows(current.devices, 'device');
   const countryRows = breakdownRows(current.countries, 'country');
   return {
-    kind: 'Search Metrics', metrics: searchMetrics, totals: values(current.totals), previous: values(previous.totals),
+    kind: 'Search Metrics', metrics: searchMetrics, totals: values(current.totals), previous: earlier(previous, values(previous.totals)),
     now: current.trend.map(row => ({ date: row.date, values: values(row) })), before: previous.trend.map(row => ({ date: row.date, values: values(row) })),
     rows, tableMetrics: searchMetrics, insights: [
-      { title: 'Search visibility', text: `${current.totals.impressions.toLocaleString()} impressions and ${current.totals.clicks.toLocaleString()} clicks were returned for the selected period.` },
-      { title: 'CTR opportunities', text: opportunities.length ? `Queries with high impressions and below-average CTR (${(criteria.maxCtr * 100).toFixed(2)}%): ${opportunities.map(row => String(row.query ?? 'Unknown')).join(', ')}.` : 'No high-impression, low-CTR query opportunities were returned.' },
-      { title: 'Search appearance', text: deviceRows.length || countryRows.length ? 'Device and country breakdowns are available. Search appearance dimensions are not returned by the current GSC connector.' : 'Search appearance breakdowns are unavailable from the current GSC connector.' },
+      { title: 'Search visibility', text: `${current.totals.impressions.toLocaleString()} impressions and ${current.totals.clicks.toLocaleString()} clicks in the selected period.` },
+      { title: 'CTR opportunities', text: opportunities.length ? `Queries with high impressions and below-average CTR (${(criteria.maxCtr * 100).toFixed(2)}%): ${opportunities.map(row => String(row.query ?? 'Unknown')).join(', ')}.` : 'No query combines high impressions with a below-average CTR in this period.' },
+      ...breakdownInsight(current, deviceRows, countryRows),
     ],
     supplementalTables: [
+      current.pages?.length ? { title: 'Search performance by page', note: tableNote(cut(current, 'pages') && showing(current.pages.length)), metrics: breakdownMetrics, rows: current.pages.map(row => ({ name: String(row.page ?? 'Unknown page'), url: String(row.page ?? ''), values: [row.clicks, row.impressions, row.ctr * 100, row.position] })) } : null,
       deviceRows.length ? { title: 'Search performance by device', metrics: breakdownMetrics, rows: deviceRows } : null,
       countryRows.length ? { title: 'Search performance by country', metrics: breakdownMetrics, rows: countryRows } : null,
     ].filter(Boolean) as Report['supplementalTables'],
-    disclaimer: `Google Search Console · finalized data · keyword counts include observed searches only${current.coverage?.truncated ? ' · some rows beyond the export limit are not included' : ''}`,
-    tableTitle: 'Keyword-level search performance', timelineTitle: 'Search Visibility, CTR and Position Trend', distributionDescription: 'GSC search metrics by observed query; average position is weighted by impressions in the KPI summary.',
+    disclaimer: `Google Search Console Â· finalized data Â· keyword counts include observed searches only`,
+    tableNote: tableNote(cut(current, 'queries') && showing(rows.length), pageNote(current)), tableTitle: 'Keyword-level search performance', timelineTitle: 'Search Visibility, CTR and Position Trend', distributionDescription: 'GSC search metrics by observed query; average position is weighted by impressions in the KPI summary.',
   };
 }
-export function useLiveReport(filters:Filters, enabled:boolean, mode: 'keywords'|'traffic'|'search' = 'search') {
+/** Ranking keywords of the whole website, or of one part of it when the answer has a scope. */
+export function buildKeywordsReport(current: GscApiResponse, previous: GscApiResponse, filters: Filters, start: string, previousLabel?: string): Report {
+  const rows = current.queries ?? [];
+  const bands = [['Positions 1â€“3', 0, 3, '#17796a'], ['Positions 4â€“10', 3, 10, '#20cbb9'], ['Positions 11â€“20', 10, 20, '#8dd7b9'], ['Positions 21â€“50', 20, 50, '#e9b359'], ['Positions 51â€“100', 50, 100, '#d39a2c'], ['Positions above 100', 100, Number.POSITIVE_INFINITY, '#a0640b']].map(([name, min, max, color]) => ({ name: String(name), value: rows.filter(row => row.position > Number(min) && row.position <= Number(max)).length, color: String(color) })).filter(item => item.value > 0);
+  const top = (limit:number) => rows.filter(row => row.position > 0 && row.position <= limit).length;
+  const previousRows = previous.queries ?? [];
+  const previousTop = (limit:number) => previousRows.filter(row => row.position > 0 && row.position <= limit).length;
+  const positionOne = countExactPositionOne(rows);
+  const previousPositionOne = countExactPositionOne(previousRows);
+  const metrics = [gscMetric('gsc-position-1', 'Position 1', 'count', false, 'Exact average position of 1 in returned GSC query rows. Values such as 1.4 are excluded.'), gscMetric('gsc-top-3', 'Top 3'), gscMetric('gsc-top-10', 'Top 10'), gscMetric('gsc-top-20', 'Top 20'), gscMetric('gsc-top-50', 'Top 50'), gscMetric('gsc-top-100', 'Top 100')];
+  const totals = [positionOne, top(3), top(10), top(20), top(50), top(100)];
+  const previousTotals = [previousPositionOne, previousTop(3), previousTop(10), previousTop(20), previousTop(50), previousTop(100)];
+  const observed = new Set(rows.map(row => row.query));
+  const previousByQuery = new Map(previousRows.map(row => [row.query, row]));
+  const improved = rows.filter(row => { const before = previousByQuery.get(row.query); return before && row.position < before.position; }).length;
+  const declined = rows.filter(row => { const before = previousByQuery.get(row.query); return before && row.position > before.position; }).length;
+  const unchanged = rows.filter(row => { const before = previousByQuery.get(row.query); return before && row.position === before.position; }).length;
+  const newObserved = rows.filter(row => !previousByQuery.has(row.query)).length;
+  const noLongerObserved = previousRows.filter(row => !observed.has(row.query)).length;
+  const overlapping = rows.map(row => ({ current: row, before: previousByQuery.get(row.query) })).filter(item => item.before);
+  const positionDelta = overlapping.reduce((sum, item) => sum + ((item.before?.position ?? item.current.position) - item.current.position), 0);
+  const clicksDelta = overlapping.reduce((sum, item) => sum + item.current.clicks - (item.before?.clicks ?? 0), 0);
+  const impressionsDelta = overlapping.reduce((sum, item) => sum + item.current.impressions - (item.before?.impressions ?? 0), 0);
+  const tableMetrics = [gscMetric('gsc-position', 'Average Position', 'rank', true), gscMetric('gsc-clicks', 'Clicks'), gscMetric('gsc-impressions', 'Impressions'), gscMetric('gsc-ctr', 'CTR', 'percent')];
+  const urlsByQuery = new Map<string, string[]>();
+  // Pages with the most clicks first.
+  for (const row of [...(current.queryPages ?? [])].sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions)) {
+    if (!row.query || !row.page) continue;
+    const urls = urlsByQuery.get(row.query) ?? [];
+    if (!urls.includes(row.page)) urls.push(row.page);
+    urlsByQuery.set(row.query, urls);
+  }
+  const tableRows = rows.map(row => { const urls = urlsByQuery.get(String(row.query)) ?? []; return { name: String(row.query ?? 'Unknown query'), url: urls[0] ?? '', urls, values: [row.position, row.clicks, row.impressions, row.ctr * 100] }; });
+  const intervalRows = current.keywordTimeline?.intervals ?? [];
+  const timelineEntries = intervalRows.map(interval => ({ date: interval.start, values: [Number.NaN, interval.top3, interval.top10, interval.top20, interval.top50, interval.top100] }));
+  const partial = cut(current, 'queries') || cut(previous, 'queries'); const largest = Math.max(0, ...intervalRows.filter(interval => interval.coverage.truncated).map(interval => interval.coverage.rows)); const lastInterval = intervalRows.at(-1);
+  // Counts of a list that is not complete are minimums, so the details say what they are based on.
+  const notices = [
+    ...(partial ? [`Keyword counts are based on ${cut(current, 'queries') ? `the ${whole(rows.length)} available keywords` : 'the available keywords'}${cut(previous, 'queries') ? ` and, for the comparison, on ${whole(previousRows.length)}` : ''}, so they are minimums. Clicks, impressions, CTR and position of each keyword are exact.`] : []),
+    ...(largest ? [`Keyword counts over time are based on up to ${whole(largest)} available keywords per interval.`] : []),
+    ...(current.keywordTimeline?.truncated && lastInterval ? [`The chart over time covers the days up to ${formatRange({ start: lastInterval.end, end: lastInterval.end })}.`] : []),
+  ];
+  const timelineBands = intervalRows.map(interval => ({ date: interval.start, bands: [['Positions 1â€“3', interval.positionBuckets.positions1to3, '#17796a'], ['Positions 4â€“10', interval.positionBuckets.positions4to10, '#20cbb9'], ['Positions 11â€“20', interval.positionBuckets.positions11to20, '#8dd7b9'], ['Positions 21â€“50', interval.positionBuckets.positions21to50, '#e9b359'], ['Positions 51â€“100', interval.positionBuckets.positions51to100, '#d39a2c'], ['Positions above 100', interval.positionBuckets.above100, '#a0640b']].map(([name, value, color]) => ({ name: String(name), value: Number(value), color: String(color) })).filter(band => band.value > 0) }));
+  return {status:gscStatus(current,filters),kind:'Keywords',metrics,totals,previous:earlier(previous, previousTotals),previousLabel,now:timelineEntries.length ? timelineEntries : [{date:filters.end,values:totals}],before:timelineEntries.length || previous.unavailable ? [] : [{date:start,values:previousTotals}],rows:tableRows,keywordRows:tableRows,tableMetrics,bands,timelineBands,keywordChanges:previous.unavailable ? undefined : {categories:[{name:'Improved',value:improved,color:'#17796a'},{name:'Declined',value:-declined,color:'#c0403a'},{name:'Unchanged',value:unchanged,color:'#82958b'},{name:'Newly observed',value:newObserved,color:'#3366e8'},{name:'No longer observed',value:-noLongerObserved,color:'#a0640b'}],positionDelta,clicksDelta,impressionsDelta,limited:partial},insights:[{title:'Observed GSC ranking keywords',text:`${rows.length.toLocaleString()} distinct queries in the selected period. These are observed queries, not an absolute Google keyword count.`},...(timelineEntries.length ? [{title:'Rankings over time',text:`The chart has ${timelineEntries.length} ${filters.grain.toLowerCase()} interval${timelineEntries.length === 1 ? '' : 's'}. Counts are distinct observed queries within each interval.`}] : []),...(previous.unavailable ? [] : [{title:'Comparable period movement',text:`${improved} improved and ${declined} declined among overlapping observed queries; ${newObserved} were newly observed. Missing queries are not treated as lost rankings.`}])],disclaimer:`Google Search Console Â· finalized data Â· keyword counts include observed searches only`,notices,tableNote:tableNote(cut(current,'queries') && showing(rows.length),pageNote(current)),tableTitle:'Observed query performance',distributionTitle:'Observed ranking distribution',distributionDescription:'Mutually exclusive buckets based on unrounded GSC average position.'};
+}
+
+const SCOPE_NAME: Record<GscScopeId, string> = { cyber: 'Cyberglossary', 'cyber-category': 'Cyberglossary', primary: 'Primary', 'cyber-primary': 'Cyberglossary Primary', 'articles-primary': 'Articles Primary' };
+/** Adds what belongs to a part of the website: its totals, pages and categories, and how it was selected. */
+export function scopedReport(report: Report, current: GscApiResponse, previous: GscApiResponse): Report {
+  const scope = current.scope!; const section = scope.id.startsWith('cyber') ? 'Cyberglossary' : scope.id === 'articles-primary' ? 'Articles' : null; const name = [SCOPE_NAME[scope.id], scope.category?.name].filter(Boolean).join(' ');
+  const named = (current.queries ?? []).reduce((sum, row) => sum + row.clicks, 0); const share = current.totals.clicks ? Math.round(named / current.totals.clicks * 100) : 100; const performance = [gscMetric('breakdown-clicks', 'Clicks'), gscMetric('breakdown-impressions', 'Impressions'), gscMetric('breakdown-ctr', 'CTR', 'percent'), gscMetric('breakdown-position', 'Average Position', 'rank', true)];
+  const before = new Map((previous.scope?.categories ?? []).map(row => [row.id, row])); const tables: NonNullable<Report['supplementalTables']> = [];
+  if (scope.categories?.length) tables.push({ tab: 'Categories', title: 'Cyberglossary keywords by category', nameLabel: 'Category', note: tableNote(cut(current, 'queryPages') && `Keyword counts are based on the ${whole(current.queryPages?.length ?? 0)} available keyword and page pairs, so they are minimums. Clicks and impressions include every page.`), metrics: [gscMetric('category-keywords', 'Keywords'), gscMetric('category-top-10', 'Keywords in Top 10'), gscMetric('category-clicks', 'Clicks'), ...(previous.unavailable ? [] : [gscMetric('category-click-change', 'Click Change')]), gscMetric('category-impressions', 'Impressions')], rows: scope.categories.map(row => ({ name: row.name, url: '', values: [row.keywords, row.top10, row.clicks, ...(previous.unavailable ? [] : [row.clicks - (before.get(row.id)?.clicks ?? 0)]), row.impressions] })) });
+  if (current.pages?.length) tables.push({ tab: 'Pages', title: `${name} pages by clicks`, nameLabel: 'Page', showUrl: false, note: tableNote(cut(current, 'pages') && showing(current.pages.length)), metrics: performance, rows: current.pages.map(row => ({ name: String(row.page ?? 'Unknown page'), url: String(row.page ?? ''), values: [row.clicks, row.impressions, row.ctr * 100, row.position] })) });
+  const notices = [
+    ...(report.notices ?? []),
+    ...(section ? [`Keywords belong to ${section === 'Articles' ? 'Articles' : 'the Cyberglossary'} when they led to a page under /resources/${section.toLowerCase()}, in any language version. Search Console applied this filter, so positions are averages over these pages only.`] : []),
+    ...(section && !scope.approved ? ['Google lists more rare searches when a report covers one part of the website. Keyword counts here can therefore be higher than in Overall Keywords and must not be compared with them. Clicks and impressions are complete in both.'] : []),
+    ...(scope.approved ? [`Primary keywords are the ${whole(scope.approved.count)} keywords approved on ${scope.approved.approvedOn}. ${whole(current.queries?.length ?? 0)} of them were seen in this period.`] : []),
+    ...(scope.categories || scope.category ? ['Categories come from words in the page address. A page can belong to several, so category figures do not add up to the total.'] : []),
+    ...(!scope.approved && share < 100 ? [`Google does not name rare searches. The listed keywords bring ${share}% of the clicks; totals, pages and category clicks include all of them.`] : []),
+  ];
+  const [first, ...others] = report.insights;
+  return { ...report, subject: `${name} Keyword`, notices, ...(scope.topics ? { categories: scope.topics } : {}), supplementalTables: tables,
+    insights: [{ title: `${name} performance`, text: `${whole(current.totals.clicks)} clicks and ${whole(current.totals.impressions)} impressions in the selected period${previous.unavailable ? '' : `, compared with ${whole(previous.totals.clicks)} clicks and ${whole(previous.totals.impressions)} impressions in ${report.previousLabel ?? 'the previous period'}`}.` }, first, ...others] };
+}
+
+export function useLiveReport(filters:Filters, enabled:boolean, mode: 'keywords'|'traffic'|'search' = 'search', scope?: GscScopeId) {
+  const renew = useRef(false); const category = scope === 'cyber-category' ? filters.options?.category : undefined;
   const [report,setReport]=useState<Report|null>(null);
-  const [error,setError]=useState('');
+  const [problem,setProblem]=useState<Problem | null>(null);
+  const [missing,setMissing]=useState(false);
   const [loading,setLoading]=useState(false);
   const [revision,setRevision]=useState(0);
   const [loadedFilters,setLoadedFilters]=useState<Filters | null>(null);
   useEffect(()=>{
     const controller=new AbortController();
-    setError('');
+    setProblem(null);
     if(!enabled) {setLoading(false); return;}
-    setLoading(true);
+    setLoading(true); const fresh = renew.current; renew.current = false;
     async function load() {
       // Whole-month reports compare with complete calendar months; other ranges with the same number of days.
       const {start,end}=precedingRange({start:filters.start,end:filters.end});
       const previousLabel=businessPeriod({start,end});
-      async function query(start:string,end:string, includeTimeline = false) {
+      async function query(start:string,end:string, includeTimeline = false, period: 'selected' | 'before' = 'selected') {
         const params = new URLSearchParams({start,end});
+        if (scope) params.set('scope', scope); if (category) params.set('category', category); if (fresh) params.set('refresh', '1');
         if (includeTimeline && mode === 'keywords') { params.set('keywordTimeline', '1'); params.set('grain', filters.grain); }
-        return fetchJsonCached(`/api/gsc?${params}`, controller.signal, 'Search Console request failed') as Promise<{totals:GscPoint;trend:GscPoint[];queries:Array<{query?:string;clicks:number;impressions:number;ctr:number;position:number}>;pages:Array<{page?:string;clicks:number;impressions:number;ctr:number;position:number}>;queryPages?:Array<{query?:string;page?:string;clicks:number;impressions:number;ctr:number;position:number}>;fetchedAt:string;coverage?:{truncated:boolean};keywordTimeline?:{grain:string;truncated:boolean;intervals:Array<{start:string;end:string;observedKeywords:number;top3:number;top10:number;top20:number;top50:number;top100:number;positionBuckets:{positions1to3:number;positions4to10:number;positions11to20:number;positions21to50:number;positions51to100:number;above100:number};coverage:{rows:number;pages:number;truncated:boolean}}>}} >;
+        if (!includeTimeline && period === 'before') params.set('comparison', '1');
+        return fetchJsonCached(`/api/gsc?${params}`, controller.signal, 'Search Console request failed') as Promise<{totals:GscPoint;trend:GscPoint[];queries:Array<{query?:string;clicks:number;impressions:number;ctr:number;position:number}>;pages:Array<{page?:string;clicks:number;impressions:number;ctr:number;position:number}>;queryPages?:Array<{query?:string;page?:string;clicks:number;impressions:number;ctr:number;position:number}>;fetchedAt:string;coverage?:GscCoverage;keywordTimeline?:{grain:string;truncated:boolean;intervals:Array<{start:string;end:string;observedKeywords:number;top3:number;top10:number;top20:number;top50:number;top100:number;positionBuckets:{positions1to3:number;positions4to10:number;positions11to20:number;positions21to50:number;positions51to100:number;above100:number};coverage:{rows:number;pages:number;truncated:boolean}}>}} >;
       }
       try {
-        const [current,previous]=await Promise.all([query(filters.start,filters.end,mode === 'keywords'),query(start,end)]) as [GscApiResponse, GscApiResponse];
+        const [current,before]=await Promise.all([query(filters.start,filters.end,mode === 'keywords'),query(start,end,false,'before')]) as [GscApiResponse, GscApiResponse];
         if(controller.signal.aborted)return;
+        setMissing(isEmptyPeriod(current));
+        if (isEmptyPeriod(current)) { setReport(null); setLoadedFilters(filters); return; }
+        const previous = comparablePeriod(before, start); const daysNote = firstDayNote(current, filters.start);
+        const withNote = (report: Report): Report => (daysNote.length ? { ...report, notices: [...daysNote, ...(report.notices ?? [])] } : report);
         if (mode === 'keywords') {
-          const rows = current.queries ?? [];
-          const bands = [['Positions 1–3', 0, 3, '#17796a'], ['Positions 4–10', 3, 10, '#20cbb9'], ['Positions 11–20', 10, 20, '#8dd7b9'], ['Positions 21–50', 20, 50, '#e9b359'], ['Positions 51–100', 50, 100, '#d39a2c'], ['Positions above 100', 100, Number.POSITIVE_INFINITY, '#a0640b']].map(([name, min, max, color]) => ({ name: String(name), value: rows.filter(row => row.position > Number(min) && row.position <= Number(max)).length, color: String(color) })).filter(item => item.value > 0);
-          const top = (limit:number) => rows.filter(row => row.position > 0 && row.position <= limit).length;
-          const previousRows = previous.queries ?? [];
-          const previousTop = (limit:number) => previousRows.filter(row => row.position > 0 && row.position <= limit).length;
-          const positionOne = countExactPositionOne(rows);
-          const previousPositionOne = countExactPositionOne(previousRows);
-          const metrics = [gscMetric('gsc-position-1', 'Position 1', 'count', false, 'Exact average position of 1 in returned GSC query rows. Values such as 1.4 are excluded.'), gscMetric('gsc-top-3', 'Top 3'), gscMetric('gsc-top-10', 'Top 10'), gscMetric('gsc-top-20', 'Top 20'), gscMetric('gsc-top-50', 'Top 50'), gscMetric('gsc-top-100', 'Top 100')];
-          const totals = [positionOne, top(3), top(10), top(20), top(50), top(100)];
-          const previousTotals = [previousPositionOne, previousTop(3), previousTop(10), previousTop(20), previousTop(50), previousTop(100)];
-          const previousByQuery = new Map(previousRows.map(row => [row.query, row]));
-          const improved = rows.filter(row => { const before = previousByQuery.get(row.query); return before && row.position < before.position; }).length;
-          const declined = rows.filter(row => { const before = previousByQuery.get(row.query); return before && row.position > before.position; }).length;
-          const unchanged = rows.filter(row => { const before = previousByQuery.get(row.query); return before && row.position === before.position; }).length;
-          const newObserved = rows.filter(row => !previousByQuery.has(row.query)).length;
-          const noLongerObserved = previousRows.filter(row => !rows.some(currentRow => currentRow.query === row.query)).length;
-          const overlapping = rows.map(row => ({ current: row, before: previousByQuery.get(row.query) })).filter(item => item.before);
-          const positionDelta = overlapping.reduce((sum, item) => sum + ((item.before?.position ?? item.current.position) - item.current.position), 0);
-          const clicksDelta = overlapping.reduce((sum, item) => sum + item.current.clicks - (item.before?.clicks ?? 0), 0);
-          const impressionsDelta = overlapping.reduce((sum, item) => sum + item.current.impressions - (item.before?.impressions ?? 0), 0);
-          const tableMetrics = [gscMetric('gsc-position', 'Average Position', 'rank', true), gscMetric('gsc-clicks', 'Clicks'), gscMetric('gsc-impressions', 'Impressions'), gscMetric('gsc-ctr', 'CTR', 'percent')];
-          const urlsByQuery = new Map<string, string[]>();
-          // Pages with the most clicks first.
-          for (const row of [...(current.queryPages ?? [])].sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions)) {
-            if (!row.query || !row.page) continue;
-            const urls = urlsByQuery.get(row.query) ?? [];
-            if (!urls.includes(row.page)) urls.push(row.page);
-            urlsByQuery.set(row.query, urls);
-          }
-          const tableRows = rows.map(row => { const urls = urlsByQuery.get(String(row.query)) ?? []; return { name: String(row.query ?? 'Unknown query'), url: urls[0] ?? '', urls, values: [row.position, row.clicks, row.impressions, row.ctr * 100] }; });
-          const intervalRows = current.keywordTimeline?.intervals ?? [];
-          const timelineEntries = intervalRows.map(interval => ({ date: interval.start, values: [Number.NaN, interval.top3, interval.top10, interval.top20, interval.top50, interval.top100] }));
-          const timelineCoverage = current.keywordTimeline?.truncated || intervalRows.some(interval => interval.coverage.truncated);
-          const timelineBands = intervalRows.map(interval => ({ date: interval.start, bands: [['Positions 1–3', interval.positionBuckets.positions1to3, '#17796a'], ['Positions 4–10', interval.positionBuckets.positions4to10, '#20cbb9'], ['Positions 11–20', interval.positionBuckets.positions11to20, '#8dd7b9'], ['Positions 21–50', interval.positionBuckets.positions21to50, '#e9b359'], ['Positions 51–100', interval.positionBuckets.positions51to100, '#d39a2c'], ['Positions above 100', interval.positionBuckets.above100, '#a0640b']].map(([name, value, color]) => ({ name: String(name), value: Number(value), color: String(color) })).filter(band => band.value > 0) }));
-          setReport({kind:'Keywords',metrics,totals,previous:previousTotals,previousLabel,now:timelineEntries.length ? timelineEntries : [{date:filters.end,values:totals}],before:timelineEntries.length ? [] : [{date:start,values:previousTotals}],rows:tableRows,keywordRows:tableRows,tableMetrics,bands,timelineBands,keywordChanges:{categories:[{name:'Improved',value:improved,color:'#17796a'},{name:'Declined',value:-declined,color:'#c0403a'},{name:'Unchanged',value:unchanged,color:'#82958b'},{name:'Newly observed',value:newObserved,color:'#3366e8'},{name:'No longer observed',value:-noLongerObserved,color:'#a0640b'}],positionDelta,clicksDelta,impressionsDelta,limited:Boolean(current.coverage?.truncated || previous.coverage?.truncated)},insights:[{title:'Observed GSC ranking keywords',text:`${rows.length.toLocaleString()} distinct queries returned for the selected period. These are observed queries, not an absolute Google keyword count.`},{title:'Ranking timeline coverage',text:timelineEntries.length ? `${timelineEntries.length} ${filters.grain.toLowerCase()} interval${timelineEntries.length === 1 ? '' : 's'} retrieved${timelineCoverage ? ' with a coverage cap' : ''}. Counts are distinct observed queries within each interval.` : 'A ranking timeline was not returned for this selection.'},{title:'Comparable period movement',text:`${improved} improved and ${declined} declined among overlapping observed queries; ${newObserved} were newly observed. Missing queries are not treated as lost rankings.`}],disclaimer:`Google Search Console · finalized data · keyword counts include observed searches only${current.coverage?.truncated || timelineCoverage ? ' · some rows beyond the export limit are not included' : ''}`,tableTitle:'Observed query performance',distributionTitle:'Observed ranking distribution',distributionDescription:'Mutually exclusive buckets based on unrounded GSC average position.'});
+          const base = buildKeywordsReport(current, previous, filters, start, previousLabel);
+          setReport(withNote(current.scope ? scopedReport(base, current, previous) : base));
           setLoadedFilters(filters);
         } else {
-          setReport({ ...(mode === 'traffic' ? buildTrafficReport(current, previous, filters, start, previousLabel) : buildSearchMetricsReport(current, previous, filters, start)), previousLabel });
-          setLoadedFilters(filters);
-          return;
-          const pageRows = (current.pages ?? []).map(row => ({ name: String(row.page ?? 'Unknown page'), url: String(row.page ?? ''), values: [row.clicks, row.impressions, row.ctr * 100, row.position] }));
-          setReport({kind:'Search Metrics',metrics:searchMetrics,totals:values(current.totals),previous:values(previous.totals),now:current.trend.map(r=>({date:r.date,values:values(r)})),before:previous.trend.map(r=>({date:r.date,values:values(r)})),rows:pageRows,tableMetrics:searchMetrics,insights:[{title:'Selected reporting period',text:`${current.totals.clicks.toLocaleString()} clicks and ${current.totals.impressions.toLocaleString()} impressions. Last fetched: ${current.fetchedAt}`}],disclaimer:'Google Search Console · finalized data · clicks are not sessions or users',tableTitle:'Observed landing-page performance'});
+          setReport(withNote({ ...(mode === 'traffic' ? buildTrafficReport(current, previous, filters, start, previousLabel) : buildSearchMetricsReport(current, previous, filters, start)), previousLabel, status: gscStatus(current, filters) }));
           setLoadedFilters(filters);
         }
-      }catch(e){if(!controller.signal.aborted)setError(e instanceof Error?e.message:'Unable to load report');}
+      }catch(e){if(!controller.signal.aborted)setProblem(toProblem(e,'Search Console did not answer. Please try again in a moment.'));}
       finally{if(!controller.signal.aborted)setLoading(false);}
     }
     void load();
     return ()=>controller.abort();
-  },[filters.start,filters.end,filters.grain,filters,enabled,revision,mode]);
-  return {report,error,loading,loadedFilters,refresh:()=>{ invalidateCachedJson('/api/gsc?'); setRevision(v=>v+1); }};
+  },[filters.start,filters.end,filters.grain,filters,enabled,revision,mode,scope,category]);
+  /** `fresh` asks Search Console again; otherwise the copy kept by the server is used while there is one. */
+  return {report,problem,missing,loading,loadedFilters,refresh:(fresh = false)=>{ invalidateCachedJson('/api/gsc?'); renew.current = fresh; setRevision(v=>v+1); }};
 }
 
 const semrushMetric = (id: string, label: string, color: string, lower = false, unit: 'count'|'percent'|'rank' = 'count', description?: string) => ({ ...searchMetrics[0], id, label, color, tint: '#f4f0ff', lower, unit, description });
@@ -168,7 +241,7 @@ function semrushContentCategory(url: string): 'Cyberglossary' | 'Articles' | und
   if (path.includes('/resources/articles/')) return 'Articles';
   return undefined;
 }
-export type SemrushLiveStatus = { enabled: boolean; authorized: boolean; ledgerStatus: 'stopped' | 'enabled'; confirmedConsumedUnits: number; authorizedAdditionalUnits: number; lastRetrievedAt: string | null; plan?: { estimatedMaxUnits: number; requests: Array<{ report: string; estimatedMaxUnits: number; limit: number }> } };
+export type SemrushLiveStatus = SemrushRefreshStatus;
 type SemrushSnapshotResponse = {
   message?: string;
   periods: Array<{
@@ -176,7 +249,7 @@ type SemrushSnapshotResponse = {
     period: string | null;
     reportingPeriod: string | null;
     coverage: 'complete' | 'limited';
-    retrievedAt: string;
+    retrievedAt: string; oldestRetrievedAt?: string;
     data?: Record<string, unknown>[];
     datasets?: Array<{
       report: string;
@@ -188,18 +261,32 @@ type SemrushSnapshotResponse = {
   }>;
   live?: SemrushLiveStatus;
 };
-export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keywords' | 'traffic' = 'keywords') {
+/** A value the snapshot does not contain is not zero. */
+const figure = (row: Record<string, unknown>, ...names: string[]) => { const raw = names.map(name => row[name]).find(value => value !== undefined && value !== null && value !== ''); return raw === undefined ? Number.NaN : Number(raw); };
+const monthName = (value: string) => new Date(`${value}-01T00:00:00Z`).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+/** Snapshots are saved copies. Only a snapshot retrieved by a confirmed request in this view counts as live. */
+export function semrushStatus(source: Pick<SemrushSnapshotResponse['periods'][number], 'snapshotType' | 'reportingPeriod' | 'retrievedAt' | 'oldestRetrievedAt'>[], liveAt: string | null): DataStatus {
+  const dates = source.flatMap(item => [item.retrievedAt, item.oldestRetrievedAt ?? item.retrievedAt]).sort(); const latest = source.at(-1)!.snapshotType === 'current';
+  const months = source.map(item => item.reportingPeriod).filter((value): value is string => Boolean(value)).map(monthName);
+  return {
+    source: 'Semrush', origin: liveAt && liveAt === dates.at(-1) ? 'live' : 'stored', retrievedAt: dates.at(-1) ?? null, ...(dates[0] !== dates.at(-1) ? { oldestRetrievedAt: dates[0] } : {}),
+    reportingDate: latest ? 'Latest available data' : months.length > 1 ? `${months[0]} to ${months.at(-1)}` : months[0] ?? 'Not recorded',
+  };
+}
+export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keywords' | 'traffic' | 'search' = 'keywords') {
   const [report, setReport] = useState<Report|null>(null);
-  const [error, setError] = useState('');
+  const [problem, setProblem] = useState<Problem | null>(null);
+  const [missing, setMissing] = useState(false);
+  const [liveAt, setLiveAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
   const [live, setLive] = useState<SemrushLiveStatus | null>(null);
   const [loadedFilters, setLoadedFilters] = useState<Filters | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    if (!enabled) { setError(''); setLoading(false); return () => controller.abort(); }
-    setLoading(true); setError('');
-    fetchJsonCached<SemrushSnapshotResponse>('/api/semrush/snapshot?data=1', controller.signal, 'Semrush snapshot request failed').then(body => {
+    if (!enabled) { setProblem(null); setLoading(false); return () => controller.abort(); }
+    setLoading(true); setProblem(null); setMissing(false);
+    fetchJsonCached<SemrushSnapshotResponse>('/api/semrush/snapshot?data=1', controller.signal, 'The Semrush data could not be loaded. Please try again in a moment.').then(body => {
       if (controller.signal.aborted) return;
       setLive(body.live ?? null);
       const current = body.periods.find(item => item.snapshotType === 'current' && item.data?.length);
@@ -207,9 +294,17 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
       const source = filters.semrushSnapshot === 'current'
         ? (current ? [current] : [])
         : available;
-      if (!source.length) throw new Error(body.message ?? 'Semrush report data is unavailable for the selected period. Google Search Console reporting remains available.');
-      const keywordRows = mode === 'keywords' ? source.flatMap(item => (item.data ?? []).slice(1).filter(row => typeof row.keyword === 'string' && row.keyword.trim())) : [];
-      const keys = mode === 'traffic' ? [
+      // Another month is not shown in place of the selected one.
+      if (!source.length) { if (body.message || !body.periods.length) throw new ReportRequestError(body.message ?? 'No Semrush data is available yet.', 503); setReport(null); setMissing(true); return; }
+      const keywordsOf = (item: SemrushSnapshotResponse['periods'][number]) => (item.data ?? []).slice(1).filter(row => typeof row.keyword === 'string' && row.keyword.trim());
+      // The newest month that has a list supplies it, as the key metrics are for the newest month too. Lists of several months would repeat keywords.
+      const newest = [...source].reverse(); const listed = mode !== 'traffic' ? newest.find(item => keywordsOf(item).length) : undefined; const keywordRows = listed ? keywordsOf(listed) : [];
+      const keys = mode === 'search' ? [
+        ['organic_keywords', semrushMetric('organic-keywords', 'Organic Keywords', '#17796a')],
+        ['organic_traffic', semrushMetric('organic-traffic', 'Estimated Organic Traffic', '#078887')],
+        ['organic_cost', semrushMetric('organic-traffic-cost', 'Organic Traffic Cost', '#a0640b')],
+        ['rank', semrushMetric('semrush-rank', 'Semrush Rank', '#7953bd', true)],
+      ] as const : mode === 'traffic' ? [
         ['organic_traffic', semrushMetric('organic-traffic', 'Estimated Organic Traffic', '#078887')],
         ['organic_cost', semrushMetric('organic-traffic-cost', 'Organic Traffic Cost', '#a0640b')],
         ['organic_keywords', semrushMetric('organic-keywords', 'Ranking Keywords', '#17796a')],
@@ -224,32 +319,34 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
         const value = semrushValue(item.data?.[0], key);
         return Number.isFinite(value);
       }));
-      if (!supported.length) throw new Error('Imported Semrush files contain no supported numeric metrics.');
-      const positionOneSample = mode === 'keywords' ? semrushPositionOne(keywordRows.map(row => ({ position: row.position === null || row.position === '' ? undefined : Number(row.position) }))) : null;
+      if (!supported.length) throw new ReportRequestError('No Semrush data is available for this selection.', 503);
+      const positionOneOf = (item: SemrushSnapshotResponse['periods'][number]) => semrushPositionOne(keywordsOf(item).map(row => ({ position: row.position === null || row.position === '' ? undefined : Number(row.position) })));
+      const positionOneSample = mode === 'keywords' ? positionOneOf(source.at(-1)!) : null;
       const isCurrentOnly = source.length === 1 && source[0].snapshotType === 'current';
       const entries = source.map(item => {
         const rawDate = String(item.data?.[0]?.date ?? '');
         const sourceDate = /^\d{8}$/.test(rawDate) ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}` : null;
-        return { date: sourceDate ?? (item.snapshotType === 'current' ? 'latest' : `${item.reportingPeriod}-01`), values: [ ...(mode === 'keywords' ? [positionOneSample ?? Number.NaN] : []), ...supported.map(([key]) => semrushValue(item.data?.[0], key) || 0) ] };
+        return { date: sourceDate ?? (item.snapshotType === 'current' ? 'latest' : `${item.reportingPeriod}-01`), values: [ ...(mode === 'keywords' ? [positionOneOf(item) ?? Number.NaN] : []), ...supported.map(([key]) => semrushValue(item.data?.[0], key)) ] };
       });
       const isCurrent = isCurrentOnly;
       const latest = entries.at(-1)?.values ?? [];
-      const coverage = source.some(item => item.coverage === 'complete') ? 'complete keyword-position export' : 'limited aggregate/trend export';
-      const positionOneMetric = semrushMetric('semrush-position-1', positionOneSample === null ? 'Position 1' : 'Position 1 (sample)', '#e52b25', false, 'count', positionOneSample === null ? 'Unavailable: domain_rank provides only the combined Positions 1–3 bucket.' : 'Exact position 1 count from the limited retrieved keyword sample; not a domain-wide count.');
+      const positionOneMetric = semrushMetric('semrush-position-1', positionOneSample === null ? 'Position 1' : 'Position 1 (listed keywords)', '#e52b25', false, 'count', positionOneSample === null ? 'Semrush gives positions 1 to 3 together for the whole website.' : 'Keywords in position 1 among those in the Keywords table, not of the whole website.');
       const metrics = mode === 'keywords' ? [positionOneMetric, ...supported.map(([, metric]) => metric)] : supported.map(([, metric]) => metric);
-      const bands = ([['Positions 1–3', ['1_3'], '#17796a'], ['Positions 4–10', ['4_10'], '#20cbb9'], ['Positions 11–20', ['11_20'], '#8dd7b9'], ['Positions 21–50', ['21_30', '31_40', '41_50'], '#e9b359'], ['Positions 51–100', ['51_60', '61_70', '71_80', '81_90', '91_100'], '#a0640b']] as [string, string[], string][])
+      const bands = ([['Positions 1â€“3', ['1_3'], '#17796a'], ['Positions 4â€“10', ['4_10'], '#20cbb9'], ['Positions 11â€“20', ['11_20'], '#8dd7b9'], ['Positions 21â€“50', ['21_30', '31_40', '41_50'], '#e9b359'], ['Positions 51â€“100', ['51_60', '61_70', '71_80', '81_90', '91_100'], '#a0640b']] as [string, string[], string][])
         .map(([name, ranges, color]) => ({ name, color, value: ranges.reduce((sum, range) => sum + Number(source.at(-1)?.data?.[0]?.[`positions_${range}`] ?? 0), 0) }))
         .filter(item => item.value > 0);
-      const updatedAt = current?.retrievedAt ? new Date(current.retrievedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : source.at(-1)?.retrievedAt ? new Date(source.at(-1)!.retrievedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : 'unknown date';
-      const coverageDataset = source.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'resource_organic_unique');
-      const subdomainDataset = source.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'domain_organic_subdomains');
-      const competitorDataset = source.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'domain_organic_organic');
+      // A list that Semrush did not mark as complete: the table says how many records it shows.
+      const listNote = (coverage: string | undefined, rows: number, month?: string | null) => tableNote(coverage !== 'complete' && showing(rows), source.length > 1 && Boolean(month) && `Figures for ${monthName(month!)}.`);
+      const coverageDataset = newest.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'resource_organic_unique');
+      const subdomainDataset = newest.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'domain_organic_subdomains');
+      const competitorDataset = newest.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'domain_organic_organic');
       // Only columns the snapshot contains: a missing value is not zero.
       const keywordColumns = ([
         [['position'], semrushMetric('keyword-position', 'Position', '#7953bd', true)],
         [['search_volume', 'volume'], semrushMetric('keyword-volume', 'Search Volume', '#a0640b')],
         [['traffic'], semrushMetric('keyword-traffic', 'Estimated Traffic', '#17796a', false, 'count', 'Estimated monthly visits from this keyword.')],
         [['cpc'], semrushMetric('keyword-cpc', 'CPC', '#078887', false, 'rank')],
+        [['traffic_share'], semrushMetric('keyword-traffic-share', 'Traffic Share', '#17796a', false, 'percent', 'Share of the estimated organic traffic of the whole domain.')],
         [['traffic_cost'], semrushMetric('keyword-traffic-cost', 'Traffic Cost', '#d39a2c')],
         [['competition'], semrushMetric('keyword-competition', 'Competition', '#64748b', false, 'rank')],
         [['number_of_results', 'results'], semrushMetric('keyword-results', 'Number of Results', '#7953bd')],
@@ -258,46 +355,42 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
       const trafficTableMetrics = coverageDataset?.rows.length ? [semrushMetric('page-keywords', 'Ranking Keywords', '#17796a'), semrushMetric('page-traffic', 'Estimated Traffic', '#078887'), semrushMetric('page-traffic-share', 'Traffic Share', '#a0640b', false, 'percent')] : undefined;
       const subdomainMetrics = subdomainDataset?.rows.length ? [semrushMetric('subdomain-keywords', 'Ranking Keywords', '#17796a'), semrushMetric('subdomain-traffic', 'Estimated Traffic', '#078887'), semrushMetric('subdomain-share', 'Traffic Share', '#a0640b', false, 'percent')] : undefined;
       const competitorMetrics = competitorDataset?.rows.length ? [semrushMetric('common-keywords', 'Common Keywords', '#17796a'), semrushMetric('competitor-keywords', 'Organic Keywords', '#7953bd'), semrushMetric('competitor-traffic', 'Estimated Traffic', '#078887')] : undefined;
-      const tableRows = mode === 'keywords' && keywordRows.length
+      const tableRows = mode !== 'traffic' && keywordRows.length
         ? keywordRows.map(row => {
           const url = String(row.url ?? '');
           return { name: String(row.keyword), url, category: semrushContentCategory(url), values: keywordColumns.map(column => column.value(row)) };
         })
         : mode === 'traffic' && coverageDataset?.rows.length
-          ? coverageDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown page'), url: String(row.url ?? ''), values: [Number(row.keywords_count ?? row.number_of_keywords ?? 0), Number(row.traffic ?? row.organic_traffic ?? 0), Number(row.traffic_share ?? 0)] }))
-          : entries.map(entry => ({ name: isCurrent ? 'Latest snapshot' : entry.date.slice(0, 7), url: 'Stored Semrush snapshot', values: entry.values }));
-      const supplementalTables = mode === 'traffic' ? [
-        coverageDataset?.rows.length && trafficTableMetrics ? { title: 'Top organic landing pages', metrics: trafficTableMetrics, rows: coverageDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown page'), url: String(row.url ?? ''), values: [Number(row.keywords_count ?? row.number_of_keywords ?? 0), Number(row.traffic ?? row.organic_traffic ?? 0), Number(row.traffic_share ?? 0)] })) } : null,
-        subdomainDataset?.rows.length && subdomainMetrics ? { title: 'Top organic subdomains', metrics: subdomainMetrics, rows: subdomainDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown subdomain'), url: String(row.url ?? ''), values: [Number(row.keywords_count ?? row.number_of_keywords ?? 0), Number(row.traffic ?? row.organic_traffic ?? 0), Number(row.traffic_share ?? 0)] })) } : null,
-        competitorDataset?.rows.length && competitorMetrics ? { title: 'Organic competitors', metrics: competitorMetrics, rows: competitorDataset.rows.map(row => ({ name: String(row.domain ?? 'Unknown domain'), url: String(row.domain ?? ''), values: [Number(row.common_keywords ?? 0), Number(row.organic_keywords ?? 0), Number(row.organic_traffic ?? 0)] })) } : null,
-      ].filter(Boolean) as Array<{ title: string; rows: { name: string; url: string; values: number[] }[]; metrics: typeof metrics }> : undefined;
+          ? coverageDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown page'), url: String(row.url ?? ''), values: [figure(row, 'keywords_count', 'number_of_keywords'), figure(row, 'traffic', 'organic_traffic'), figure(row, 'traffic_share')] }))
+          : entries.map(entry => ({ name: isCurrent ? 'Latest' : entry.date.slice(0, 7), url: '', values: entry.values }));
+      const supplementalTables = mode !== 'keywords' ? [
+        coverageDataset?.rows.length && trafficTableMetrics ? { title: 'Top organic landing pages', note: listNote(coverageDataset.coverage, coverageDataset.rows.length, coverageDataset.reportingPeriod), metrics: trafficTableMetrics, rows: coverageDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown page'), url: String(row.url ?? ''), values: [figure(row, 'keywords_count', 'number_of_keywords'), figure(row, 'traffic', 'organic_traffic'), figure(row, 'traffic_share')] })) } : null,
+        subdomainDataset?.rows.length && subdomainMetrics ? { title: 'Top organic subdomains', note: listNote(subdomainDataset.coverage, subdomainDataset.rows.length, subdomainDataset.reportingPeriod), metrics: subdomainMetrics, rows: subdomainDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown subdomain'), url: String(row.url ?? ''), values: [figure(row, 'keywords_count', 'number_of_keywords'), figure(row, 'traffic', 'organic_traffic'), figure(row, 'traffic_share')] })) } : null,
+        competitorDataset?.rows.length && competitorMetrics ? { title: 'Organic competitors', note: listNote(competitorDataset.coverage, competitorDataset.rows.length, competitorDataset.reportingPeriod), metrics: competitorMetrics, rows: competitorDataset.rows.map(row => ({ name: String(row.domain ?? 'Unknown domain'), url: String(row.domain ?? ''), values: [figure(row, 'common_keywords'), figure(row, 'organic_keywords'), figure(row, 'organic_traffic')] })) } : null,
+      ].filter(Boolean) as Array<{ title: string; note?: string; rows: { name: string; url: string; values: number[] }[]; metrics: typeof metrics }> : undefined;
+      const newestRow = source.at(-1)!.data?.[0]; const ranked = Number(newestRow?.distribution_total); const estimated = semrushValue(newestRow, 'organic_keywords'); const visits = semrushValue(newestRow, 'organic_traffic');
+      const estimates = [Number.isFinite(visits) && `${whole(visits)} organic visits`, Number.isFinite(estimated) && `${whole(estimated)} ranking keywords`].filter(Boolean).join(' and ');
       setReport({
-        kind: mode === 'traffic' ? 'Traffic' : 'Keywords', metrics, totals: latest, previous: mode === 'keywords' ? [null, ...supported.map(() => null)] : supported.map(() => null), now: entries, before: [],
+        status: semrushStatus(source, liveAt), ...(mode === 'search' ? { subject: 'Search Visibility' } : {}),
+        kind: mode === 'keywords' ? 'Keywords' : 'Traffic', metrics, totals: latest, previous: mode === 'keywords' ? [null, ...supported.map(() => null)] : supported.map(() => null), now: entries, before: [],
         rows: tableRows,
         keywordRows: mode === 'keywords' && keywordRows.length ? tableRows : undefined,
         supplementalTables,
         tableMetrics: mode === 'traffic' ? trafficTableMetrics : keywordTableMetrics,
-        bands: bands.length ? bands : undefined,
-        insights: [{ title: isCurrent ? 'Latest Semrush snapshot' : 'Stored Semrush snapshot', text: `${coverage} · ${isCurrent ? 'Reporting period not supplied' : source.map(item => item.period).join(', ')}` }],
-        disclaimer: `Semrush · Retrieved ${updatedAt} · ${isCurrent ? 'Latest Snapshot · reporting period not supplied' : 'Historical snapshot'} · ${coverage}`,
-        tableTitle: mode === 'traffic' && coverageDataset?.rows.length ? 'Top organic landing pages' : keywordRows.length ? 'Sample organic keyword positions' : 'Stored Semrush metrics',
-        timelineTitle: isCurrentOnly ? 'Latest Semrush Snapshot' : 'Semrush Historical Trend',
-        distributionDescription: bands.length ? 'Ranking distribution supplied by the Semrush export; it is not exhaustive.' : 'Ranking distribution unavailable in this export.'
+        bands: bands.length ? bands : undefined, ...(bands.length ? { bandNote: ranked > 0 && ranked < estimated ? `Keywords by position. Semrush gives a position for ${whole(ranked)} of ${whole(estimated)} keywords.` : 'Keywords by position.' } : {}),
+        tableNote: mode === 'traffic' ? (coverageDataset ? listNote(coverageDataset.coverage, coverageDataset.rows.length, coverageDataset.reportingPeriod) : undefined) : listed ? listNote(listed.coverage, keywordRows.length, listed.reportingPeriod) : undefined,
+        notices: ['Semrush figures are third-party estimates for organic search. They are not measured clicks or sessions.', ...(source.some(item => item.coverage !== 'complete') ? ['The key metrics cover the whole website. The tables show the available records, not every keyword or page.'] : [])],
+        insights: estimates ? [{ title: 'Semrush estimate', text: `Semrush estimates ${estimates}${isCurrent ? '' : ` for ${monthName(source.at(-1)!.reportingPeriod!)}`}.` }] : [],
+        disclaimer: 'Semrush estimates Â· not measured clicks or sessions',
+        tableTitle: mode === 'traffic' && coverageDataset?.rows.length ? 'Top organic landing pages' : keywordRows.length ? 'Available keyword data' : 'Semrush estimates',
+        timelineTitle: isCurrentOnly ? 'Latest Semrush estimates' : 'Semrush estimates by month',
+        distributionDescription: 'Keywords by position, estimated by Semrush.'
       });
       setLoadedFilters(filters);
-    }).catch(error => { if (!controller.signal.aborted) { setError(error instanceof Error ? error.message : 'Unable to load Semrush snapshot'); } }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    }).catch(error => { if (!controller.signal.aborted) { setReport(null); setProblem(toProblem(error, 'The Semrush data could not be loaded. Please try again in a moment.')); } }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [filters.start, filters.end, filters.semrushSnapshot, filters, enabled, revision, mode]);
-  async function refreshLive(report: 'domain_rank' | 'resource_organic') {
-    setLoading(true); setError('');
-    try {
-      const response = await fetch('/api/semrush/live', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ report, confirm: true }) });
-      const body = await response.json() as { error?: string; live?: SemrushLiveStatus };
-      if (!response.ok) throw new Error(body.error ?? 'Live Semrush retrieval failed.');
-      if (body.live) setLive(body.live);
-      setRevision(value => value + 1);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Live Semrush retrieval failed.'); }
-    finally { setLoading(false); }
-  }
-  return { report, error, loading, loadedFilters, live, refresh: () => { invalidateCachedJson('/api/semrush/snapshot?'); setRevision(value => value + 1); }, refreshLive };
+  }, [filters.start, filters.end, filters.semrushSnapshot, filters, enabled, revision, mode, liveAt]);
+  /** After a confirmed request: the stored snapshots are read again, and the new one counts as live in this view. */
+  const updated = (retrievedAt: string) => { invalidateCachedJson('/api/semrush/snapshot?'); setLiveAt(retrievedAt); setRevision(value => value + 1); };
+  return { report, problem, missing, loading, loadedFilters, live, updated, refresh: () => { invalidateCachedJson('/api/semrush/snapshot?'); setLiveAt(null); setRevision(value => value + 1); } };
 }

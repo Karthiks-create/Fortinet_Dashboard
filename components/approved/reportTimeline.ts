@@ -28,11 +28,11 @@ export function aggregateReport(report: Report, grain: Grain, range: Pick<Filter
     if (report.before[index]) groups.at(-1)!.prior.push(report.before[index])
   })
   // A longer previous month (Oct 31 vs Nov 30 days) stays complete in month and longer groupings.
-  if (grain !== 'Daily' && grain !== 'Weekly') groups.at(-1)?.prior.push(...report.before.slice(report.now.length))
+  if (grain !== 'Daily' && grain !== 'Weekly' && !report.source) groups.at(-1)?.prior.push(...report.before.slice(report.now.length))
   return groups.map(group => {
     const date = group.current[0].date
     const summary = { current: summarize(group.current, report.kind, report.metrics), prior: group.prior.length ? summarize(group.prior, report.kind, report.metrics) : [] }
-    if (date === 'latest') return { date, ...summary, days: 1, span: 1 }
+    if (date === 'latest' || report.snapshots) return { date, ...summary, days: 1, span: 1 }
     const interval = calendarInterval(date, grain)
     const start = interval.start < range.start ? range.start : interval.start; const end = interval.end > range.end ? range.end : interval.end
     return { date, ...summary, days: Math.max(between(start, end), 1), span: between(interval.start, interval.end) }
@@ -49,7 +49,7 @@ export function chartBuckets(points: TimelineBucket[]) {
 }
 
 export function periodLabel(value: string, grain: Grain) {
-  if (value === 'latest') return 'Latest snapshot'
+  if (value === 'latest') return 'Latest'
   if (grain === 'Yearly') return value.slice(0, 4)
   if (grain === 'Quarterly') return `Q${Math.ceil(Number(value.slice(5, 7)) / 3)} ${value.slice(0, 4)}`
   if (grain === 'Monthly') return toDate(value).toLocaleDateString('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' })

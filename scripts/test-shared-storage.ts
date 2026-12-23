@@ -151,9 +151,11 @@ async function main() {
     const dataset = store.saveDataset(input('owner-d', rows.slice(0, 5))); redis.intercept = () => { throw new Error('drop'); };
     await shared.shareAnswerSafely('owner-d', save(dataset, 'x'), [dataset.id]); await assert.rejects(shared.loadSharedDataset('00000000-0000-4000-8000-000000000000', 'owner-d')); redis.intercept = undefined;
   });
-  await test('Semrush units cannot be spent on Vercel, and health reports only whether parts work', async () => {
-    const { assertMeteredRequestAllowed } = await import('../lib/semrush-budget'); const on = { SEMRUSH_METERED_REQUESTS_ENABLED: 'true', SEMRUSH_METERED_REQUESTS_AUTHORIZED: 'true' };
-    assert.throws(() => assertMeteredRequestAllowed({ report: 'r', expectedMaxUnits: 1, bounded: true }, { ...on, VERCEL: '1' }), /serverless/); assertMeteredRequestAllowed({ report: 'r', expectedMaxUnits: 1, bounded: true }, on);
+  await test('Semrush units cannot be spent without a budget and the shared store, and health reports only whether parts work', async () => {
+    const { assertSemrushRequestAllowed } = await import('../lib/semrush-budget'); const env = process.env as Record<string, string | undefined>; const flags = ['SEMRUSH_LIVE_RETRIEVAL_ENABLED', 'SEMRUSH_LIVE_RETRIEVAL_AUTHORIZED', 'SEMRUSH_METERED_REQUESTS_ENABLED', 'SEMRUSH_METERED_REQUESTS_AUTHORIZED'];
+    const reason = (pattern: RegExp) => (error: unknown) => pattern.test((error as { reason?: string }).reason ?? ''); const ask = () => assertSemrushRequestAllowed('domain_rank', {});
+    assert.throws(ask, reason(/switched off/)); for (const name of flags) env[name] = 'true'; env.SEMRUSH_API_KEY = 'invented'; assert.throws(ask, reason(/no unit limit/)); Object.assign(env, { SEMRUSH_MONTHLY_UNIT_LIMIT: '100', SEMRUSH_DAILY_UNIT_LIMIT: '100' }); assert.equal(ask(), 10);
+    const url = env.KV_REST_API_URL; delete env.KV_REST_API_URL; assert.throws(ask, reason(/not available/)); env.KV_REST_API_URL = url; for (const name of [...flags, 'SEMRUSH_API_KEY', 'SEMRUSH_MONTHLY_UNIT_LIMIT', 'SEMRUSH_DAILY_UNIT_LIMIT']) delete env[name];
     const { healthStatus, productionProblems } = await import('../lib/production-checks'); assert.equal((await healthStatus()).status, 'ok'); assert.deepEqual((await productionProblems()).blocking, []);
     redis.intercept = () => { throw new Error('drop'); }; const down = await healthStatus(); assert.deepEqual(down.checks, { application: 'ok', storage: 'unavailable', ledger: 'unavailable', configuration: 'ok' }); redis.intercept = undefined;
   });

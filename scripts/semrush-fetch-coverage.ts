@@ -43,7 +43,7 @@ function usage(value: unknown): Record<string, unknown> {
 function units(value: unknown) { const found = usage(value); return typeof found.api_units === 'number' ? found.api_units : null; }
 
 async function run(client: SemrushMcpClient, report: string, params: Record<string, unknown>, reportingPeriod: string | null, coverage: Dataset['coverage'] = 'limited') {
-  const response = await client.executeReport(report, params, { saveDiagnostic: true });
+  const response = await client.executeReport(report, params, { confirmedUnits: 0, saveDiagnostic: true });
   const rows = rowsFrom(response);
   const now = new Date().toISOString();
   datasets.push({ report, reportingPeriod, retrievedAt: now, coverage, apiUnits: units(response), rows });

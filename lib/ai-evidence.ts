@@ -13,7 +13,7 @@ import { formatRange, type ComparisonKind, type Range } from './reporting-period
  */
 
 export type EvidenceUnit = 'count' | 'percent' | 'position' | 'share_percent' | 'percent_change' | 'percentage_points' | 'position_change' | 'count_change' | 'rank' | 'text';
-export type MetricFamily = 'clicks' | 'impressions' | 'ctr' | 'position' | 'other';
+export type MetricFamily = 'clicks' | 'impressions' | 'ctr' | 'position' | /** GA4 sessions: measured visits, not clicks. */ 'sessions' | /** Estimated visits (Ahrefs, Semrush): neither clicks nor sessions. */ 'estimate' | 'other';
 export type Evidence = {
   key: string; metric: string; family: MetricFamily; value: number; unit: EvidenceUnit;
   /** For unit 'text': a code-generated description (e.g. a trend pattern) rendered verbatim. */
@@ -24,6 +24,8 @@ export type Evidence = {
   source: string;
   /** Part of the ranked list currently shown, so highest/lowest claims can be checked against it. */
   listed?: boolean;
+  /** Row of a complete list, so "most" can be read from it. */
+  complete?: boolean;
 };
 
 /** Column names shown in the data that people (and Claude) naturally use as metric names. */
@@ -48,6 +50,8 @@ export class EvidenceRegistry {
       this.records.set(key, { ...record, listed: metric === record.family && scopes.has(scope.join(':')) });
     }
   }
+  /** Whether evidence about this kind of thing was retrieved. */
+  has(dimension: string) { return [...this.records.values()].some(record => record.entity.dimension === dimension); }
   get size() { return this.records.size; }
   all() { return [...this.records.values()]; }
 }
@@ -57,6 +61,8 @@ export function familyOf(metric: string): MetricFamily {
   if (/^click/.test(metric)) return 'clicks';
   if (/^impression/.test(metric)) return 'impressions';
   if (/^position/.test(metric)) return 'position';
+  if (/^ga4_sessions/.test(metric)) return 'sessions';
+  if (/^(?:ahrefs|semrush)_estimated_(?:visits|traffic)/.test(metric)) return 'estimate';
   return 'other';
 }
 
@@ -69,7 +75,7 @@ export function formatEvidence(evidence: Evidence, modifier: Modifier = 'default
   const sign = v > 0 ? '+' : v < 0 ? '−' : '';
   switch (evidence.unit) {
     case 'text': return evidence.text ?? '';
-    case 'count': return Math.round(v).toLocaleString('en-US');
+    case 'count': return /domain_rating|_position$/.test(evidence.metric ?? '') && !Number.isInteger(v) ? v.toFixed(1) : Math.round(v).toLocaleString('en-US');
     case 'percent': return `${v.toFixed(2)}%`;
     case 'share_percent': return `${v.toFixed(1)}%`;
     case 'position': return v.toFixed(2);
@@ -97,6 +103,14 @@ export function formatEvidence(evidence: Evidence, modifier: Modifier = 'default
       if (modifier === 'signed') return `${sign}${abs.toFixed(2)}`;
       return abs.toFixed(2) === '0.00' ? 'unchanged (0.00 positions)' : `${abs.toFixed(2)} position${abs.toFixed(2) === '1.00' ? '' : 's'} ${v > 0 ? 'worse' : 'better'}`;
   }
+}
+
+/** Plain-language change from previous to current: "5.9% lower", "0.05 pp higher", "0.06 positions worse". */
+export function changeWords(unit: 'count' | 'percent' | 'position', current: number, previous: number) {
+  const evidence = (value: number, kind: 'percent_change' | 'percentage_points' | 'position_change') => formatEvidence({ value, unit: kind } as Evidence);
+  if (unit === 'position') return evidence(current - previous, 'position_change');
+  if (unit === 'percent') return evidence(current - previous, 'percentage_points');
+  return previous ? evidence(((current - previous) / previous) * 100, 'percent_change') : 'not comparable (previous value is 0)';
 }
 
 // ---------------------------------------------------------------- period mentions
@@ -170,7 +184,7 @@ const NUMBER = /(?<![\w.\-/])(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(\s?%|\s?[kKmM]
 const SPECULATION = /\b(holidays?|thanksgiving|christmas|black friday|cyber monday|new year|seasonal\w*|seasonality|algorithm\w*|core update|google update|competitor\w*|outages?|migration|redesign|campaigns?|press(?! releases?)|news|launch\w*|weekend effect)\b/i;
 const HEDGE = /\b(may|might|could|possibl\w*|potential\w*|perhaps|hypothes\w*|unverified|not verified|not confirmed|cannot be confirmed|to investigate|investigate|check whether|whether|if)\b/i;
 /** A metric word (optionally after "average") immediately following a value. */
-const UNIT_AFTER = /^\s*(?:(?:by|in)\s+)?((?:average\s+)?(?:clicks?|impressions?|ctr|click-through rate|positions?))\b/i;
+const UNIT_AFTER = /^\s*(?:(?:by|in)\s+)?((?:average\s+)?(?:clicks?|impressions?|ctr|click-through rate|positions?)|(?:organic\s+|direct\s+)?sessions?)\b/i;
 const CLAUSE = /[;,]\s*|\s+(?:while|whereas|but|although)\s+/i;
 /**
  * Magnitude or stability characterisations that no tool result defines. Code
@@ -178,7 +192,7 @@ const CLAUSE = /[;,]\s*|\s+(?:while|whereas|but|although)\s+/i;
  * words are never backed by a defined measure and are flagged when used.
  */
 export const UNSUPPORTED_WORDING = /\b(steady|steadily|stable|stabili[sz]ed|flat|flatlined|sharp|sharply|significant|significantly|dramatic|dramatically|substantial|substantially|massive|huge|surg(?:e|ed|es|ing)|plung(?:e|ed|es|ing)|plummet(?:ed|s|ing)?|soar(?:ed|s|ing)?|skyrocket(?:ed|s|ing)?|spik(?:e|ed|es)|collaps(?:e|ed|es)|gradual|gradually|slight|slightly|modest|modestly|marginal|marginally|considerable|considerably|remarkabl[ey]|(?:similar|comparable) (?:scale|size|magnitude|level|amount|volume)s?|roughly (?:equal|the same)|about the same|in line with)\b/gi;
-const FAMILY_WORDS: [MetricFamily, RegExp][] = [['ctr', /\b(ctr|click[- ]through)/i], ['position', /\b(position|ranking|rank)s?\b/i], ['impressions', /\bimpressions?\b/i], ['clicks', /\bclicks?\b(?![- ]through)/i]];
+const FAMILY_WORDS: [MetricFamily, RegExp][] = [['ctr', /\b(ctr|click[- ]through)/i], ['position', /\b(position|ranking|rank)s?\b/i], ['impressions', /\bimpressions?\b/i], ['clicks', /\bclicks?\b(?![- ]through)/i], ['sessions', /(?<!engaged )\bsessions?\b/i]];
 
 function significantNumbers(text: string) {
   const found: string[] = [];
@@ -251,14 +265,14 @@ function contradictedThreshold(sentence: string, registry: EvidenceRegistry): st
 }
 
 /** Statements the retrieved data cannot support, whatever figures they cite. */
-function unsupportedClaims(sentence: string): string[] {
+function unsupportedClaims(sentence: string, cited: readonly Evidence[]): string[] {
   const problems: string[] = [];
   // "{{clicks:overlap}} pages": the figure counts clicks, not pages.
   const wrongUnit = sentence.match(/\{\{\s*(?:clicks|impressions):[^{}]+\}\}\s+(?:\w+\s+)?(?:pages?|keywords?|quer(?:y|ies)|searches|urls?|countries)\b/i);
   if (wrongUnit) problems.push(wrongUnit[0]);
   // The biggest contributor to a total cannot be read from a filtered or top-N list.
   const contributor = sentence.match(/\b(?:largest|biggest|main|primary|top)(?: single)? (?:driver|contributor|source of (?:clicks|traffic))\b|\b(?:largest|biggest|lion's) share of\b|\b(?:drives?|driving|brings?|generates?|accounts? for) (?:the )?(?:most|majority)\b|\bmost of (?:the|its|their|all) (?:clicks|traffic|impressions)\b/i);
-  if (contributor && !/share[^{}]*:[^{}]+\}\}/i.test(sentence)) problems.push(contributor[0]);
+  if (contributor && !/share[^{}]*:[^{}]+\}\}/i.test(sentence) && !cited.some(item => item.complete)) problems.push(contributor[0]);
   // "A click issue rather than a visibility issue" is a diagnosis, not a finding.
   const diagnosis = sentence.match(/\b(?:click|ctr|click-through|visibility|ranking|demand|content|engagement)s?[- ](?:issue|problem)\b/i);
   if (diagnosis) problems.push(diagnosis[0]);
@@ -267,8 +281,8 @@ function unsupportedClaims(sentence: string): string[] {
 
 // ---------------------------------------------------------------- phrasing
 
-const CHANGE = '\\{\\{\\s*(?:clicks_change_pct|clicks_change|impressions_change_pct|ctr_change_pp|position_change):[^{}|]+\\}\\}';
-const PLURAL = 'clicks|impressions'; const SINGULAR = 'CTR|click-through rate|average position|position';
+const CHANGE = '\\{\\{\\s*(?:clicks_change_pct|clicks_change|impressions_change_pct|ctr_change_pp|position_change|(?:ga4|ahrefs)_\\w+_change(?:_pct|_pp)?):[^{}|]+\\}\\}';
+const PLURAL = 'clicks|impressions|organic sessions|engaged sessions|sessions|users|estimated visits|referring domains|backlinks'; const SINGULAR = 'CTR|click-through rate|average position|position|engagement rate|domain rating';
 const capital = (text: string) => text.replace(/^./, c => c.toUpperCase());
 /** Change citations render as "9.5% lower"; this supplies the verb when the sentence left it out. */
 function completePhrasing(sentence: string) {
@@ -359,7 +373,11 @@ export function renderNarrative(raw: string, registry: EvidenceRegistry, reportP
       // 3. metric words next to a citation must match its metric
       let mismatch = false;
       for (const item of cited) {
-        if (!item.evidence || item.evidence.family === 'other') continue;
+        if (!item.evidence) continue;
+        // Tracked and discovered keywords are different sets; "falling from" the lowest or "rising from" the highest value is backwards.
+        const metric = item.evidence.metric; const before = sentence.slice(0, item.token.index ?? 0).split(/[;:]|\bwhile\b|\bwhereas\b/i).pop()!;
+        if (/^ahrefs_discovered/.test(metric) && /\btrack/i.test(before.replace(/\{\{[^}]*\}\}/g, ' ')) || /_min$/.test(metric) && /\b(?:fall|fell|declin|drop|decreas)\w*(?: \w+){0,2} from\s*$/i.test(before) || /_max$/.test(metric) && /\b(?:ris|rose|grow|grew|increas|climb)\w*(?: \w+){0,2} from\s*$/i.test(before)) { mismatch = true; issues.metricMismatches.push(`${item.token[1].trim()} described as something else`); }
+        if (item.evidence.family === 'other') continue;
         const start = item.token.index ?? 0;
         // A metric word directly after the value ("{{clicks:total}} clicks") is its unit label and decides.
         const unit = sentence.slice(start + item.token[0].length).match(UNIT_AFTER);
@@ -377,20 +395,25 @@ export function renderNarrative(raw: string, registry: EvidenceRegistry, reportP
         if (named.length && !named.some(family => allowed.includes(family))) { mismatch = true; issues.metricMismatches.push(`${item.token[1].trim()} cited after "${clause.trim()}"`); }
       }
       // 4. substitute citations (a comparison period is named once per sentence)
-      const statedComparisons = new Set<string>();
+      const statedComparisons = new Set<string>(); let lastPeriod = '';
+      // "peaked on 41,349 (Nov 2, 2026)": a value stands at, a date stands on.
+      out = out.replace(/\bon (?=\{\{[a-z0-9_]+_(?:min|max):)/g, 'at ');
       out = out.replace(TOKEN, (_whole, keyRaw: string, modifier?: string) => {
         const key = keyRaw.trim(); const evidence = registry.get(key);
         if (!evidence) { issues.unknownCitations.push(key); return '[unverified figure]'; }
         const display = formatEvidence(evidence, (modifier as Modifier) ?? 'default');
         citations.push({ key, display, evidence });
         // Name the period beside the value unless the sentence already names it or it is the report period.
-        const named = mentions.some(mention => mentionFits(mention, evidence));
+        // The highest or lowest value belongs to one day, week or month, so its date is always given unless the sentence has it.
+        const extreme = /_(?:min|max)$/.test(evidence.metric); const named = extreme ? mentions.some(mention => mention.candidates.some(candidate => same(candidate, evidence.period))) : mentions.some(mention => mentionFits(mention, evidence));
         const isReport = evidence.period.start === reportPeriod.start && evidence.period.end === reportPeriod.end;
         // A partial-week value always says so unless the sentence already does.
         const partial = /partial week/.test(evidence.entity.label) && !/partial/i.test(sentence) ? evidence.entity.label.match(/partial week: \d+ of 7 days/)![0] : '';
         // Generated trend text already states the span it covers.
         const statesPeriod = evidence.unit === 'text' && findPeriodMentions(display, reportYear).length > 0;
-        const periodText = !isReport && !named && !statesPeriod ? evidence.period.label : '';
+        // The same period directly after itself is not repeated.
+        const sameAsLast = lastPeriod === evidence.period.label; lastPeriod = evidence.period.label;
+        const periodText = !isReport && !named && !statesPeriod && !sameAsLast ? evidence.period.label : '';
         const versus = evidence.comparison ? `vs ${evidence.comparison.period.label}` : '';
         const repeated = Boolean(versus) && statedComparisons.has(versus);
         if (versus) statedComparisons.add(versus);
@@ -404,10 +427,12 @@ export function renderNarrative(raw: string, registry: EvidenceRegistry, reportP
       }
       if (mismatch) out += ' [⚠ unverified: a figure is attached to a different metric than the one named]';
       // Highest/lowest and threshold claims must agree with the listed rows
-      const contradicted = [...unsupportedClaims(sentence), ...contradictedRankings(sentence, registry), ...contradictedThreshold(sentence, registry)];
+      const contradicted = [...unsupportedClaims(sentence, valid), ...contradictedRankings(sentence, registry), ...contradictedThreshold(sentence, registry)];
       if (contradicted.length) { issues.falseRankings.push(...contradicted); out += ' [⚠ unverified: the listed records do not support this ranking]'; }
       // 5. external causes stated as fact
-      if (SPECULATION.test(bare) && !HEDGE.test(bare)) { issues.speculation.push(sentence.trim()); out += ' *(Unverified hypothesis: GSC data does not show the cause.)*'; }
+      // Competitors are a fact of the data, not an explanation, when a list of them was retrieved.
+      const causes = registry.has('competitor') ? bare.replace(/\bcompetitor\w*/gi, ' ') : bare;
+      if (SPECULATION.test(causes) && !HEDGE.test(bare)) { issues.speculation.push(sentence.trim()); out += ' *(Unverified hypothesis: GSC data does not show the cause.)*'; }
       // 6. magnitude/stability adjectives that no defined measure supports
       // An explicitly hedged hypothesis ("Possible explanation (not verified): …") is already marked as unverified.
       const hedgedHypothesis = /possible explanation \(not verified\)/i.test(sentence);

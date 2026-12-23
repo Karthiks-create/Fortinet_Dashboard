@@ -21,13 +21,17 @@ const SUGGESTIONS = [
   'Top 10 non-branded keywords by impressions in the last three months',
   'Which pages lost the most clicks last month?',
 ];
+/** Offered in place of some of the above when the further sources are connected. */
+const SOURCE_SUGGESTIONS = { ga4: ['Compare October and November organic traffic', 'Which AI platforms drove the most sessions last month?'], ahrefs: ['Show backlink growth over the past year'], both: ['Compare SASE across search visibility, website traffic and rankings'] };
 
 /**
  * Ask AI: a single conversational column. Client, data source and reporting period are
  * understood from the question (defaults: the signed-in client, the best-suited source and
  * the previous complete month) and shown discreetly with each answer.
  */
-export function AskAiPage({ onBack }: { onBack: () => void }) {
+export function AskAiPage({ onBack, sources }: { onBack: () => void; sources?: { ga4?: boolean; ahrefs?: boolean } }) {
+  const more = [...(sources?.ga4 && sources.ahrefs ? SOURCE_SUGGESTIONS.both : []), ...(sources?.ga4 ? SOURCE_SUGGESTIONS.ga4 : []), ...(sources?.ahrefs ? SOURCE_SUGGESTIONS.ahrefs : [])];
+  const suggestions = [...SUGGESTIONS.slice(0, more.length ? 2 : 4), ...more].slice(0, 6);
   const [prompt, setPrompt] = useState('');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [readAloud, setReadAloud] = useState(false);
@@ -94,14 +98,14 @@ export function AskAiPage({ onBack }: { onBack: () => void }) {
     </header>
 
     <div className="print-only mx-auto hidden w-full max-w-[1120px] px-6 pt-4"><LeadWalnutLogo className="w-[140px]" /></div>
-    {voice.error && <p role="alert" data-voice-error className="mx-auto mt-3 w-full max-w-[760px] px-4 text-sm text-amber-900 sm:px-6">{voice.error}</p>}
+    {voice.error && <p role="alert" data-voice-error className="mx-auto mt-3 w-full max-w-[760px] px-4 text-sm text-ink sm:px-6">{voice.error}</p>}
 
     {!started ? <section className="mx-auto flex w-full max-w-[760px] flex-1 flex-col justify-center px-4 pb-[12vh] pt-10 sm:px-6" aria-labelledby="ask-welcome">
       <h1 id="ask-welcome" className="text-center font-display text-[27px] font-bold tracking-[-.02em] text-ink sm:text-[32px]">What would you like to know?</h1>
-      <p className="mx-auto mt-2 max-w-[520px] text-center text-[15px] leading-6 text-muted">Ask about Fortinet&apos;s search performance in plain language. Mention a period, a market or a device if you need one.</p>
+      <p className="mx-auto mt-2 max-w-[520px] text-center text-[15px] leading-6 text-muted">{more.length ? 'Ask about search, website traffic, rankings or backlinks in plain language. The right sources are chosen for you.' : <>Ask about Fortinet&apos;s search performance in plain language. Mention a period, a market or a device if you need one.</>}</p>
       <div className="mt-7">{composer}</div>
       <div className="mt-5 flex flex-wrap justify-center gap-2" aria-label="Suggested questions">
-        {SUGGESTIONS.map(question => <button key={question} type="button" onClick={() => void ask(question)} className="rounded-full border border-edge px-3.5 py-2 text-[13px] text-muted transition hover:border-[#9cc9b8] hover:bg-[#f5f9f6] hover:text-ink">{question}</button>)}
+        {suggestions.map(question => <button key={question} type="button" onClick={() => void ask(question)} className="rounded-full border border-edge px-3.5 py-2 text-[13px] text-muted transition hover:border-[#9cc9b8] hover:bg-[#f5f9f6] hover:text-ink">{question}</button>)}
       </div>
     </section> : <>
       <div className="mx-auto w-full max-w-[1000px] flex-1 px-4 pb-14 pt-6 sm:px-6" aria-live="polite">
