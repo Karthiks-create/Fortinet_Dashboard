@@ -39,12 +39,13 @@ export function parseInventory(text: string): Inventory {
   return value;
 }
 /** All files with their contents. One missing or changed file stops the import: half a dataset would give wrong reports. */
-export async function readDatasets(): Promise<{ inventory: Inventory; files: Map<string, unknown>; bodies: Map<string, Buffer>; from: 'files' | 'shared storage' }> {
+export async function readDatasets(includeFile: (file: string) => boolean = () => true): Promise<{ inventory: Inventory; files: Map<string, unknown>; bodies: Map<string, Buffer>; from: 'files' | 'shared storage' }> {
   const directory = datasetDirectory(); const local = await fs.readFile(path.join(directory, 'inventory.json'), 'utf8').catch(() => null);
   const shared = local === null && sharedStoreEnabled() ? await redisRead(['GET', inventoryKey()]) as string | null : null;
   if (local === null && shared === null) throw new AhrefsDataError('no datasets found');
   const inventory = parseInventory((local ?? shared)!); const bodies = new Map<string, Buffer>();
-  await Promise.all(inventory.files.map(async item => {
+  const selected = inventory.files.filter(item => includeFile(item.file));
+  await Promise.all(selected.map(async item => {
     const body = local !== null ? await fs.readFile(path.join(directory, item.file)).catch(() => null) : await redisRead(['GET', fileKey(item.sha256)]).then(text => (text ? unpack(text as string) : null));
     if (!body) throw new AhrefsDataError(`${item.file} is missing`);
     if (body.length !== item.bytes || sha(body) !== item.sha256) throw new AhrefsDataError(`${item.file} differs from its checksum`);
@@ -68,8 +69,19 @@ export function toRankRow(raw: Record<string, unknown>): RankRow {
   return { keyword: String(raw.keyword ?? ''), position, kind: position === null ? null : str(raw.best_position_kind) ?? 'organic', url: position === null ? null : str(raw.url), volume: num(raw.volume), traffic: num(raw.traffic), tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [], aiOverview: Array.isArray(raw.serp_features) && raw.serp_features.includes('ai_overview'), measured: str(raw.serp_updated)?.slice(0, 10) ?? null };
 }
 
-async function fromDatasets(): Promise<AhrefsData> {
-  const { files } = await readDatasets(); const data: AhrefsData = { synthetic: false, snapshots: [], shares: [], purchased: [] };
+async function fromDatasets(selection: { report: string; device: Device }): Promise<AhrefsData> {
+  if (selection.report === '__all__') {
+    const { files } = await readDatasets(); const data: AhrefsData = { synthetic: false, snapshots: [], shares: [], purchased: [] };
+    return assembleDatasets(files, data);
+  }
+  const tracked = !['citation', 'backlinks', 'organic-estimate', 'search', 'aio-competitions'].includes(selection.report);
+  const includeFile = (file: string) => tracked
+    ? (file.startsWith(`rank-tracker/rankings-`) && file.endsWith(`-${selection.device}.json`)) || (selection.report === 'overall' && file.startsWith('site-explorer-') && file.includes('/10-'))
+    : file.startsWith('site-explorer-');
+  const { files } = await readDatasets(includeFile); const data: AhrefsData = { synthetic: false, snapshots: [], shares: [], purchased: [] };
+  return assembleDatasets(files, data);
+}
+async function assembleDatasets(files: Map<string, unknown>, data: AhrefsData): Promise<AhrefsData> {
   for (const [file, content] of files) {
     const { meta, data: rows } = content as { meta?: Record<string, string>; data?: unknown }; if (!meta || !rows) continue;
     const list = rows as Record<string, unknown>[]; const device = meta.device as Device;
@@ -102,11 +114,11 @@ async function keptSnapshots(): Promise<Snapshot[]> {
 let cached: { key: string; expires: number; data: Promise<AhrefsData> } | null = null;
 export function resetAhrefsData() { cached = null; }
 /** The data for the reports, kept in memory for ten minutes. */
-export async function ahrefsData(): Promise<AhrefsData> {
+export async function ahrefsData(selection: { report: string; device: Device } = { report: '__all__', device: 'desktop' }): Promise<AhrefsData> {
   if (ahrefsSynthetic()) return syntheticData();
-  const key = datasetDirectory();
+  const key = `${datasetDirectory()}:${selection.report}:${selection.device}`;
   if (!cached || cached.key !== key || cached.expires < Date.now()) {
-    const entry = { key, expires: Date.now() + 10 * 60_000, data: fromDatasets() }; cached = entry;
+    const entry = { key, expires: Date.now() + 10 * 60_000, data: fromDatasets(selection) }; cached = entry;
     entry.data.catch(() => { if (cached === entry) cached = null; });
   }
   return cached.data;

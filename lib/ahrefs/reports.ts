@@ -96,7 +96,7 @@ function statusOf(data: AhrefsData): Pick<ReportPayload, 'origin' | 'fetchedAt' 
 }
 
 export async function buildAhrefsReport(query: AhrefsReportQuery): Promise<ReportPayload | ReportUnavailable> {
-  const stored = await ahrefsData(); const tracked = !['citation', 'backlinks', 'organic-estimate', 'search', 'aio-competitions'].includes(query.report);
+  const stored = await ahrefsData({ report: query.report, device: query.device }); const tracked = !['citation', 'backlinks', 'organic-estimate', 'search', 'aio-competitions'].includes(query.report);
   const { data: complete, problem } = tracked ? await withLivePositions(stored, query.device, query.range.end, query.refresh) : { data: stored, problem: undefined }; const data: AhrefsData = { ...complete, used: [] };
   const result = tracked ? trackedReport(data, query) : query.report === 'citation' ? citation(data, query) : query.report === 'backlinks' ? backlinks(data, query) : query.report === 'aio-competitions' ? competitions(data, query) : organicEstimate(data, query);
   if (!('unavailable' in result)) Object.assign(result, statusOf(data));

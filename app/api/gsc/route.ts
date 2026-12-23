@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
-import { createGunzip, gzip } from 'node:zlib';
+import { gzip } from 'node:zlib';
 import { NextResponse } from 'next/server';
 import { getGoogleAccessToken } from '@/lib/connectors/google-auth';
 import { logDataQuality } from '@/lib/data-quality';
@@ -23,9 +23,9 @@ type PagedRows = { rows: GscRow[]; truncated: boolean; pages: number };
 const reports = () => boundedStore<Buffer>('dashboard', { maxBytes: () => envNumber('DASHBOARD_CACHE_MAX_MB', 64, 1, 1024) * MB, maxEntries: 200, ttlMs: () => 30 * 60_000 });
 const inProgress = new Map<string, Promise<Buffer>>();
 
-/** Streamed, because a complete report exceeds the response limit of serverless hosting. Uncompressed: Next.js and Vercel compress responses themselves. */
+/** Keep the report compressed through the Worker boundary. Browsers decode content-encoding automatically. */
 async function reportResponse(body: Buffer, origin: 'live' | 'cache') {
-  return new NextResponse(streamNode(Readable.from([body]).pipe(createGunzip())), { headers: { 'content-type': 'application/json', 'x-data-origin': origin } });
+  return new NextResponse(streamNode(Readable.from([body])), { headers: { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': String(body.byteLength), 'x-data-origin': origin, 'cache-control': 'private, no-store' } });
 }
 
 function dateRange(searchParams: URLSearchParams) {
