@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import embeddedFortinet from '../config/clients/fortinet.json';
 
 /**
  * Client profiles (config/clients/<id>.json): name, aliases, brand classification
@@ -79,7 +80,19 @@ export function brandMatcherFor(id = DEFAULT_CLIENT_ID): BrandMatcher {
 function loadEntry(id: string) {
   if (!/^[a-z0-9-]+$/.test(id)) throw new Error('Invalid client id.');
   const file = path.join(directory(), `${id}.json`);
-  const stat = fs.statSync(file);
+  let stat: fs.Stats;
+  try { stat = fs.statSync(file); }
+  catch (error) {
+    const hit = cache.get(file);
+    if (hit) return hit;
+    // Worker bundles include the profile as a module, but do not expose traced files
+    // through Node's filesystem. Keep filesystem hot reloads where the host supports them.
+    if (id !== DEFAULT_CLIENT_ID) throw error;
+    const config = parseClientConfig(embeddedFortinet);
+    const entry = { mtimeMs: -1, config, matcher: new BrandMatcher(config.brand) };
+    cache.set(file, entry);
+    return entry;
+  }
   const hit = cache.get(file);
   if (hit && hit.mtimeMs === stat.mtimeMs) return hit;
   const config = parseClientConfig(JSON.parse(fs.readFileSync(file, 'utf8')));
@@ -89,7 +102,7 @@ function loadEntry(id: string) {
 }
 
 export function knownClientIds(): string[] {
-  try { return fs.readdirSync(directory()).filter(name => name.endsWith('.json')).map(name => name.slice(0, -5)); } catch { return []; }
+  try { return fs.readdirSync(directory()).filter(name => name.endsWith('.json')).map(name => name.slice(0, -5)); } catch { return [DEFAULT_CLIENT_ID]; }
 }
 
 // ---------------------------------------------------------------- brand classification
