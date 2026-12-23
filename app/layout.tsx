@@ -3,8 +3,9 @@ import './globals.css';
 import './approved.css';
 
 export const metadata: Metadata = {
-  title: 'Fortinet SEO & Marketing Intelligence',
-  description: 'Live Fortinet search performance and dynamic marketing reporting.',
+  // Public: also sent to visitors who are not signed in, so no client is named here.
+  title: 'LeadWalnut Reporting Dashboard',
+  description: 'Private search performance reporting for marketing teams and their clients.',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

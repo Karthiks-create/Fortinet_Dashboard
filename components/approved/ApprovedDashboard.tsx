@@ -97,7 +97,7 @@ function Login({ onEnter }: { onEnter: () => void }) {
     <div className={`${card} grid w-full max-w-[900px] overflow-hidden lg:grid-cols-[1fr_.97fr]`}>
       <section className="p-6 sm:p-10 lg:p-12">
         <LeadWalnutLogo />
-        <p className="mt-6 font-semibold text-[#176655]">SEO &amp; Marketing Intelligence</p>
+        <p className="mt-6 font-semibold text-[#176655]">LeadWalnut Reporting Dashboard</p>
         <h1 className="mt-2 font-display text-[32px] leading-tight font-extrabold tracking-tight">Sign in</h1>
         <p className="mt-2 leading-6 text-muted">Open your client reporting workspace.</p>
         <form className="mt-5 grid gap-3" onSubmit={async e => { e.preventDefault(); if (loading) return; setLoading(true); setError(''); const form = new FormData(e.currentTarget); try { const response = await fetch('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: form.get('password') }) }); const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Unable to sign in.'); onEnter() } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to sign in.'); } finally { setLoading(false) } }}>
@@ -114,14 +114,22 @@ function Login({ onEnter }: { onEnter: () => void }) {
         </form>
         <div className="mt-3 border-t border-edge pt-2">
           <p className="pt-2 leading-5 text-muted">Use the shared demonstration password supplied by the project administrator.</p>
+          <a href="/privacy" className="mt-1 inline-flex min-h-11 items-center font-semibold text-[#176655] underline underline-offset-2 hover:text-pine">Privacy Policy</a>
         </div>
       </section>
-      <aside className="hidden flex-col justify-center border-l border-[#dce8df] bg-[#edf4ed] p-10 lg:flex">
+      {/* Public description of the application: must stay visible without signing in, on every screen size. */}
+      <aside aria-labelledby="about-application" className="flex flex-col justify-center border-t border-[#dce8df] bg-[#edf4ed] p-6 sm:p-10 lg:border-t-0 lg:border-l">
         <span className="grid size-11 place-items-center rounded-xl bg-[#d7eee4] text-[#176655]"><ChartNoAxesCombined size={23} /></span>
-        <h2 className="mt-4 max-w-64 font-display text-[29px] leading-tight font-extrabold tracking-tight">Search performance, in one workspace</h2>
-        <p className="mt-3 leading-6 text-muted">Review search trends, explore top queries, and build reports for your clients.</p>
-        <div className="mt-6 rounded-xl border border-[#dbe7df] bg-white p-4 shadow-panel" aria-hidden="true">
-          <div className="flex items-center justify-between gap-2"><span className="flex items-center gap-2 font-semibold"><ClientMark client={clients[0]} /> Fortinet</span><span className="rounded-full bg-[#e8f6f0] px-2.5 py-1 text-xs font-bold text-[#176655]">Sample data</span></div>
+        <h2 id="about-application" className="mt-4 max-w-64 font-display text-2xl lg:text-[29px] leading-tight font-extrabold tracking-tight">Search performance, in one workspace</h2>
+        <p className="mt-3 leading-6 text-muted">LeadWalnut Reporting Dashboard helps marketing teams and their clients understand how a website performs in search. Authorized users can:</p>
+        <ul className="mt-2 list-disc space-y-1 pl-5 leading-6 text-muted marker:text-[#176655]">
+          <li>review search trends, top queries and top pages;</li>
+          <li>ask questions and get answers based on their data;</li>
+          <li>download reports as CSV, Excel or PowerPoint files.</li>
+        </ul>
+        <p className="mt-3 leading-6 text-muted">It uses read-only access to Google Search Console. Read-only Google Analytics 4 reporting is planned. Client reports are available only after sign-in.</p>
+        <div className="mt-6 hidden rounded-xl border border-[#dbe7df] bg-white p-4 shadow-panel lg:block" aria-hidden="true">
+          <div className="flex items-center justify-between gap-2"><span className="flex items-center gap-2 font-semibold"><Globe2 size={18} aria-hidden="true" className="text-[#176655]" /> Sample client</span><span className="rounded-full bg-[#e8f6f0] px-2.5 py-1 text-xs font-bold text-[#176655]">Sample data</span></div>
           <svg viewBox="0 0 300 102" className="mt-3 w-full" fill="none">
             <path d="M0 24h300M0 55h300M0 86h300" stroke="#dfe9e1" strokeDasharray="4 4" />
             <path d="M0 82L20 76 42 79 63 62 84 67 107 47 129 53 152 62 174 41 196 45 219 27 240 37 263 19 283 24 300 11V102H0Z" fill="#e7f5ed" />
@@ -484,6 +492,8 @@ function Workspace({ onExit }: { onExit: () => void }) {
 
 export default function App({ initialAuthenticated = false }: { initialAuthenticated?: boolean }) {
   const [entered, setEntered] = useState(initialAuthenticated)
+  // The client is named in the tab only while someone is signed in.
+  useEffect(() => { document.title = entered ? 'Fortinet SEO & Marketing Intelligence' : 'LeadWalnut Reporting Dashboard' }, [entered])
   async function logout() { await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined); setEntered(false) }
   return entered ? <Workspace onExit={() => void logout()} /> : <Login onEnter={() => setEntered(true)} />
 }
