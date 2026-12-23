@@ -1,0 +1,40 @@
+{
+  "$comment": "Client profile used by Ask AI. Edit this file to maintain brand classification rules; no code change or rebuild is needed (it is re-read when it changes). Terms are case-insensitive and matched as whole words or word prefixes as described below.",
+  "id": "fortinet",
+  "name": "Fortinet",
+  "domain": "fortinet.com",
+  "aliases": ["fortinet", "fortinet.com"],
+  "brand": {
+    "version": "2026-12-22",
+    "owner": "LeadWalnut SEO team",
+    "note": "Configured list of Fortinet brand and product names. It is not exhaustive; unlisted Forti-prefixed words are classified as branded by the inferred pattern below and reported separately.",
+    "brandNames": ["fortinet", "forti"],
+    "productNames": [
+      "fortigate", "forticlient", "fortiguard", "forticloud", "fortiswitch", "fortianalyzer", "fortitoken", "fortios", "fortiap",
+      "fortimanager", "fortimail", "forticare", "fortisase", "fortiweb", "fortiauthenticator", "fortisiem", "fortinac", "fortipam",
+      "fortiflex", "fortiextender", "fortiadc", "fortiedr", "forticonverter", "fortidlp", "fortiaigate", "fortisandbox", "fortideceptor",
+      "fortiendpoint", "fortindr", "fortisoc", "fortisoar", "fortiwifi", "fortirecon", "fortiproxy", "fortiai", "fortiappsec",
+      "fortiems", "fortiidentity", "forticnapp", "fortimonitor", "fortiddos", "fortivoice", "fortiaiops", "fortifone", "fortiisolator",
+      "fortiportal", "fortipresence", "fortiterminal", "fortitester", "fortixdr", "fortidast", "fortidevsec", "fortigslb", "fortiinsight",
+      "fortilan", "fortinac", "fortiphish", "fortiplanner", "fortiwlc", "fortiwlm", "fortisandbox", "forticamera", "fortirecorder",
+      "fortisdwan", "fortistack", "fortigate-vm", "fortiweb cloud", "fortimail cloud"
+    ],
+    "aliases": ["forticlient vpn", "forticlientvpn", "fortivpn", "forti vpn", "forti client", "forti gate", "forti guard", "fortisupport", "fortimanagement", "fortinet.com", "fortiguard.fortinet.com", "support.fortinet.com", "nse4", "nse 4", "nse7", "nse 7", "nse certification", "fcp", "fcss", "fcse"],
+    "misspellings": [
+      "fortinent", "fotinet", "fortnet", "forinet", "fortynet", "forty net", "fortenet", "fortninet", "fortunet", "fortinate", "fortine", "frotinet",
+      "fortigat", "fotigate", "fortgate", "fortygate", "forti gat",
+      "forticlinet", "forticlien", "forticliente", "forticleint", "fortclient", "fort client", "fortyclient", "forty client", "fortcliente", "fortclientvpn",
+      "fortmail", "fortguard", "fortpam", "fortvpn", "forty vpn", "fort net", "forteclient", "fortegate", "fortuguard", "fortclint"
+    ],
+    "inferredPatterns": [
+      { "pattern": "\\bforti[a-z0-9.-]+", "label": "Forti- prefixed word not in the configured product list" }
+    ],
+    "exclusions": ["fortnite", "fortune", "fort dodge", "fort worth", "fort lauderdale", "fort myers", "fortlex", "fortify", "fortified", "fortification", "fortitude", "fortissimo"]
+  },
+  "sources": {
+    "gsc": { "status": "connected", "label": "Google Search Console", "property": "fortinet.com" },
+    "semrush": { "status": "stored_snapshots", "label": "Semrush", "note": "Stored snapshots only. Live Semrush retrieval is disabled in Ask AI because it consumes metered API units." },
+    "ga4": { "status": "not_connected", "label": "Google Analytics 4" },
+    "bing": { "status": "not_connected", "label": "Bing Webmaster Tools" }
+  }
+}

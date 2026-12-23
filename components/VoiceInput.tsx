@@ -114,22 +114,69 @@ export function useVoiceInput(
 
 // ---------------- Voice out ----------------
 
+// Speaking state shared by every component that reads answers aloud.
+const speakingListeners = new Set<(speaking: boolean) => void>();
+let speakingNow = false;
+function setSpeaking(value: boolean) { speakingNow = value; speakingListeners.forEach(listener => listener(value)); }
+
+/** True while an answer is being read aloud; drives the "Stop reading" button. */
+export function useSpeaking() {
+  const [speaking, set] = useState(speakingNow);
+  useEffect(() => { speakingListeners.add(set); return () => { speakingListeners.delete(set); }; }, []);
+  return speaking;
+}
+
 export function speak(text: string) {
   if (typeof window === 'undefined' || !window.speechSynthesis) return;
   window.speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = navigator.language || 'en-US';
   u.rate = 1.02;
+  u.onstart = () => setSpeaking(true);
+  u.onend = () => setSpeaking(false);
+  u.onerror = () => setSpeaking(false);
+  setSpeaking(true);
   window.speechSynthesis.speak(u);
 }
 
 export function stopSpeaking() {
   if (typeof window !== 'undefined') window.speechSynthesis?.cancel();
+  if (speakingNow) setSpeaking(false);
+}
+
+/** Longest spoken summary, cut at a sentence boundary so playback stays short. */
+export const SPEECH_MAX_CHARS = 1200;
+
+/**
+ * Text for speech engines: no markdown symbols (some voices say "asterisk"),
+ * no audit annotations, units spoken as words, and capped at a sentence end.
+ */
+export function speechText(text: string, max = SPEECH_MAX_CHARS): string {
+  const clean = text
+    .replace(/\*\((?:Unsupported wording|Unverified hypothesis)[^)]*\)\*/g, ' ')
+    .replace(/\[⚠[^\]]*\]/g, ' ')
+    .replace(/\[unverified(?: figure)?\]/g, ' ')
+    .replace(/[*_`#>]+/g, ' ')
+    .replace(/^\s*[-•]\s+/gm, '')
+    .replace(/→/g, ' to ').replace(/▲/g, 'up ').replace(/▼/g, 'down ').replace(/·/g, ', ')
+    .replace(/(\d)K\b/g, '$1 thousand').replace(/(\d)M\b/g, '$1 million').replace(/(\d)B\b/g, '$1 billion')
+    .replace(/(\d) ?pp\b/g, '$1 percentage points')
+    // ALL-CAPS words ("DESKTOP") get spelled out letter by letter by some voices; short acronyms stay.
+    .replace(/\b([A-Z])([A-Z]{3,})\b/g, (_, first: string, rest: string) => first + rest.toLowerCase())
+    .replace(/\.\s*\./g, '.')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const end = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('? '), cut.lastIndexOf('! '));
+  return `${end > max * 0.5 ? cut.slice(0, end + 1) : cut} The full answer is on screen.`;
 }
 
 /** A short spoken summary of a deck: its title, then the key insights. */
 export function deckSummaryForSpeech(deck: ResolvedDeck): string {
-  const parts: string[] = [deck.title + '.'];
+  // Ask AI answers: read the answer itself (and the first findings), not the question.
+  if (deck.answer) return speechText([deck.answer, ...(deck.findings ?? []).slice(0, 2)].join(' '));
+  const parts: string[] = [deck.title.replace(/[.?!:]+$/, '') + '.'];
   const insights = deck.slides.find((s) => s.type === 'insights');
   if (insights && insights.type === 'insights') {
     for (const i of insights.insights.slice(0, 4)) {
@@ -151,14 +198,7 @@ export function deckSummaryForSpeech(deck: ResolvedDeck): string {
       }
     }
   }
-  return parts
-    .join(' ')
-    .replace(/→/g, ' to ')
-    .replace(/▲/g, 'up ')
-    .replace(/▼/g, 'down ')
-    .replace(/(\d)K\b/g, '$1 thousand')
-    .replace(/(\d)M\b/g, '$1 million')
-    .replace(/\s+/g, ' ');
+  return speechText(parts.join(' '));
 }
 
 function spokenNumber(n: number, unit: string): string {
@@ -202,6 +242,18 @@ export function MicButton({
         <rect x="9" y="3" width="6" height="11" rx="3" />
         <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
       </svg>
+    </button>
+  );
+}
+
+/** Shown only while an answer is being read aloud. */
+export function StopSpeakingButton() {
+  const speaking = useSpeaking();
+  if (!speaking) return null;
+  return (
+    <button type="button" onClick={stopSpeaking} className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-edge px-2.5 text-xs font-semibold text-ink hover:bg-[#f5f8f4]" aria-label="Stop reading the answer aloud">
+      <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" /></svg>
+      Stop reading
     </button>
   );
 }

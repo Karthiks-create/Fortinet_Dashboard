@@ -3,8 +3,10 @@ import { buildDeck, MissingDataError } from '@/lib/claude';
 import { liveDeck } from '@/lib/live-deck';
 import { toISO } from '@/lib/periods';
 import { loadSemrushAiContext } from '@/lib/semrush-ai-context';
+import { semrushPeriodGap } from '@/lib/gsc-ai-tools';
 import { buildSemrushDeck } from '@/lib/source-aware-deck';
 import { getLiveGscReport } from '@/lib/live-reporting';
+import { internalErrorResponse } from '@/lib/api-errors';
 import { requireAuth } from '@/lib/require-auth';
 import { assistantSources } from '@/lib/assistant';
 
@@ -39,9 +41,12 @@ export async function POST(req: Request) {
       .join('\n');
     const contextualPrompt = history ? `Previous conversation context:\n${history}\n\nCurrent question:\n${prompt.trim()}` : prompt.trim();
     if (selectedSources.includes('Semrush')) {
-      const context = await loadSemrushAiContext(timeline?.semrushSnapshot === 'current' ? 'current' : 'historical');
-      if (!context) return NextResponse.json({ error: 'No validated Semrush snapshot is available for this request.' }, { status: 422 });
       const range = timeline?.start && timeline?.end ? { from: timeline.start, to: timeline.end } : { from: `${new Date(Date.now() - 33 * 86400000).toISOString().slice(0, 10)}`, to: new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10) };
+      // Only the snapshot of the selected month (or the latest one when selected); never another period's.
+      const latest = timeline?.semrushSnapshot === 'current';
+      const gap = await semrushPeriodGap({ start: range.from, end: range.to }, latest ? 'latest' : 'period');
+      const context = gap ? null : latest ? await loadSemrushAiContext('current') : await loadSemrushAiContext('historical', range.to.slice(0, 7));
+      if (!context) return NextResponse.json({ error: gap ?? 'No Semrush snapshot is available for this request.' }, { status: 422 });
       const gsc = selectedSources.includes('GSC') ? await getLiveGscReport(range) : undefined;
       const deck = await buildSemrushDeck(contextualPrompt, context, selectedSources.length > 1, gsc ? { report: gsc, previous: null } : undefined);
       return NextResponse.json({ deck, sourceContext: { sources: selectedSources, client: client ?? 'Fortinet', page: page ?? 'unknown', reportingPeriod: context.snapshot.reportingPeriod, snapshotType: context.snapshot.snapshotType, coverage: context.snapshot.coverage } });
@@ -58,8 +63,6 @@ export async function POST(req: Request) {
     if (err instanceof MissingDataError) {
       return NextResponse.json({ error: err.message, missing: err.metrics }, { status: 422 });
     }
-    const message = err instanceof Error ? err.message : 'Unknown error';
-    console.error('[api/ask]', message);
-    return NextResponse.json({ error: message }, { status: 500 });
+    return internalErrorResponse('api/ask', err, 'The report could not be created. Please try again later.');
   }
 }

@@ -22,6 +22,7 @@ function startRequest<T>(url: string, errorMessage: string): InFlightEntry {
   const promise = fetch(url, { signal: controller.signal }).then(async response => {
     const body = await response.json() as T & { error?: string };
     if (!response.ok) throw new Error(body.error ?? errorMessage);
+    for (const [known, entry] of cache) if (entry.expires <= Date.now()) cache.delete(known);
     cache.set(url, { expires: Date.now() + maxAgeMs, value: body });
     return body;
   });

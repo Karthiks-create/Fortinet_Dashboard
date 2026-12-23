@@ -1,0 +1,964 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { getGoogleAccessToken } from './connectors/google-auth';
+import { countExactPositionOne } from './ranking-metrics';
+import { saveDataset, type DatasetColumn, type DatasetCell, type StoredDataset } from './ai-dataset-store';
+import { stringBytes, type BoundedStore } from './memory-budget';
+import { gscCacheStore, withLargeRequestSlot } from './request-gate';
+import { EvidenceRegistry, familyOf, type Evidence, type EvidenceUnit } from './ai-evidence';
+import { TREND_METHOD, metricValue, periodLabel, trendFacts, type PeriodKind, type TrendFacts, type TrendMetric } from './trend-facts';
+import { countryLabel, countryName } from './country-names';
+import { brandMatcherFor, DEFAULT_CLIENT_ID, loadClientConfig } from './client-config';
+import { describeFilters, passesFilters, type IntentFilters, type QueryIntent } from './query-intent';
+import { describeLowCtrCriteria, isHighImpressionLowCtr, lowCtrCriteria, type LowCtrCriteria } from './low-ctr';
+import { loadSemrushAiContext } from './semrush-ai-context';
+import { availableSnapshotPeriods } from './semrush-snapshots';
+import { dayCount, defaultComparison, describePeriod, formatRange, resolveComparison, wholeMonths, type ComparisonKind, type ComparisonPolicy, type Range, type ResolvedComparison } from './reporting-periods';
+
+/**
+ * Read-only GSC tools for Claude. Each tool retrieves only the GSC data its
+ * question needs, keeps the complete rows on the backend (dataset store), does
+ * all filtering/sorting/aggregation/comparison in code, and returns a compact,
+ * question-specific summary for Claude.
+ */
+
+export type GscRawRow = { keys?: string[]; clicks?: number; impressions?: number; ctr?: number; position?: number };
+export type GscTransport = (body: Record<string, unknown>) => Promise<{ rows?: GscRawRow[] }>;
+export type Metrics = { clicks: number; impressions: number; ctr: number; position: number };
+export type KeyedRow = Metrics & { key: string };
+export type { Range };
+export type ToolName = 'gsc_search_performance' | 'gsc_keyword_rankings' | 'gsc_page_performance' | 'gsc_breakdown' | 'semrush_snapshot';
+
+// ---------------------------------------------------------------- transport
+
+const defaultTransport: GscTransport = async body => {
+  const site = process.env.GSC_SITE_URL; if (!site) throw new Error('GSC_SITE_URL is not configured.');
+  const token = await getGoogleAccessToken(['https://www.googleapis.com/auth/webmasters.readonly']);
+  const response = await fetch(`https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(site)}/searchAnalytics/query`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(25_000) });
+  if (!response.ok) throw new Error(`GSC ${response.status}`);
+  return (await response.json()) as { rows?: GscRawRow[] };
+};
+let transport: GscTransport = defaultTransport;
+export function setGscTransportForTests(value: GscTransport | null) { transport = value ?? defaultTransport; }
+
+export class GscRequestLog { requests = 0; cacheHits = 0; rowsRetrieved = 0; }
+
+/** `id` identifies one retrieval, so datasets built from the same rows can share them. */
+type FetchResult = { rows: KeyedRow[]; requests: number; truncated: boolean; id: string };
+// Finished retrievals are kept by size and time; requests in progress are shared.
+const cache = () => gscCacheStore() as BoundedStore<FetchResult>;
+const globalPending = globalThis as typeof globalThis & { __gscPending?: Map<string, Promise<FetchResult>> };
+const pending = (globalPending.__gscPending ??= new Map()); // shared across route bundles
+export function clearGscCacheForTests() { cache().clear(); pending.clear(); }
+
+export function cutoffDate() { const date = new Date(); date.setUTCDate(date.getUTCDate() - Number(process.env.GSC_REPORTING_LAG_DAYS ?? 3)); return date.toISOString().slice(0, 10); }
+/** Search Console keeps about 16 months of data. */
+const RETENTION_DAYS = 486;
+export const NO_COMPARISON = 'No comparison is shown:';
+const rowLimit = () => Math.min(Math.max(Number(process.env.GSC_ROW_LIMIT ?? 25000) || 25000, 1), 25000);
+const maxPages = () => Math.min(Math.max(Number(process.env.GSC_MAX_PAGES ?? 20) || 20, 1), 40);
+
+type GscFilter = { dimension: 'query' | 'page' | 'device' | 'country'; operator: 'contains' | 'equals'; expression: string };
+type FetchParams = Range & { dimensions: string[]; filters?: GscFilter[] };
+
+async function fetchRows(log: GscRequestLog, params: FetchParams): Promise<FetchResult> {
+  const key = JSON.stringify([process.env.GSC_SITE_URL ?? '', params, rowLimit(), maxPages()]);
+  const hit = cache().get(key) ?? pending.get(key);
+  if (hit) { log.cacheHits += 1; return hit; }
+  const id = randomUUID();
+  const promise = (async (): Promise<FetchResult> => {
+    const body: Record<string, unknown> = { startDate: params.start, endDate: params.end, type: 'web', dataState: 'final', dimensions: params.dimensions };
+    if (params.filters?.length) body.dimensionFilterGroups = [{ groupType: 'and', filters: params.filters.map(filter => ({ dimension: filter.dimension, operator: filter.operator, expression: filter.expression })) }];
+    // A request without dimensions returns one property-level total row.
+    if (!params.dimensions.length) {
+      log.requests += 1;
+      const rows = ((await transport(body)).rows ?? []).map(row => toRow(row));
+      log.rowsRetrieved += rows.length;
+      return { rows, requests: 1, truncated: false, id };
+    }
+    const limit = rowLimit(); const pages = maxPages(); const rows: KeyedRow[] = []; const seen = new Set<string>();
+    for (let page = 0; page < pages; page += 1) {
+      log.requests += 1;
+      const batch = (await transport({ ...body, rowLimit: limit, startRow: page * limit })).rows ?? [];
+      for (const raw of batch) { const row = toRow(raw); if (!seen.has(row.key)) { seen.add(row.key); rows.push(row); } }
+      log.rowsRetrieved += batch.length;
+      if (batch.length < limit) return { rows, requests: page + 1, truncated: false, id };
+    }
+    return { rows, requests: pages, truncated: true, id };
+  })();
+  pending.set(key, promise);
+  const settled = () => { if (pending.get(key) === promise) pending.delete(key); };
+  promise.then(result => { cache().set(key, result, 256 + result.rows.reduce((sum, row) => sum + 112 + stringBytes(row.key), 0)); settled(); }, settled);
+  return promise;
+}
+
+function toRow(raw: GscRawRow): KeyedRow {
+  return { key: (raw.keys ?? []).join('\u241f'), clicks: raw.clicks ?? 0, impressions: raw.impressions ?? 0, ctr: raw.ctr ?? 0, position: raw.position ?? 0 };
+}
+
+// ---------------------------------------------------------------- math
+
+/** Sums clicks/impressions; CTR = clicks / impressions; position is impression-weighted. */
+export function aggregateRows(rows: readonly Metrics[]): Metrics {
+  const clicks = rows.reduce((sum, row) => sum + row.clicks, 0);
+  const impressions = rows.reduce((sum, row) => sum + row.impressions, 0);
+  return { clicks, impressions, ctr: impressions ? clicks / impressions : 0, position: impressions ? rows.reduce((sum, row) => sum + row.position * row.impressions, 0) / impressions : 0 };
+}
+const r2 = (value: number) => Math.round(value * 100) / 100;
+const r1 = (value: number) => Math.round(value * 10) / 10;
+const ctrPct = (ctr: number) => r2(ctr * 100);
+const pctChange = (current: number, previous: number) => previous ? ((current - previous) / previous) * 100 : null;
+const rounded1 = (value: number | null | undefined) => value === null || value === undefined ? null : r1(value);
+
+function pathOf(page: string) { try { const url = new URL(page); return `${url.pathname}${url.search}` || '/'; } catch { return page; } }
+
+// ---------------------------------------------------------------- input schemas
+
+const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.');
+const comparison = z.enum(['none', 'previous_period', 'previous_month', 'previous_year', 'custom']).default('none');
+// Up to 1,000 records for the result table; Claude's own list is capped at 100 rows.
+const limit = z.number().int().min(1).max(1000).default(15);
+const CLAUDE_LIST_MAX = 100;
+const direction = z.enum(['desc', 'asc']).optional();
+const rowFilters = {
+  position_min: z.number().min(0).max(1000).optional(), position_max: z.number().min(0).max(1000).optional(),
+  min_clicks: z.number().min(0).optional(), min_impressions: z.number().min(0).optional(), min_ctr: z.number().min(0).max(100).optional(), max_ctr: z.number().min(0).max(100).optional(), high_impressions_low_ctr: z.boolean().optional(),
+  device: z.enum(['mobile', 'desktop', 'tablet']).optional(), country: z.string().trim().regex(/^[a-zA-Z]{3}$/, 'Use a 3-letter ISO country code, e.g. usa.').optional(),
+};
+const base = { start: date.optional(), end: date.optional(), comparison, comparison_start: date.optional(), comparison_end: date.optional() };
+const schemas = {
+  gsc_search_performance: z.object(base).strict(),
+  gsc_keyword_rankings: z.object({ ...base, ...rowFilters, query_contains: z.string().trim().min(1).max(120).optional(), query_excludes: z.string().trim().min(1).max(120).optional(), brand: z.enum(['all', 'branded', 'non_branded']).default('all'), sort_by: z.enum(['clicks', 'impressions', 'ctr', 'position', 'position_change', 'click_change']).default('clicks'), sort_direction: direction, include_distribution: z.boolean().default(false), limit }).strict(),
+  gsc_page_performance: z.object({ ...base, ...rowFilters, path_contains: z.string().trim().min(1).max(120).optional(), sort_by: z.enum(['clicks', 'impressions', 'ctr', 'position', 'click_change']).default('clicks'), sort_direction: direction, limit }).strict(),
+  gsc_breakdown: z.object({ ...base, dimension: z.enum(['device', 'country', 'searchAppearance']), limit }).strict(),
+  semrush_snapshot: z.object({ report: z.enum(['overview', 'keywords']).default('overview'), limit: z.number().int().min(1).max(50).default(20), snapshot: z.enum(['period', 'latest']).default('period') }).strict(),
+} as const;
+
+const rangeProps = {
+  start: { type: 'string', description: 'YYYY-MM-DD. Defaults to the start of the user-selected reporting period.' },
+  end: { type: 'string', description: 'YYYY-MM-DD, finalized data only. Defaults to the end of the user-selected reporting period.' },
+  comparison: { type: 'string', enum: ['none', 'previous_period', 'previous_month', 'previous_year', 'custom'], description: 'Default none. Request a comparison only when the user asks about change or a comparison. previous_period = the equal-length period immediately before (Nov 1–30 → Oct 2–31); it is NOT the previous calendar month. previous_month = the complete previous calendar month. previous_year = the same dates one year earlier. custom = comparison_start/comparison_end.' },
+  comparison_start: { type: 'string', description: 'YYYY-MM-DD, only with comparison=custom.' },
+  comparison_end: { type: 'string', description: 'YYYY-MM-DD, only with comparison=custom.' },
+};
+const limitProp = { type: 'integer', minimum: 1, maximum: 100, description: 'Number of records the user asked for (default 15). Set it to the number the user asks for. The result table shows exactly these records; everything retrieved stays available separately.' };
+const filterProps = {
+  sort_direction: { type: 'string', enum: ['desc', 'asc'], description: 'desc = highest first (default; for position: best first is asc).' },
+  position_min: { type: 'number', description: 'Only rows with average position at or below this rank number boundary (e.g. 11 for page two).' },
+  position_max: { type: 'number', description: 'Only rows with average position up to this value (e.g. 10 for page one).' },
+  min_clicks: { type: 'number' }, min_impressions: { type: 'number' }, min_ctr: { type: 'number', description: 'Percent, e.g. 2 for 2%.' }, max_ctr: { type: 'number', description: 'Percent.' }, high_impressions_low_ctr: { type: 'boolean', description: 'Only rows with high impressions and low CTR; code calculates and reports the thresholds.' },
+  device: { type: 'string', enum: ['mobile', 'desktop', 'tablet'] }, country: { type: 'string', description: '3-letter ISO country code, e.g. usa, jpn.' },
+};
+
+export const GSC_AI_TOOLS = [
+  { name: 'gsc_search_performance', description: 'Property-level Google Search Console totals (clicks, impressions, CTR, average position), the daily trend, the Monday-start weekly trend and, for ranges spanning several months, calendar-month totals (partial weeks/months kept and labelled) for a date range. Use for overall performance, totals, KPI summaries, monthly history and trends.', input_schema: { type: 'object', properties: { ...rangeProps }, additionalProperties: false } },
+  { name: 'gsc_keyword_rankings', description: 'Observed search query (keyword) performance with clicks, impressions, CTR and average position. Filtering (brand, text, position, thresholds, device, country) and sorting are applied by code to the complete retrieved data before the top records are selected. Optional ranking-position distribution and, with a comparison, keyword position movement. One call answers a keyword question.', input_schema: { type: 'object', properties: { ...rangeProps, query_contains: { type: 'string', description: 'Only queries containing this text.' }, query_excludes: { type: 'string', description: 'Exclude queries containing this text.' }, brand: { type: 'string', enum: ['all', 'branded', 'non_branded'], description: 'Brand classification uses the client brand rules maintained by code; never filter brand terms yourself.' }, sort_by: { type: 'string', enum: ['clicks', 'impressions', 'ctr', 'position', 'position_change', 'click_change'] }, ...filterProps, include_distribution: { type: 'boolean', description: 'Include the ranking-position distribution (only when the question asks about ranking distribution).' }, limit: limitProp }, additionalProperties: false } },
+  { name: 'gsc_page_performance', description: 'Landing page performance: pages with clicks, impressions, CTR and average position and, with a comparison, the pages that gained or lost the most clicks. Filtering and sorting are applied by code before the top records are selected. Use for page, URL, section or content questions.', input_schema: { type: 'object', properties: { ...rangeProps, path_contains: { type: 'string', description: 'Only page URLs containing this text, e.g. /products/.' }, sort_by: { type: 'string', enum: ['clicks', 'impressions', 'ctr', 'position', 'click_change'] }, ...filterProps, limit: limitProp }, additionalProperties: false } },
+  { name: 'gsc_breakdown', description: 'Performance split by device, country or search appearance, with shares of clicks and impressions. Use for device, mobile/desktop, country, market or search-feature questions.', input_schema: { type: 'object', properties: { ...rangeProps, dimension: { type: 'string', enum: ['device', 'country', 'searchAppearance'] }, limit: limitProp }, required: ['dimension'], additionalProperties: false } },
+] as const;
+
+/** Offered to Claude only when the question involves Semrush (stored snapshots, zero API units). */
+export const SEMRUSH_AI_TOOL = { name: 'semrush_snapshot', description: 'Stored Semrush snapshot for the client (no live Semrush request, no API units): estimated organic keywords, estimated organic traffic, traffic cost, Semrush rank, the Semrush ranking distribution and a limited keyword sample. Semrush values are third-party estimates; never add them to Search Console figures.', input_schema: { type: 'object', properties: { report: { type: 'string', enum: ['overview', 'keywords'] }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } } as const;
+
+// ---------------------------------------------------------------- results
+
+const METRIC_COLUMNS: DatasetColumn[] = [
+  { key: 'clicks', label: 'Clicks', type: 'integer' }, { key: 'impressions', label: 'Impressions', type: 'integer' },
+  { key: 'ctr_pct', label: 'CTR', type: 'percent' }, { key: 'avg_position', label: 'Avg position', type: 'position' },
+];
+const COMPARE_COLUMNS: DatasetColumn[] = [
+  { key: 'prev_clicks', label: 'Prev clicks', type: 'integer' }, { key: 'click_change', label: 'Click change', type: 'integer' },
+  { key: 'prev_position', label: 'Prev position', type: 'position' }, { key: 'position_change', label: 'Position change (+ = improved)', type: 'position' },
+];
+
+export type WeekRow = Metrics & { weekStart: string; first: string; last: string; days: number; complete: boolean };
+/** A calendar month clipped to the range; weekStart holds the month's first day so trend facts can treat it like a week. */
+export type MonthRow = WeekRow & { month: string; daysInMonth: number };
+export type SearchPerformanceDeckData = { kind: 'search_performance'; totals: Metrics; dateAggregate: Metrics; previousTotals: Metrics | null; trend: (Metrics & { date: string })[]; weekly: WeekRow[]; monthly: MonthRow[]; comparison: ResolvedComparison | null };
+export type PageDeckData = { kind: 'page_performance'; matching: number; observed: number; top: ResultRow[]; sortBy: string; direction: 'asc' | 'desc'; filters: string[]; criteria: string | null; comparison: boolean; gainingPages: number; losingPages: number; gainers: { page: string; first: number; last: number; change: number; changePct: number | null }[]; losers: { page: string; first: number; last: number; change: number; changePct: number | null }[]; resultDatasetId: string; fullDatasetId: string };
+export type BreakdownDeckData = { kind: 'breakdown'; dimension: 'device' | 'country' | 'searchAppearance'; limit?: number; rows: { label: string; code: string; clicks: number; impressions: number; clickShare: number; impressionShare: number }[] };
+export type ResultRow = { label: string; clicks: number; impressions: number; ctr: number; position: number | null; prevClicks?: number | null; clickChange?: number | null; prevPosition?: number | null; positionChange?: number | null; brand?: string };
+export type KeywordDeckData = { kind: 'keyword_rankings'; observed: number; matching: number; buckets: { bucket: string; count: number }[]; exactPositionOne: number; distributionIncluded: boolean; top: ResultRow[]; sortBy: string; direction: 'asc' | 'desc'; filters: string[]; criteria: string | null; brand: { filter: 'branded' | 'non_branded'; configured: number; inferred: number; configuredExamples: string[]; inferredExamples: string[]; inferredRule: string; version: string } | null; resultDatasetId: string; fullDatasetId: string };
+export type SemrushDeckData = { kind: 'semrush_snapshot'; period: string | null; snapshotType: string; retrievedAt: string; coverage: string; notes: string[]; aggregate: { label: string; value: number | null; cite: string }[]; keywords: { keyword: string; position: number | null; searchVolume: number | null; traffic: number | null; url: string }[] };
+export type ToolOutcome = {
+  tool: ToolName; input: Record<string, unknown>; range: Range; comparison: ResolvedComparison | null; comparisonNote: string | null;
+  summary: Record<string, unknown>; datasets: StoredDataset[]; deckData: SearchPerformanceDeckData | PageDeckData | BreakdownDeckData | KeywordDeckData | SemrushDeckData | null;
+  recordsRetrieved: number; recordsSentToClaude: number; gscRequests: number; cacheHits: number; truncated: boolean;
+  /** True when an identical earlier call in the same interaction supplied this outcome. */
+  duplicate?: boolean;
+};
+type ToolResult = Omit<ToolOutcome, 'gscRequests' | 'cacheHits' | 'recordsRetrieved' | 'input' | 'comparisonNote' | 'duplicate'>;
+
+function coverageNote(truncated: boolean, rows: number, scope: string) {
+  const noun = ({ 'query rows': 'keywords', 'page rows': 'pages', 'device rows': 'device types', 'country rows': 'countries', 'searchAppearance rows': 'search appearance types' } as Record<string, string>)[scope] ?? scope;
+  return truncated
+    ? `Incomplete: retrieval stopped at the configured limit after ${rows.toLocaleString('en-US')} ${noun}; Search Console has more.`
+    : `All ${rows.toLocaleString('en-US')} ${noun} Search Console reported for this period.${noun === 'keywords' || noun === 'pages' ? ' Google does not report anonymized queries, so these are observed searches, not every ranking.' : ''}`;
+}
+
+/** Exact values for datasets: tables round for display, CSV exports keep these. */
+function metricCells(row: Metrics) { return { clicks: row.clicks, impressions: row.impressions, ctr_pct: row.ctr * 100, avg_position: row.impressions ? row.position : null }; }
+/** Rounded values for the compact summaries Claude reads. */
+function summaryCells(row: Metrics) { return [row.clicks, row.impressions, ctrPct(row.ctr), row.impressions ? r2(row.position) : null]; }
+
+type CompareCells = { prev_clicks: number | null; click_change: number | null; prev_position: number | null; position_change: number | null };
+function compareCells(current: KeyedRow | undefined, previous: KeyedRow | undefined): CompareCells {
+  return {
+    prev_clicks: previous ? previous.clicks : null,
+    click_change: (current?.clicks ?? 0) - (previous?.clicks ?? 0),
+    prev_position: previous ? previous.position : null,
+    // Positive = moved up (a lower position number is better).
+    position_change: current && previous && current.position > 0 && previous.position > 0 ? previous.position - current.position : null,
+  };
+}
+
+const RANK_BUCKETS: [string, (p: number) => boolean][] = [['1-3', p => p <= 3], ['4-10', p => p > 3 && p <= 10], ['11-20', p => p > 10 && p <= 20], ['21-50', p => p > 20 && p <= 50], ['51-100', p => p > 50 && p <= 100], ['>100', p => p > 100]];
+function distribution(rows: readonly KeyedRow[]) {
+  const ranked = rows.filter(row => row.position > 0);
+  return {
+    exclusive_buckets: Object.fromEntries(RANK_BUCKETS.map(([label, test]) => [label, ranked.filter(row => test(row.position)).length])),
+    cumulative: { top3: ranked.filter(row => row.position <= 3).length, top10: ranked.filter(row => row.position <= 10).length, top20: ranked.filter(row => row.position <= 20).length, top50: ranked.filter(row => row.position <= 50).length, top100: ranked.filter(row => row.position <= 100).length },
+    exact_position_1: countExactPositionOne(ranked),
+  };
+}
+
+const MOVER_MIN_IMPRESSIONS = 100;
+const RANK_TOP = 5;
+/** Rank metric named after the list's sort order, so a rank always says which metric it ranks: clicks_rank, impressions_rank, position_rank… */
+const rankMetric = (sortBy: string) => `${sortBy === 'click_change' ? 'clicks_change' : sortBy}_rank`;
+/**
+ * Code-computed orderings of the rows listed to Claude, so superlatives ("highest CTR",
+ * "best position") never rest on the model reading a table by eye. Ties keep list order.
+ */
+export function listRankings(rows: readonly { cite: string; row: Metrics }[]) {
+  if (rows.length < 3) return null;
+  const order = (value: (row: Metrics) => number, ascending: boolean, eligible: (row: Metrics) => boolean = () => true) =>
+    rows.filter(item => eligible(item.row)).map((item, index) => ({ ...item, index })).sort((a, b) => (ascending ? value(a.row) - value(b.row) : value(b.row) - value(a.row)) || a.index - b.index).slice(0, RANK_TOP).map(item => item.cite);
+  const shown = (row: Metrics) => row.impressions > 0;
+  return {
+    note: `Orderings of the ${rows.length} listed rows only (first ${RANK_TOP} of each), computed by code. Any highest/lowest/best/worst/most/least/leading claim about these rows must come from these orderings or the list's own sort order.`,
+    clicks_highest_first: order(row => row.clicks, false), impressions_highest_first: order(row => row.impressions, false),
+    ctr_highest_first: order(row => row.ctr, false, shown), ctr_lowest_first: order(row => row.ctr, true, shown),
+    position_best_first: order(row => row.position, true, shown), position_worst_first: order(row => row.position, false, shown),
+  };
+}
+export const CITATION_GUIDE = 'Write every metric value as a citation token {{metric:cite}} built from the cite keys below, e.g. {{clicks:total}}, {{position:week:2026-11-02}}. Change metrics render their own direction words: {{clicks_change_pct:total}} renders as "5.9% lower" and the absolute change {{clicks_change:total}} as "8,025 more"; add |abs for the bare magnitude after a verb such as rose/fell ({{clicks_change:total|abs}} → "8,025"). Never type a metric value yourself.';
+const CHANGE_METRICS = ['clicks_change', 'clicks_change_pct', 'impressions_change_pct', 'ctr_change_pp', 'position_change'];
+
+// ---------------------------------------------------------------- session
+
+type Entity = { dimension: string; value: string; label: string };
+type ComparisonRef = { kind: ResolvedComparison['kind']; label: string; range: Range };
+type ToolInput = Record<string, unknown> & { start?: string; end?: string; comparison: ComparisonKind; comparison_start?: string; comparison_end?: string };
+export type GscToolSessionOptions = { log?: GscRequestLog; policy?: ComparisonPolicy | null; clientId?: string };
+
+export class GscToolSession {
+  readonly outcomes: ToolOutcome[] = [];
+  readonly evidence = new EvidenceRegistry();
+  readonly log: GscRequestLog;
+  readonly policy: ComparisonPolicy | null;
+  readonly clientId: string;
+  /** Identical tool calls in one interaction are answered once (request deduplication). */
+  private readonly executed = new Map<string, ToolOutcome>();
+  constructor(readonly defaultRange: Range, readonly owner: string, options: GscToolSessionOptions | GscRequestLog = {}) {
+    const opts = options instanceof GscRequestLog ? { log: options } : options;
+    this.log = opts.log ?? new GscRequestLog(); this.policy = opts.policy ?? null; this.clientId = opts.clientId ?? DEFAULT_CLIENT_ID;
+  }
+
+  /** Evidence from an earlier answer in the same conversation, so its cite keys stay valid. */
+  preloadEvidence(records: readonly Evidence[]) { for (const record of records) this.evidence.add(record); }
+
+  async execute(name: string, rawInput: unknown): Promise<ToolOutcome> {
+    if (!(name in schemas)) throw new ToolInputError(`Unknown tool ${name}.`);
+    const parsed = schemas[name as ToolName].safeParse(rawInput ?? {});
+    if (!parsed.success) throw new ToolInputError(parsed.error.issues.map(issue => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; '));
+    const input = parsed.data as ToolInput;
+    if (name === 'semrush_snapshot') return this.remember(name, input, await this.semrushSnapshot(input as never));
+    const range = { start: input.start ?? this.defaultRange.start, end: input.end ?? this.defaultRange.end };
+    const dedupeKey = JSON.stringify([name, { ...input, start: range.start, end: range.end }]);
+    const earlier = this.executed.get(dedupeKey);
+    if (earlier) { this.log.cacheHits += 1; return { ...earlier, gscRequests: 0, cacheHits: 1, recordsRetrieved: 0, duplicate: true }; }
+    if (range.start > range.end) throw new ToolInputError('start must be on or before end.');
+    if (range.end > cutoffDate()) throw new ToolInputError(`GSC data is finalized through ${cutoffDate()}.`);
+    if (dayCount(range) > RETENTION_DAYS) throw new ToolInputError('GSC retains about 16 months of data; use a shorter range.');
+    if (input.position_min !== undefined && input.position_max !== undefined && Number(input.position_min) > Number(input.position_max)) throw new ToolInputError('position_min must not exceed position_max.');
+    const needsComparison = (name === 'gsc_keyword_rankings' && /change/.test(String(input.sort_by))) || (name === 'gsc_page_performance' && input.sort_by === 'click_change');
+    let { comparison: resolved, note } = this.chooseComparison(input, range, needsComparison);
+    // A comparison period that Search Console no longer keeps would be incomplete, so it is stated instead of shown.
+    const oldest = new Date(`${cutoffDate()}T00:00:00Z`); oldest.setUTCDate(oldest.getUTCDate() - RETENTION_DAYS);
+    if (resolved && resolved.range.start < iso(oldest)) { note = `${NO_COMPARISON} Search Console keeps about 16 months of data, which does not cover ${formatRange(resolved.range)}.`; resolved = null; }
+    const before = { requests: this.log.requests, cacheHits: this.log.cacheHits, rows: this.log.rowsRetrieved };
+    let outcome: ToolResult;
+    if (name === 'gsc_search_performance') outcome = await this.searchPerformance(range, resolved);
+    else if (name === 'gsc_breakdown') outcome = await this.breakdown(range, resolved, input as never);
+    // Keyword and page lists can hold hundreds of thousands of rows, so only a few are processed at once.
+    else outcome = await withLargeRequestSlot(() => name === 'gsc_keyword_rankings' ? this.keywordRankings(range, resolved, input as never) : this.pagePerformance(range, resolved, input as never));
+    outcome.summary.comparison_period = resolved ? { kind: resolved.kind, label: resolved.label, start: resolved.range.start, end: resolved.range.end } : 'none';
+    if (note) outcome.summary.comparison_note = note;
+    const result: ToolOutcome = { ...outcome, input, comparisonNote: note, gscRequests: this.log.requests - before.requests, cacheHits: this.log.cacheHits - before.cacheHits, recordsRetrieved: this.log.rowsRetrieved - before.rows };
+    this.outcomes.push(result);
+    this.executed.set(dedupeKey, result);
+    return result;
+  }
+
+  private remember(name: string, input: ToolInput, outcome: ToolResult): ToolOutcome {
+    const key = JSON.stringify([name, input]);
+    const earlier = this.executed.get(key);
+    if (earlier) return { ...earlier, duplicate: true, gscRequests: 0, cacheHits: 0, recordsRetrieved: 0 };
+    const result: ToolOutcome = { ...outcome, input, comparisonNote: null, gscRequests: 0, cacheHits: 0, recordsRetrieved: outcome.recordsSentToClaude };
+    this.outcomes.push(result); this.executed.set(key, result);
+    return result;
+  }
+
+  /**
+   * Applies the question's comparison policy to the model's requested
+   * comparison: no comparison unless the question asks for one (or a
+   * change-based sort needs one), and an explicitly named type always wins.
+   */
+  private chooseComparison(input: ToolInput, range: Range, needed: boolean): { comparison: ResolvedComparison | null; note: string | null } {
+    let kind: ComparisonKind = input.comparison;
+    let custom: Partial<Range> | undefined = input.comparison_start || input.comparison_end ? { start: input.comparison_start, end: input.comparison_end } : undefined;
+    let note: string | null = null;
+    const policy = this.policy;
+    if (policy) {
+      if (!policy.requested && !needed) {
+        if (kind !== 'none') note = `Comparison not retrieved: the question does not ask for one (${policy.reason}).`;
+        kind = 'none';
+      } else if (policy.kind) {
+        if (kind !== 'none' && kind !== policy.kind) note = `Comparison set to ${policy.kind.replace('_', ' ')} because the ${policy.reason}.`;
+        kind = policy.kind; if (policy.kind === 'custom') custom = policy.custom;
+      }
+    }
+    // Change asked for without naming a period: whole-month reports use complete calendar months, not equal day counts.
+    const unnamed = Boolean(policy && policy.requested && !policy.kind) && kind === 'previous_period';
+    if ((kind === 'none' && needed) || (unnamed && wholeMonths(range))) {
+      const added = kind === 'none';
+      const fallback = defaultComparison(range); kind = fallback.kind; custom = fallback.custom;
+      if (added) note = `${kind === 'previous_period' ? 'Previous equivalent-length period' : 'Preceding complete calendar month' + (custom ? 's' : '')} added because a change-based sort was requested.`;
+    }
+    try { return { comparison: resolveComparison(range, kind, custom), note }; }
+    catch (error) { throw new ToolInputError((error as Error).message); }
+  }
+
+  private register(key: string, metric: string, value: number | null, unit: EvidenceUnit, period: Range, entity: Entity, source: ToolName, comparison?: { ref: ComparisonRef; currentValue: number; previousValue: number }) {
+    if (value === null || !Number.isFinite(value)) return;
+    this.evidence.add({
+      key, metric, family: familyOf(metric), value, unit, period, entity, source,
+      ...(comparison ? { comparison: { kind: comparison.ref.kind, label: comparison.ref.label, period: { ...comparison.ref.range, label: formatRange(comparison.ref.range) }, currentValue: comparison.currentValue, previousValue: comparison.previousValue } } : {}),
+    });
+  }
+
+  /** Thresholds of a "high impressions, low CTR" selection, citable like any other figure. */
+  private registerCriteria(criteria: LowCtrCriteria, range: Range, entity: Entity, source: ToolName) {
+    this.register('impressions_threshold:criteria', 'impressions_threshold', criteria.minImpressions, 'count', range, entity, source);
+    this.register('ctr_threshold:criteria', 'ctr_threshold', criteria.maxCtr * 100, 'percent', range, entity, source);
+  }
+
+  private registerText(key: string, metric: string, text: string, value: number, period: Range, entity: Entity, source: ToolName) {
+    this.evidence.add({ key, metric, family: familyOf(metric), value, unit: 'text', text, period, entity, source });
+  }
+
+  /** Registers deterministic patterns and ranges (method: TREND_METHOD) and returns the summary block for Claude. */
+  private registerTrendFacts(facts: TrendFacts, kind: PeriodKind, source: ToolName): Record<string, unknown> {
+    const suffix = kind === 'week' ? 'full-weeks' : 'full-months';
+    const spanRange = { start: facts.span.start, end: facts.span.end };
+    const spanEntity: Entity = { dimension: kind === 'week' ? 'full_weeks' : 'full_months', value: `${facts.span.start}..${facts.span.end}`, label: `${kind === 'week' ? 'full weeks' : 'full months'} ${facts.span.label}` };
+    const unitOf: Record<TrendMetric, EvidenceUnit> = { clicks: 'count', impressions: 'count', ctr: 'percent', position: 'position' };
+    const periodEntity = (row: WeekRow, which: string): Entity => ({ dimension: kind, value: row.weekStart, label: `${which} ${kind === 'week' ? 'full week' : 'full month'} (${periodLabel(row, kind)})` });
+    const cites: Record<string, Record<string, string>> = {};
+    const preview: Record<string, string> = {};
+    for (const item of facts.metrics) {
+      const m = item.metric;
+      this.registerText(`${m}_pattern:${suffix}`, `${m}_pattern`, item.pattern, item.directions.length, spanRange, spanEntity, source);
+      this.register(`${m}_min:${suffix}`, `${m}_min`, metricValue(m, item.lowest), unitOf[m], { start: item.lowest.first, end: item.lowest.last }, periodEntity(item.lowest, 'lowest'), source);
+      this.register(`${m}_max:${suffix}`, `${m}_max`, metricValue(m, item.highest), unitOf[m], { start: item.highest.first, end: item.highest.last }, periodEntity(item.highest, 'highest'), source);
+      cites[m] = { pattern: `${m}_pattern:${suffix}`, [`lowest_${kind}`]: `${m}_min:${suffix}`, [`highest_${kind}`]: `${m}_max:${suffix}`, [`first_to_last_full_${kind}`]: `${m === 'ctr' ? 'ctr_change_pp' : m === 'position' ? 'position_change' : `${m}_change_pct`}:${kind}s:first-to-last` };
+      preview[`${m}_pattern:${suffix}`] = item.pattern;
+    }
+    if (facts.weekdayWeekend && kind === 'week') {
+      const dayType = (value: string, label: string): Entity => ({ dimension: 'day_type', value, label });
+      this.registerText(`clicks_weekday_pattern:${suffix}`, 'clicks_weekday_pattern', facts.weekdayWeekend.text, facts.weekdayWeekend.weeksWeekdaysAbove, spanRange, spanEntity, source);
+      this.register('clicks_avg:weekdays', 'clicks_avg', facts.weekdayWeekend.weekdayAvg, 'count', spanRange, dayType('weekday', `average clicks per weekday (Mon–Fri), ${facts.span.label}`), source);
+      this.register('clicks_avg:weekend-days', 'clicks_avg', facts.weekdayWeekend.weekendAvg, 'count', spanRange, dayType('weekend', `average clicks per weekend day (Sat–Sun), ${facts.span.label}`), source);
+      cites.weekday_weekend = { pattern: `clicks_weekday_pattern:${suffix}`, weekday_average_clicks: 'clicks_avg:weekdays', weekend_average_clicks: 'clicks_avg:weekend-days' };
+      preview[`clicks_weekday_pattern:${suffix}`] = facts.weekdayWeekend.text;
+    }
+    return {
+      method: TREND_METHOD,
+      wording_rule: `Describe trends only with these cited patterns, ranges and changes, e.g. "Clicks {{clicks_pattern:${suffix}}}" or "CTR ranged from {{ctr_min:${suffix}}} to {{ctr_max:${suffix}}}". Do not use characterisations such as steady, stable, flat, sharp, significant, dramatic, gradual, slight or modest: no tool result defines them.`,
+      cites, pattern_text: preview,
+    };
+  }
+
+  private registerMetrics(scope: string, row: Metrics, period: Range, entity: Entity, source: ToolName) {
+    this.register(`clicks:${scope}`, 'clicks', row.clicks, 'count', period, entity, source);
+    this.register(`impressions:${scope}`, 'impressions', row.impressions, 'count', period, entity, source);
+    this.register(`ctr:${scope}`, 'ctr', row.ctr * 100, 'percent', period, entity, source);
+    if (row.impressions) this.register(`position:${scope}`, 'position', row.position, 'position', period, entity, source);
+  }
+
+  private registerChanges(scope: string, current: Metrics, previous: Metrics, period: Range, entity: Entity, source: ToolName, ref: ComparisonRef) {
+    this.register(`clicks_change:${scope}`, 'clicks_change', current.clicks - previous.clicks, 'count_change', period, entity, source, { ref, currentValue: current.clicks, previousValue: previous.clicks });
+    this.register(`clicks_change_pct:${scope}`, 'clicks_change_pct', pctChange(current.clicks, previous.clicks), 'percent_change', period, entity, source, { ref, currentValue: current.clicks, previousValue: previous.clicks });
+    this.register(`impressions_change_pct:${scope}`, 'impressions_change_pct', pctChange(current.impressions, previous.impressions), 'percent_change', period, entity, source, { ref, currentValue: current.impressions, previousValue: previous.impressions });
+    this.register(`ctr_change_pp:${scope}`, 'ctr_change_pp', (current.ctr - previous.ctr) * 100, 'percentage_points', period, entity, source, { ref, currentValue: current.ctr * 100, previousValue: previous.ctr * 100 });
+    if (current.impressions && previous.impressions) this.register(`position_change:${scope}`, 'position_change', current.position - previous.position, 'position_change', period, entity, source, { ref, currentValue: current.position, previousValue: previous.position });
+  }
+
+  private async searchPerformance(range: Range, resolved: ResolvedComparison | null): Promise<ToolResult> {
+    const source = 'gsc_search_performance' as const;
+    const [total, trend, previousTotal] = await Promise.all([
+      fetchRows(this.log, { ...range, dimensions: [] }),
+      fetchRows(this.log, { ...range, dimensions: ['date'] }),
+      resolved ? fetchRows(this.log, { ...resolved.range, dimensions: [] }) : Promise.resolve(null),
+    ]);
+    const trendRows = trend.rows.map(row => ({ ...row, date: row.key })).sort((a, b) => a.date.localeCompare(b.date));
+    const dateAggregate = aggregateRows(trendRows);
+    // Property totals come from the dimensionless GSC query; the date-level
+    // aggregate is the fallback and the cross-check.
+    const strip = (row: KeyedRow): Metrics => ({ clicks: row.clicks, impressions: row.impressions, ctr: row.ctr, position: row.position });
+    const totals = total.rows[0] ? strip(total.rows[0]) : dateAggregate;
+    const previousTotals = previousTotal ? (previousTotal.rows[0] ? strip(previousTotal.rows[0]) : aggregateRows([])) : null;
+
+    const property: Entity = { dimension: 'property', value: 'property', label: 'property total' };
+    this.registerMetrics('total', totals, range, property, source);
+    if (previousTotals && resolved) {
+      this.registerMetrics('comparison', previousTotals, resolved.range, property, source);
+      this.registerChanges('total', totals, previousTotals, range, property, source, resolved);
+    }
+    for (const row of trendRows) this.registerMetrics(`day:${row.date}`, row, { start: row.date, end: row.date }, { dimension: 'day', value: row.date, label: formatRange({ start: row.date, end: row.date }) }, source);
+
+    const weeks = weeklyRows(trendRows);
+    const weekLabel = (week: WeekRow) => `${formatRange({ start: week.first, end: week.last })}${week.complete ? '' : ` (partial week: ${week.days} of 7 days)`}`;
+    const weekEntity = (week: WeekRow): Entity => ({ dimension: 'week', value: week.weekStart, label: weekLabel(week) });
+    for (const week of weeks) this.registerMetrics(`week:${week.weekStart}`, week, { start: week.first, end: week.last }, weekEntity(week), source);
+    const full = weeks.filter(week => week.complete);
+    const weekRef = (week: WeekRow, label: string): ComparisonRef => ({ kind: 'custom', label: `${label}, ${formatRange({ start: week.first, end: week.last })}`, range: { start: week.first, end: week.last } });
+    full.slice(1).forEach((week, index) => this.registerChanges(`week:${week.weekStart}`, week, full[index], { start: week.first, end: week.last }, weekEntity(week), source, weekRef(full[index], 'previous full week')));
+    if (full.length >= 2) {
+      const first = full[0]; const last = full[full.length - 1];
+      this.registerChanges('weeks:first-to-last', last, first, { start: last.first, end: last.last }, { dimension: 'week', value: last.weekStart, label: `last full week (${formatRange({ start: last.first, end: last.last })}) vs first full week` }, source, weekRef(first, 'first full week'));
+    }
+
+    // Deterministic patterns, ranges and weekday/weekend facts (method in lib/trend-facts.ts).
+    const facts = trendFacts(weeks, trendRows);
+    const factsSummary = facts ? this.registerTrendFacts(facts, 'week', source) : null;
+
+    // Calendar months, for ranges that span more than one month (e.g. "last 12 complete months").
+    const months = range.start.slice(0, 7) === range.end.slice(0, 7) ? [] : monthlyRows(trendRows, range);
+    const monthLabel = (month: MonthRow) => `${periodLabel(month, 'month')}${month.complete ? '' : ` (partial month: ${month.days} of ${month.daysInMonth} days)`}`;
+    const monthEntity = (month: MonthRow): Entity => ({ dimension: 'month', value: month.month, label: monthLabel(month) });
+    const monthRef = (month: MonthRow, label: string): ComparisonRef => ({ kind: 'custom', label: `${label}, ${periodLabel(month, 'month')}`, range: { start: month.first, end: month.last } });
+    for (const month of months) this.registerMetrics(`month:${month.month}`, month, { start: month.first, end: month.last }, monthEntity(month), source);
+    const fullMonths = months.filter(month => month.complete);
+    fullMonths.slice(1).forEach((month, index) => this.registerChanges(`month:${month.month}`, month, fullMonths[index], { start: month.first, end: month.last }, monthEntity(month), source, monthRef(fullMonths[index], 'previous full month')));
+    let monthlySummary: Record<string, unknown> | null = null;
+    if (months.length) {
+      let peakCite: string | null = null;
+      if (fullMonths.length >= 2) {
+        const first = fullMonths[0]; const last = fullMonths[fullMonths.length - 1];
+        this.registerChanges('months:first-to-last', last, first, { start: last.first, end: last.last }, { dimension: 'month', value: last.month, label: `last full month (${periodLabel(last, 'month')}) vs first full month` }, source, monthRef(first, 'first full month'));
+        // Every full month against the full month with the most clicks.
+        const peak = fullMonths.reduce((best, month) => (month.clicks > best.clicks ? month : best));
+        peakCite = `month:${peak.month}`;
+        for (const month of fullMonths) if (month !== peak) this.registerChanges(`month:${month.month}:vs-peak-clicks`, month, peak, { start: month.first, end: month.last }, monthEntity(month), source, monthRef(peak, 'highest-clicks full month'));
+      }
+      const monthFacts = trendFacts(months, trendRows, 'month');
+      monthlySummary = {
+        note: 'Calendar months clipped to the period. Partial months (full_month=false) are kept and labelled; their totals cover fewer days and must not be compared with full months. Month-over-month changes compare consecutive FULL months only. Average position: lower is better.',
+        columns: ['cite', 'month', 'days', 'full_month', 'clicks', 'impressions', 'ctr_pct', 'avg_position'],
+        rows: months.map(month => [`month:${month.month}`, periodLabel(month, 'month'), month.days, month.complete, ...summaryCells(month)]),
+        changes: fullMonths.length >= 2 ? {
+          month_over_month_cites: fullMonths.slice(1).map(month => `month:${month.month}`), first_to_last_full_month_cite: 'months:first-to-last',
+          highest_clicks_full_month: peakCite, versus_highest_clicks_month: 'month:<YYYY-MM>:vs-peak-clicks, e.g. {{clicks_change_pct:month:<YYYY-MM>:vs-peak-clicks}} compares that full month with the highest-clicks full month',
+          change_metrics: CHANGE_METRICS,
+        } : null,
+        ...(monthFacts ? { trend_facts: this.registerTrendFacts(monthFacts, 'month', source) } : {}),
+      };
+    }
+    // Long ranges: monthly rows go to Claude; weekly and daily rows stay in the tables (token limit).
+    const long = months.length > 2;
+
+    const daily = trendRows.length <= 45;
+    const byClicks = [...trendRows].sort((a, b) => b.clicks - a.clicks);
+    const summary: Record<string, unknown> = {
+      tool: source, period: { ...range, label: describePeriod(range) }, data_scope: 'Property-level totals from Google Search Console (web search, finalized data).', citation_guide: CITATION_GUIDE,
+      totals: { cite: 'total', columns: ['clicks', 'impressions', 'ctr_pct', 'avg_position'], values: summaryCells(totals) },
+      ...(monthlySummary ? { monthly_trend: monthlySummary } : {}),
+      weekly_trend: long ? { note: `${weeks.length} Monday–Sunday weeks are in the weekly table shown to the user; they are not listed here because the range is long. Use the monthly trend.` } : {
+        note: 'Monday-start weeks clipped to the period. Partial weeks (full_week=false) are kept and labelled; their totals cover fewer days and must not be compared with full weeks. Week-over-week changes compare consecutive FULL weeks only. Average position: lower is better.',
+        columns: ['cite', 'period', 'days', 'full_week', 'clicks', 'impressions', 'ctr_pct', 'avg_position'],
+        rows: weeks.map(week => [`week:${week.weekStart}`, formatRange({ start: week.first, end: week.last }), week.days, week.complete, ...summaryCells(week)]),
+        changes: full.length >= 2 ? { week_over_week_cites: full.slice(1).map(week => `week:${week.weekStart}`), first_to_last_full_week_cite: 'weeks:first-to-last', change_metrics: CHANGE_METRICS } : null,
+      },
+      ...(daily ? { daily_trend: { columns: ['cite', 'clicks', 'impressions', 'ctr_pct', 'avg_position'], rows: trendRows.map(row => [`day:${row.date}`, ...summaryCells(row)]) } } : {}),
+      ...(factsSummary && !long ? { trend_facts: factsSummary } : {}),
+      trend_highlights: byClicks.length ? { highest_clicks_day: `day:${byClicks[0].date}`, lowest_clicks_day: `day:${byClicks[byClicks.length - 1].date}` } : null,
+      coverage: { days_returned: trendRows.length, days_in_period: dayCount(range) },
+    };
+    if (previousTotals && resolved) summary.comparison = { cite: 'comparison', cite_example: '{{clicks:comparison}}, {{ctr:comparison}}', period_label: resolved.label, values: summaryCells(previousTotals), change_cite: 'total', change_metrics: CHANGE_METRICS };
+
+    const weeklyDataset = saveDataset({
+      owner: this.owner, kind: 'weekly_trend', title: 'Weekly search performance', range,
+      columns: [
+        { key: 'period', label: 'Week', type: 'text', width: 'label', sortKey: 'week_start' }, { key: 'days', label: 'Days', type: 'text', width: 'label', sortKey: 'day_count' }, ...METRIC_COLUMNS,
+        { key: 'week_start', label: 'Week start (Monday)', type: 'text', exportOnly: true }, { key: 'first_day', label: 'First day', type: 'text', exportOnly: true },
+        { key: 'last_day', label: 'Last day', type: 'text', exportOnly: true }, { key: 'day_count', label: 'Days in period', type: 'integer', exportOnly: true },
+        { key: 'full_week', label: 'Full week', type: 'text', exportOnly: true },
+      ],
+      rows: weeks.map(week => ({ period: formatRange({ start: week.first, end: week.last }).replace(/, \d{4}$/, ''), days: week.complete ? '7 of 7' : `${week.days} of 7 · partial`, ...metricCells(week), week_start: week.weekStart, first_day: week.first, last_day: week.last, day_count: week.days, full_week: week.complete ? 'yes' : 'no' })),
+      coverage: { rows: weeks.length, gscRequests: trend.requests, truncated: false, note: 'Monday–Sunday weeks clipped to the selected period. Partial weeks are included and marked; their totals cover fewer days. Values are aggregated from daily Search Console data (CTR = clicks ÷ impressions; position impression-weighted).' },
+    });
+    const monthlyDataset = months.length ? saveDataset({
+      owner: this.owner, kind: 'monthly_trend', title: 'Monthly search performance', range,
+      columns: [
+        { key: 'period', label: 'Month', type: 'text', width: 'label', sortKey: 'month' }, { key: 'days', label: 'Days', type: 'text', width: 'label', sortKey: 'day_count' }, ...METRIC_COLUMNS,
+        { key: 'month', label: 'Month (YYYY-MM)', type: 'text', exportOnly: true }, { key: 'first_day', label: 'First day', type: 'text', exportOnly: true },
+        { key: 'last_day', label: 'Last day', type: 'text', exportOnly: true }, { key: 'day_count', label: 'Days in period', type: 'integer', exportOnly: true },
+        { key: 'full_month', label: 'Full month', type: 'text', exportOnly: true },
+      ],
+      rows: months.map(month => ({ period: periodLabel(month, 'month'), days: month.complete ? `${month.days} of ${month.daysInMonth}` : `${month.days} of ${month.daysInMonth} · partial`, ...metricCells(month), month: month.month, first_day: month.first, last_day: month.last, day_count: month.days, full_month: month.complete ? 'yes' : 'no' })),
+      coverage: { rows: months.length, gscRequests: trend.requests, truncated: false, note: 'Calendar months clipped to the selected period. Partial months are included and marked. Values are aggregated from daily Search Console data (CTR = clicks ÷ impressions; position impression-weighted).' },
+    }) : null;
+    const dataset = saveDataset({ owner: this.owner, kind: 'daily_trend', title: 'Daily search performance', range, columns: [{ key: 'date', label: 'Date', type: 'text', width: 'label' }, ...METRIC_COLUMNS], rows: trendRows.map(row => ({ date: row.date, ...metricCells(row) })), coverage: { rows: trendRows.length, gscRequests: total.requests + trend.requests + (previousTotal?.requests ?? 0), truncated: false, note: `${trendRows.length} of ${dayCount(range)} days reported by Search Console.` } });
+    return { tool: source, range, comparison: resolved, summary, datasets: [...(monthlyDataset ? [monthlyDataset] : []), weeklyDataset, dataset], deckData: { kind: 'search_performance', totals, dateAggregate, previousTotals, trend: trendRows, weekly: weeks, monthly: months, comparison: resolved }, recordsSentToClaude: (daily ? trendRows.length : 0) + (long ? 0 : weeks.length) + months.length + 1 + (previousTotals ? 1 : 0), truncated: false };
+  }
+
+  private async keywordRankings(range: Range, resolved: ResolvedComparison | null, input: RowToolInput & { query_contains?: string; query_excludes?: string; brand: BrandFilter; include_distribution: boolean }): Promise<ToolResult> {
+    const source = 'gsc_keyword_rankings' as const;
+    const gscFilters = gscFiltersFor(input, input.query_contains ? { dimension: 'query', operator: 'contains', expression: input.query_contains } : null);
+    const [current, previous] = await Promise.all([fetchRows(this.log, { ...range, dimensions: ['query'], filters: gscFilters }), resolved ? fetchRows(this.log, { ...resolved.range, dimensions: ['query'], filters: gscFilters }) : Promise.resolve(null)]);
+    const previousMap = new Map((previous?.rows ?? []).map(row => [row.key, row]));
+    const currentMap = new Map(current.rows.map(row => [row.key, row]));
+    const truncated = current.truncated || Boolean(previous?.truncated);
+
+    // 1. classify every retrieved query with the client's brand rules (code, not the model)
+    const matcher = brandMatcherFor(this.clientId);
+    const classified = current.rows.map(row => ({ row, brand: matcher.classify(row.key) }));
+    const counts = { configured: classified.filter(item => item.brand.basis === 'configured').length, inferred: classified.filter(item => item.brand.basis === 'inferred').length };
+    // 2. filter the complete dataset, 3. sort by the requested metric, 4. select the top N
+    const filters = rowFiltersOf(input, input.brand, input.query_excludes, input.query_contains);
+    const passing = classified.filter(item => passesFilters({ text: item.row.key, clicks: item.row.clicks, impressions: item.row.impressions, ctr: item.row.ctr, position: item.row.position, branded: item.brand.branded }, filters));
+    const criteria = input.high_impressions_low_ctr ? lowCtrCriteria(passing.map(item => item.row), statedLowCtr(input)) : null;
+    const matching = criteria ? passing.filter(item => isHighImpressionLowCtr(item.row, criteria)) : passing;
+    const toRow = (item: (typeof classified)[number]) => ({ query: item.row.key, ...metricCells(item.row), brand: brandLabel(item.brand.basis), brand_term: item.brand.term, ...(previous ? compareCells(item.row, previousMap.get(item.row.key)) : {}) });
+    const sorted = sortRows(matching.map(toRow), input.sort_by, input.sort_direction);
+    const direction = input.sort_direction ?? (input.sort_by === 'position' ? 'asc' : 'desc');
+    const top = sorted.slice(0, input.limit);
+    const claudeTop = top.slice(0, CLAUDE_LIST_MAX);
+
+    const observed: Entity = { dimension: 'query_set', value: input.query_contains ?? 'all', label: input.query_contains ? `observed queries containing "${input.query_contains}"` : 'observed queries' };
+    const matchingEntity: Entity = { dimension: 'query_set', value: 'matching', label: `keywords matching the request (${describeFilters(filters).join('; ') || 'no filters'})` };
+    const dist = distribution(matching.map(item => item.row));
+    this.register('keywords_observed:total', 'keywords_observed', current.rows.length, 'count', range, observed, source);
+    this.register('keywords_matching:total', 'keywords_matching', matching.length, 'count', range, matchingEntity, source);
+    if (criteria) this.registerCriteria(criteria, range, matchingEntity, source);
+    this.register('keywords_position_1:total', 'keywords_position_1', dist.exact_position_1, 'count', range, matchingEntity, source);
+    for (const [bucket, count] of Object.entries(dist.exclusive_buckets)) this.register(`keywords_in_positions:${bucket}`, 'keywords_in_positions', count, 'count', range, { ...matchingEntity, value: bucket, label: `matching keywords at positions ${bucket}` }, source);
+    if (input.brand !== 'all') {
+      this.register('keywords_branded_configured:total', 'keywords_branded_configured', counts.configured, 'count', range, { ...observed, label: 'retrieved queries matching configured brand terms' }, source);
+      this.register('keywords_branded_inferred:total', 'keywords_branded_inferred', counts.inferred, 'count', range, { ...observed, label: 'retrieved queries matching the inferred brand pattern' }, source);
+    }
+    const cites = new Map<string, string>();
+    const citeFor = (query: string) => {
+      const existing = cites.get(query); if (existing) return existing;
+      const id = `q${cites.size + 1}`; cites.set(query, id);
+      const row = currentMap.get(query); const entity: Entity = { dimension: 'query', value: query, label: `query "${query}"` };
+      const rank = sorted.findIndex(item => item.query === query) + 1;
+      if (rank > 0) this.register(`${rankMetric(input.sort_by)}:${id}`, rankMetric(input.sort_by), rank, 'rank', range, { ...entity, label: `${entity.label}, rank by ${input.sort_by} among ${sorted.length} matching keywords` }, source);
+      if (row) { this.registerMetrics(id, row, range, entity, source); const prior = previousMap.get(query); if (prior && resolved) { this.registerMetrics(`${id}:comparison`, prior, resolved.range, entity, source); this.registerChanges(id, row, prior, range, entity, source, resolved); } }
+      return id;
+    };
+    const columns = ['cite', 'query', 'clicks', 'impressions', 'ctr_pct', 'avg_position', ...(previous ? ['prev_position', 'position_change_plus_is_improved', 'click_change'] : [])];
+    const listed = claudeTop.map(row => [citeFor(row.query), row.query, ...summaryCells(currentMap.get(row.query)!), ...(previous ? [row.prev_position == null ? null : r2(row.prev_position), row.position_change == null ? null : r2(row.position_change), row.click_change ?? null] : [])]);
+    this.evidence.markListed('query', claudeTop.map(row => cites.get(row.query)!));
+    const filterText = describeFilters(filters);
+    const rules = matcher.rules;
+    // The most-searched matches of each kind, so the report details show what was classified by which rule.
+    const brandExamples = (basis: 'configured' | 'inferred') => classified.filter(item => item.brand.basis === basis).sort((a, b) => b.row.impressions - a.row.impressions).slice(0, 5).map(item => item.row.key);
+    const summary: Record<string, unknown> = {
+      tool: source, period: { ...range, label: describePeriod(range) }, citation_guide: CITATION_GUIDE, data_scope: 'Observed query rows from GSC. Anonymized queries are excluded, so query rows do not add up to property totals; do not present sums of these rows as site totals.',
+      request: { filters: filterText.length ? filterText : 'none', sorted_by: input.sort_by, direction: direction === 'asc' ? 'lowest first' : 'highest first', records_requested: input.limit, note: 'Filtering and sorting were applied by code to every retrieved keyword before the top records were selected. The user sees exactly these records in the result table.' },
+      ...(criteria ? { selection_criteria: criteriaSummary(criteria, 'keywords') } : {}),
+      observed_keywords: { cite: 'keywords_observed:total', value: current.rows.length },
+      matching_keywords: { cite: 'keywords_matching:total', value: matching.length },
+      ...(input.brand !== 'all' ? { brand_classification: { rule: 'Applied by code from the client brand rules (configured brand and product names, aliases and misspellings; plus an inferred pattern, reported separately). The configured list is not exhaustive. Never reclassify keywords yourself.', configured_matches: { cite: 'keywords_branded_configured:total', value: counts.configured }, inferred_matches: { cite: 'keywords_branded_inferred:total', value: counts.inferred } } } : {}),
+      ...(input.include_distribution ? { ranking_distribution: { ...dist, scope: 'matching keywords', cites: 'keywords_in_positions:<bucket> and keywords_position_1:total' } } : {}),
+      rank_cite: `{{${rankMetric(input.sort_by)}:<cite>}} renders the rank by ${input.sort_by}, e.g. "19th"; for other metrics use rankings_within_list. Never type an ordinal yourself.`,
+      top_keywords: { sorted_by: input.sort_by, direction, showing: `${listed.length} of ${matching.length}`, columns, rows: listed },
+      rankings_within_list: listRankings(claudeTop.map(row => ({ cite: cites.get(row.query)!, row: currentMap.get(row.query)! })).filter(item => item.row)),
+      coverage: { truncated, note: coverageNote(truncated, current.rows.length, 'query rows') },
+    };
+    let moversSent = 0;
+    if (previous && resolved) {
+      const matchingKeys = new Set(matching.map(item => item.row.key));
+      const both = current.rows.filter(row => matchingKeys.has(row.key) && previousMap.has(row.key));
+      const eligible = both.filter(row => row.impressions >= MOVER_MIN_IMPRESSIONS && (previousMap.get(row.key)?.impressions ?? 0) >= MOVER_MIN_IMPRESSIONS);
+      const moves = eligible.map(row => ({ row, gain: previousMap.get(row.key)!.position - row.position }));
+      const compact = (move: { row: KeyedRow }) => [citeFor(move.row.key), move.row.key, r2(move.row.position), r2(previousMap.get(move.row.key)!.position)];
+      const improved = moves.filter(move => move.gain > 0).sort((a, b) => b.gain - a.gain).slice(0, 10).map(compact);
+      const declined = moves.filter(move => move.gain < 0).sort((a, b) => a.gain - b.gain).slice(0, 10).map(compact);
+      moversSent = improved.length + declined.length;
+      summary.comparison = {
+        observed_keywords_previous: previous.rows.length,
+        movement: { matched_keywords: both.length, improved: both.filter(row => previousMap.get(row.key)!.position > row.position).length, declined: both.filter(row => previousMap.get(row.key)!.position < row.position).length, unchanged: both.filter(row => previousMap.get(row.key)!.position === row.position).length },
+        mover_columns: ['cite', 'query', 'position', 'prev_position'], biggest_position_gains: improved, biggest_position_declines: declined, movers_rule: `matching queries with at least ${MOVER_MIN_IMPRESSIONS} impressions in both periods`,
+      };
+    }
+    const gscRequests = current.requests + (previous?.requests ?? 0);
+    const metricWord = METRIC_LABEL[input.sort_by] ?? input.sort_by;
+    const brandWord = input.brand === 'non_branded' ? 'non-branded ' : input.brand === 'branded' ? 'branded ' : '';
+    const resultTitle = criteria ? `${top.length < matching.length ? `Top ${top.length} ` : ''}${brandWord}keywords with high impressions and low CTR`.replace(/^./, c => c.toUpperCase()) : `${top.length < matching.length ? `Top ${top.length} ` : ''}${brandWord}keywords by ${direction === 'asc' && input.sort_by !== 'position' ? 'lowest ' : ''}${metricWord}`.replace(/^./, c => c.toUpperCase());
+    const resultNote = `${criteria ? `${describeLowCtrCriteria(criteria, 'keywords')} ` : ''}${top.length.toLocaleString('en-US')} of ${matching.length.toLocaleString('en-US')} matching keywords${matching.length !== current.rows.length ? ` (from ${current.rows.length.toLocaleString('en-US')} retrieved)` : ''}, ${direction === 'asc' ? 'lowest' : 'highest'} ${metricWord} first.${truncated ? ' Retrieval reached the configured row limit, so more keywords exist in Search Console.' : ''}`;
+    const resultDataset = saveDataset({ owner: this.owner, kind: 'keywords_result', role: 'result', title: resultTitle, range, columns: [{ key: 'rank', label: '#', type: 'integer', width: 'rank' }, { key: 'query', label: 'Keyword', type: 'text', width: 'wide' }, ...METRIC_COLUMNS, ...(previous ? COMPARE_COLUMNS : [])], rows: top.map((row, index) => ({ rank: index + 1, ...row })) as Record<string, DatasetCell>[], coverage: { rows: top.length, gscRequests, truncated, note: resultNote } });
+    const fullRows = sortRows(classified.map(toRow), input.sort_by, input.sort_direction);
+    const fullDataset = saveDataset({ shared: { key: `keywords|${current.id}|${previous?.id ?? ''}|${createHash('sha256').update(JSON.stringify(rules)).digest('base64url')}`, rowKey: 'query' }, owner: this.owner, kind: 'keywords', role: 'full', title: 'All retrieved keywords', range, columns: [{ key: 'query', label: 'Keyword', type: 'text', width: 'wide' }, ...METRIC_COLUMNS, { key: 'brand', label: 'Brand classification', type: 'text', width: 'label' }, { key: 'brand_term', label: 'Matched brand term', type: 'text', exportOnly: true }, ...(previous ? COMPARE_COLUMNS : [])], rows: fullRows as Record<string, DatasetCell>[], coverage: { rows: fullRows.length, gscRequests, truncated, note: coverageNote(truncated, fullRows.length, 'query rows') } });
+    return {
+      tool: source, range, comparison: resolved, summary, datasets: [resultDataset, fullDataset],
+      deckData: {
+        kind: 'keyword_rankings', observed: current.rows.length, matching: matching.length, buckets: Object.entries(dist.exclusive_buckets).map(([bucket, count]) => ({ bucket, count })), exactPositionOne: dist.exact_position_1, distributionIncluded: input.include_distribution,
+        top: top.map(row => resultRow(row.query, row)), sortBy: input.sort_by, direction, filters: filterText, criteria: criteria ? describeLowCtrCriteria(criteria, 'keywords') : null,
+        brand: input.brand !== 'all' ? { filter: input.brand, ...counts, configuredExamples: brandExamples('configured'), inferredExamples: brandExamples('inferred'), inferredRule: rules.inferredPatterns.map(item => item.label).join('; '), version: rules.version } : null,
+        resultDatasetId: resultDataset.id, fullDatasetId: fullDataset.id,
+      },
+      recordsSentToClaude: listed.length + moversSent, truncated,
+    };
+  }
+
+  private async pagePerformance(range: Range, resolved: ResolvedComparison | null, input: RowToolInput & { path_contains?: string }): Promise<ToolResult> {
+    const source = 'gsc_page_performance' as const;
+    const gscFilters = gscFiltersFor(input, input.path_contains ? { dimension: 'page', operator: 'contains', expression: input.path_contains } : null);
+    const [current, previous] = await Promise.all([fetchRows(this.log, { ...range, dimensions: ['page'], filters: gscFilters }), resolved ? fetchRows(this.log, { ...resolved.range, dimensions: ['page'], filters: gscFilters }) : Promise.resolve(null)]);
+    const previousMap = new Map((previous?.rows ?? []).map(row => [row.key, row]));
+    const currentMap = new Map(current.rows.map(row => [row.key, row]));
+    const truncated = current.truncated || Boolean(previous?.truncated);
+    const empty = (key: string): KeyedRow => ({ key, clicks: 0, impressions: 0, ctr: 0, position: 0 });
+    const filters = rowFiltersOf(input, 'all');
+    const keys = new Set([...current.rows.map(row => row.key), ...(previous?.rows ?? []).map(row => row.key)]);
+    const allRows = [...keys].filter(key => currentMap.has(key) || previous).map(key => {
+      const row = currentMap.get(key) ?? empty(key);
+      const prior = previousMap.get(key);
+      return { page: key, ...metricCells(row), ...(previous ? { prev_clicks: prior?.clicks ?? 0, click_change: row.clicks - (prior?.clicks ?? 0), click_change_pct: prior?.clicks ? ((row.clicks - prior.clicks) / prior.clicks) * 100 : null } : {}) };
+    });
+    const passing = allRows.filter(row => { const metrics = currentMap.get(row.page) ?? empty(row.page); return passesFilters({ text: row.page, clicks: metrics.clicks, impressions: metrics.impressions, ctr: metrics.ctr, position: metrics.position }, filters); });
+    const criteria = input.high_impressions_low_ctr ? lowCtrCriteria(passing.map(row => currentMap.get(row.page) ?? empty(row.page)), statedLowCtr(input)) : null;
+    const rows = criteria ? passing.filter(row => isHighImpressionLowCtr(currentMap.get(row.page) ?? empty(row.page), criteria)) : passing;
+    const sorted = sortRows(rows, input.sort_by, input.sort_direction);
+    const direction = input.sort_direction ?? (input.sort_by === 'position' ? 'asc' : 'desc');
+    const top = sorted.slice(0, input.limit);
+    const claudeTop = top.slice(0, CLAUDE_LIST_MAX);
+    const cites = new Map<string, string>();
+    const citeFor = (page: string) => {
+      const existing = cites.get(page); if (existing) return existing;
+      const id = `p${cites.size + 1}`; cites.set(page, id);
+      const row = currentMap.get(page) ?? empty(page); const entity: Entity = { dimension: 'page', value: page, label: `page ${pathOf(page)}` };
+      const rank = sorted.findIndex(item => item.page === page) + 1;
+      if (rank > 0) this.register(`${rankMetric(input.sort_by)}:${id}`, rankMetric(input.sort_by), rank, 'rank', range, { ...entity, label: `${entity.label}, rank by ${input.sort_by} among ${sorted.length} pages` }, source);
+      this.registerMetrics(id, row, range, entity, source);
+      const prior = previousMap.get(page);
+      if (resolved && previous) {
+        this.registerMetrics(`${id}:comparison`, prior ?? empty(page), resolved.range, entity, source);
+        // Pages in only one period still have an absolute click change (the other period counts as 0).
+        this.registerChanges(id, row, prior ?? empty(page), range, entity, source, resolved);
+      }
+      return id;
+    };
+    const columns = ['cite', 'page', 'clicks', 'impressions', 'ctr_pct', 'avg_position', ...(previous ? ['prev_clicks', 'click_change', 'click_change_pct'] : [])];
+    const listed = claudeTop.map(row => [citeFor(row.page), pathOf(row.page), ...summaryCells(currentMap.get(row.page) ?? empty(row.page)), ...(previous ? [row.prev_clicks ?? null, row.click_change ?? null, rounded1(row.click_change_pct)] : [])]);
+    this.evidence.markListed('page', claudeTop.map(row => cites.get(row.page)!));
+    this.register('pages_observed:total', 'pages_observed', current.rows.length, 'count', range, { dimension: 'page_set', value: input.path_contains ?? 'all', label: 'observed pages' }, source);
+    this.register('pages_matching:total', 'pages_matching', rows.length, 'count', range, { dimension: 'page_set', value: 'matching', label: 'pages matching the request' }, source);
+    if (criteria) this.registerCriteria(criteria, range, { dimension: 'page_set', value: 'matching', label: 'pages matching the request' }, source);
+    const filterText = describeFilters(filters);
+    const summary: Record<string, unknown> = {
+      tool: source, period: { ...range, label: describePeriod(range) }, citation_guide: CITATION_GUIDE, data_scope: 'Observed landing-page rows from GSC (page-level aggregation). Page rows do not add up to property totals.',
+      request: { filters: filterText.length ? filterText : 'none', sorted_by: input.sort_by, direction: direction === 'asc' ? 'lowest first' : 'highest first', records_requested: input.limit },
+      ...(criteria ? { selection_criteria: criteriaSummary(criteria, 'pages') } : {}),
+      filter: input.path_contains ? { path_contains: input.path_contains } : null, observed_pages: { cite: 'pages_observed:total', value: current.rows.length }, matching_pages: { cite: 'pages_matching:total', value: rows.length },
+      rank_cite: `{{${rankMetric(input.sort_by)}:<cite>}} renders the rank by ${input.sort_by}, e.g. "19th"; for other metrics use rankings_within_list. Never type an ordinal yourself.`,
+      top_pages: { sorted_by: input.sort_by, direction, showing: `${listed.length} of ${rows.length}`, columns, rows: listed },
+      rankings_within_list: listRankings(claudeTop.map(row => ({ cite: cites.get(row.page)!, row: currentMap.get(row.page) ?? empty(row.page) }))),
+      coverage: { truncated, note: coverageNote(truncated, current.rows.length, 'page rows') },
+    };
+    let moversSent = 0;
+    let gainers: PageDeckData['gainers'] = []; let losers: PageDeckData['losers'] = [];
+    let gainingPages = 0; let losingPages = 0;
+    if (previous && resolved) {
+      const changes = rows.map(row => ({ page: row.page, first: Number(row.prev_clicks ?? 0), last: row.clicks, change: Number(row.click_change ?? 0), changePct: (row.click_change_pct ?? null) as number | null }));
+      const gaining = changes.filter(row => row.change > 0).sort((a, b) => b.change - a.change);
+      const losing = changes.filter(row => row.change < 0).sort((a, b) => a.change - b.change);
+      gainingPages = gaining.length; losingPages = losing.length;
+      const moverLimit = Math.min(Math.max(Math.min(input.limit, 50), 10), 50);
+      const shown = Math.min(Math.max(input.limit, 1), 1000);
+      gainers = gaining.slice(0, shown).map(row => ({ ...row, page: pathOf(row.page) })); losers = losing.slice(0, shown).map(row => ({ ...row, page: pathOf(row.page) }));
+      const compact = (row: typeof changes[number]) => [citeFor(row.page), pathOf(row.page), row.first, row.last, row.change, rounded1(row.changePct)];
+      moversSent = Math.min(gaining.length, moverLimit) + Math.min(losing.length, moverLimit);
+      summary.comparison = { pages_gaining_clicks: gaining.length, pages_losing_clicks: losing.length, columns: ['cite', 'page', 'prev_clicks', 'clicks', 'click_change', 'click_change_pct'], top_gainers: gaining.slice(0, moverLimit).map(compact), top_losers: losing.slice(0, moverLimit).map(compact), ranking_rule: 'Gainers and losers are ranked by absolute click change (current minus previous); pages present in only one period count with 0 clicks in the other.', cite_note: 'Previous-period values: {{clicks:<cite>:comparison}}; absolute click change: {{clicks_change:<cite>}}; percentage change: {{clicks_change_pct:<cite>}} (none when the previous value is 0).' };
+    }
+    const gscRequests = current.requests + (previous?.requests ?? 0);
+    const compareColumns: DatasetColumn[] = previous ? [{ key: 'prev_clicks', label: 'Prev clicks', type: 'integer' }, { key: 'click_change', label: 'Click change', type: 'integer' }, { key: 'click_change_pct', label: 'Click change %', type: 'percent' }] : [];
+    const metricWord = METRIC_LABEL[input.sort_by] ?? input.sort_by;
+    const resultTitle = criteria ? `${top.length < rows.length ? `Top ${top.length} ` : ''}pages with high impressions and low CTR`.replace(/^./, c => c.toUpperCase()) : input.sort_by === 'click_change' ? `${top.length < rows.length ? `Top ${top.length} ` : ''}pages ${direction === 'asc' ? 'losing' : 'gaining'} clicks`.replace(/^./, c => c.toUpperCase()) : `${top.length < rows.length ? `Top ${top.length} ` : ''}pages by ${direction === 'asc' && input.sort_by !== 'position' ? 'lowest ' : ''}${metricWord}`.replace(/^./, c => c.toUpperCase());
+    const resultDataset = saveDataset({ owner: this.owner, kind: 'pages_result', role: 'result', title: resultTitle, range, columns: [{ key: 'rank', label: '#', type: 'integer', width: 'rank' }, { key: 'page', label: 'Page', type: 'text', width: 'wide' }, ...METRIC_COLUMNS, ...compareColumns], rows: top.map((row, index) => ({ rank: index + 1, ...row })) as Record<string, DatasetCell>[], coverage: { rows: top.length, gscRequests, truncated, note: `${criteria ? `${describeLowCtrCriteria(criteria, 'pages')} ` : ''}${top.length.toLocaleString('en-US')} of ${rows.length.toLocaleString('en-US')} matching pages, ${direction === 'asc' ? 'lowest' : 'highest'} ${metricWord} first.` } });
+    const fullDataset = saveDataset({ shared: { key: `pages|${current.id}|${previous?.id ?? ''}`, rowKey: 'page' }, owner: this.owner, kind: 'pages', role: 'full', title: input.path_contains ? `All pages containing “${input.path_contains}”` : 'All retrieved pages', range, columns: [{ key: 'page', label: 'Page', type: 'text', width: 'wide' }, ...METRIC_COLUMNS, ...compareColumns], rows: sortRows(allRows, input.sort_by, input.sort_direction) as Record<string, DatasetCell>[], coverage: { rows: allRows.length, gscRequests, truncated, note: coverageNote(truncated, current.rows.length, 'page rows') } });
+    const deckData: PageDeckData = { kind: 'page_performance', matching: rows.length, observed: current.rows.length, top: top.map(row => resultRow(pathOf(row.page), row)), sortBy: input.sort_by, direction, filters: filterText, criteria: criteria ? describeLowCtrCriteria(criteria, 'pages') : null, comparison: Boolean(previous && resolved), gainingPages, losingPages, gainers, losers, resultDatasetId: resultDataset.id, fullDatasetId: fullDataset.id };
+    return { tool: source, range, comparison: resolved, summary, datasets: [resultDataset, fullDataset], deckData, recordsSentToClaude: listed.length + moversSent, truncated };
+  }
+
+  /** Stored Semrush snapshot (zero API units): third-party estimates, never combined with GSC values. */
+  private async semrushSnapshot(input: { report: 'overview' | 'keywords'; limit: number; snapshot: 'period' | 'latest' }): Promise<ToolResult> {
+    const source = 'semrush_snapshot' as const;
+    // Only the snapshot of the requested month (or the latest one when asked for); another period is never substituted.
+    const gap = await semrushPeriodGap(this.defaultRange, input.snapshot);
+    if (gap) throw new ToolInputError(gap);
+    const context = input.snapshot === 'latest' ? await loadSemrushAiContext('current') : await loadSemrushAiContext('historical', this.defaultRange.end.slice(0, 7));
+    if (!context) throw new ToolInputError('No stored Semrush snapshot is available for this client.');
+    const snapshot = context.snapshot;
+    const evidencePeriod: Range = snapshot.reportingPeriod ? { start: `${snapshot.reportingPeriod}-01`, end: new Date(Date.UTC(Number(snapshot.reportingPeriod.slice(0, 4)), Number(snapshot.reportingPeriod.slice(5, 7)), 0)).toISOString().slice(0, 10) } : { start: snapshot.retrievedAt.slice(0, 10), end: snapshot.retrievedAt.slice(0, 10) };
+    const number = (value: unknown) => { const parsed = typeof value === 'number' ? value : Number(String(value ?? '').replace(/,/g, '')); return Number.isFinite(parsed) ? parsed : null; };
+    const entity: Entity = { dimension: 'semrush', value: 'domain', label: `Semrush estimate for ${loadClientConfig(this.clientId).domain || 'the domain'}` };
+    const aggregate = [
+      { label: 'Organic keywords (Semrush estimate)', key: 'semrush_organic_keywords', value: number(context.aggregate.organic_keywords) },
+      { label: 'Estimated organic traffic (Semrush)', key: 'semrush_estimated_traffic', value: number(context.aggregate.organic_traffic) },
+      { label: 'Estimated traffic cost, USD (Semrush)', key: 'semrush_traffic_cost', value: number(context.aggregate.organic_cost ?? context.aggregate.organic_traffic_cost) },
+      { label: 'Semrush rank', key: 'semrush_rank', value: number(context.aggregate.rank) },
+    ].filter(item => item.value !== null);
+    for (const item of aggregate) this.register(`${item.key}:snapshot`, item.key, item.value, 'count', evidencePeriod, entity, source);
+    const keywords = context.keywords.slice(0, input.limit).map(row => ({ keyword: String(row.keyword), position: number(row.position), searchVolume: number(row.search_volume), traffic: number(row.traffic), url: String(row.url ?? '') }));
+    keywords.forEach((row, index) => {
+      const keywordEntity: Entity = { dimension: 'semrush_keyword', value: row.keyword, label: `Semrush keyword "${row.keyword}"` };
+      if (row.position !== null) this.register(`semrush_position:k${index + 1}`, 'semrush_position', row.position, 'count', evidencePeriod, keywordEntity, source);
+      if (row.searchVolume !== null) this.register(`semrush_search_volume:k${index + 1}`, 'semrush_search_volume', row.searchVolume, 'count', evidencePeriod, keywordEntity, source);
+    });
+    const bands = Object.entries(context.rankingDistribution).map(([key, value]) => ({ band: key.replace('positions_', '').replace('_', '–'), keywords: value }));
+    const summary: Record<string, unknown> = {
+      tool: source, source: 'Semrush stored snapshot (third-party estimates; no live Semrush request was made)',
+      snapshot: { type: snapshot.snapshotType, reporting_period: snapshot.reportingPeriod, retrieved: snapshot.retrievedAt.slice(0, 10), coverage: snapshot.coverage, notes: snapshot.notes ?? [] },
+      citation_guide: 'Cite Semrush values as {{semrush_organic_keywords:snapshot}}, {{semrush_estimated_traffic:snapshot}}, {{semrush_traffic_cost:snapshot}}, {{semrush_rank:snapshot}}, {{semrush_position:k1}}, {{semrush_search_volume:k1}}. Call them estimates. Never add or subtract them from Search Console clicks or impressions; present the two sources side by side.',
+      metrics: aggregate.map(item => ({ name: item.label, cite: `${item.key}:snapshot`, value: item.value })),
+      ...(input.report === 'overview' ? { ranking_distribution: { note: 'Semrush position bands; their total can differ from the organic keyword estimate (partial distribution).', bands } } : {}),
+      keyword_sample: { note: `A limited sample of ${keywords.length} keywords from the stored snapshot, not a complete keyword export. Do not describe it as the top keywords.`, columns: ['cite', 'keyword', 'position', 'search_volume', 'estimated_traffic'], rows: keywords.map((row, index) => [`k${index + 1}`, row.keyword, row.position, row.searchVolume, row.traffic]) },
+    };
+    const dataset = saveDataset({ owner: this.owner, kind: 'semrush_keywords', role: input.report === 'keywords' ? 'result' : 'supporting', title: 'Semrush keyword sample (estimates)', range: evidencePeriod, columns: [{ key: 'keyword', label: 'Keyword', type: 'text', width: 'wide' }, { key: 'position', label: 'Semrush position', type: 'number' }, { key: 'search_volume', label: 'Search volume', type: 'integer' }, { key: 'traffic', label: 'Est. traffic', type: 'number' }, { key: 'url', label: 'Ranking URL', type: 'text', exportOnly: true }], rows: keywords.map(row => ({ keyword: row.keyword, position: row.position, search_volume: row.searchVolume, traffic: row.traffic, url: row.url })), coverage: { rows: keywords.length, gscRequests: 0, truncated: true, note: `Limited Semrush sample from the stored ${snapshot.snapshotType} snapshot${snapshot.reportingPeriod ? ` for ${monthLabel(snapshot.reportingPeriod)}` : ''}; not a complete keyword export.` } });
+    return {
+      tool: source, range: evidencePeriod, comparison: null, summary, datasets: [dataset],
+      deckData: { kind: 'semrush_snapshot', period: snapshot.reportingPeriod, snapshotType: snapshot.snapshotType, retrievedAt: snapshot.retrievedAt, coverage: snapshot.coverage, notes: snapshot.notes ?? [], aggregate: aggregate.map(item => ({ label: item.label, value: item.value, cite: `${item.key}:snapshot` })), keywords },
+      recordsSentToClaude: keywords.length + aggregate.length, truncated: snapshot.coverage !== 'complete',
+    };
+  }
+
+  private async breakdown(range: Range, resolved: ResolvedComparison | null, input: { dimension: 'device' | 'country' | 'searchAppearance'; limit: number }): Promise<ToolResult> {
+    const source = 'gsc_breakdown' as const;
+    const [current, previous] = await Promise.all([fetchRows(this.log, { ...range, dimensions: [input.dimension] }), resolved ? fetchRows(this.log, { ...resolved.range, dimensions: [input.dimension] }) : Promise.resolve(null)]);
+    const previousMap = new Map((previous?.rows ?? []).map(row => [row.key, row]));
+    const sum = aggregateRows(current.rows);
+    const truncated = current.truncated || Boolean(previous?.truncated);
+    const display = (key: string) => (input.dimension === 'country' ? countryLabel(key) : titleCase(key));
+    const rows = current.rows.map(row => {
+      const prior = previousMap.get(row.key);
+      return { value: display(row.key), code: row.key, ...metricCells(row), click_share_pct: sum.clicks ? (row.clicks / sum.clicks) * 100 : 0, impression_share_pct: sum.impressions ? (row.impressions / sum.impressions) * 100 : 0, ...(previous ? { prev_clicks: prior?.clicks ?? 0, click_change_pct: prior?.clicks ? ((row.clicks - prior.clicks) / prior.clicks) * 100 : null } : {}) };
+    }).sort((a, b) => b.clicks - a.clicks);
+    for (const row of current.rows) {
+      const scope = `${input.dimension}:${row.key}`; const entity: Entity = { dimension: input.dimension, value: row.key, label: `${input.dimension} ${display(row.key)}` };
+      this.registerMetrics(scope, row, range, entity, source);
+      this.register(`clicks_rank:${scope}`, 'clicks_rank', rows.findIndex(item => item.code === row.key) + 1, 'rank', range, { ...entity, label: `${entity.label}, rank by clicks among ${rows.length} ${input.dimension} rows` }, source);
+      this.register(`click_share:${scope}`, 'click_share', sum.clicks ? (row.clicks / sum.clicks) * 100 : null, 'share_percent', range, entity, source);
+      this.register(`impression_share:${scope}`, 'impression_share', sum.impressions ? (row.impressions / sum.impressions) * 100 : null, 'share_percent', range, entity, source);
+      const prior = previousMap.get(row.key);
+      if (prior && resolved) { this.registerMetrics(`${scope}:comparison`, prior, resolved.range, entity, source); this.registerChanges(scope, row, prior, range, entity, source, resolved); }
+    }
+    this.evidence.markListed(input.dimension, rows.slice(0, input.limit).map(row => `${input.dimension}:${row.code}`));
+    const columns = ['cite', 'value', 'clicks', 'impressions', 'ctr_pct', 'avg_position', 'click_share_pct', 'impression_share_pct', ...(previous ? ['prev_clicks', 'click_change_pct'] : [])];
+    const top = rows.slice(0, input.limit).map(row => [`${input.dimension}:${row.code}`, row.value, ...summaryCells(current.rows.find(item => item.key === row.code)!), r2(row.click_share_pct), r2(row.impression_share_pct), ...(previous ? [row.prev_clicks ?? null, rounded1(row.click_change_pct)] : [])]);
+    const summary: Record<string, unknown> = {
+      tool: source, period: { ...range, label: describePeriod(range) }, citation_guide: `${CITATION_GUIDE} Shares: {{click_share:<cite>}}, {{impression_share:<cite>}}. Rank by clicks: {{clicks_rank:<cite>}} (renders e.g. "19th"); for other metrics use rankings_within_list. Never type an ordinal yourself.`, dimension: input.dimension,
+      data_scope: `GSC rows grouped by ${input.dimension}. Shares are relative to the sum of the returned ${input.dimension} rows.`,
+      rows_returned: rows.length, breakdown: { showing: `${top.length} of ${rows.length}`, columns, rows: top },
+      rankings_within_list: listRankings(rows.slice(0, input.limit).map(row => ({ cite: `${input.dimension}:${row.code}`, row: current.rows.find(item => item.key === row.code)! }))),
+      coverage: { truncated, note: coverageNote(truncated, rows.length, `${input.dimension} rows`) },
+    };
+    const label = input.dimension === 'searchAppearance' ? 'Search appearance' : input.dimension[0].toUpperCase() + input.dimension.slice(1);
+    const breakdownColumns: DatasetColumn[] = [{ key: 'value', label, type: 'text', width: 'label' }, ...METRIC_COLUMNS, { key: 'code', label: 'Search Console code', type: 'text', exportOnly: true }, { key: 'click_share_pct', label: 'Click share', type: 'percent' }, { key: 'impression_share_pct', label: 'Impr. share', type: 'percent' }, ...(previous ? [{ key: 'prev_clicks', label: 'Prev clicks', type: 'integer' as const }, { key: 'click_change_pct', label: 'Click change %', type: 'percent' as const }] : [])];
+    const gscRequests = current.requests + (previous?.requests ?? 0);
+    const plural = input.dimension === 'country' ? 'countries' : input.dimension === 'device' ? 'devices' : 'search appearance types';
+    const limited = rows.length > input.limit;
+    // Result = exactly the requested rows (top N by clicks); the full breakdown stays available separately.
+    const resultDataset = saveDataset({ owner: this.owner, kind: `breakdown_${input.dimension}_result`, role: 'result', title: limited ? `Top ${input.limit} ${plural} by clicks` : `Clicks by ${label.toLowerCase()}`, range, columns: [{ key: 'rank', label: '#', type: 'integer', width: 'rank' }, ...breakdownColumns], rows: rows.slice(0, input.limit).map((row, index) => ({ rank: index + 1, ...row })) as Record<string, DatasetCell>[], coverage: { rows: Math.min(rows.length, input.limit), gscRequests, truncated, note: limited ? `${input.limit} of ${rows.length} ${plural}, most clicks first. Shares are of all ${rows.length} ${plural}.` : coverageNote(truncated, rows.length, `${input.dimension} rows`) } });
+    const datasets = [resultDataset, ...(limited ? [saveDataset({ owner: this.owner, kind: `breakdown_${input.dimension}`, role: 'full', title: `All ${plural}`, range, columns: breakdownColumns, rows: rows as Record<string, DatasetCell>[], coverage: { rows: rows.length, gscRequests, truncated, note: coverageNote(truncated, rows.length, `${input.dimension} rows`) } })] : [])];
+    return { tool: source, range, comparison: resolved, summary, datasets, deckData: { kind: 'breakdown', dimension: input.dimension, limit: input.limit, rows: rows.map(row => ({ label: row.value, code: row.code, clicks: row.clicks, impressions: row.impressions, clickShare: row.click_share_pct, impressionShare: row.impression_share_pct })) }, recordsSentToClaude: top.length, truncated };
+  }
+}
+
+const monthLabel = (value: string) => { const [year, month] = value.split('-').map(Number); return new Date(Date.UTC(year, month - 1, 1)).toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }); };
+
+/**
+ * Why stored Semrush data cannot answer for this period, or null when it can. A monthly
+ * snapshot answers only for its own month, so a different month is never shown in its place.
+ */
+export async function semrushPeriodGap(range: Range, snapshot: 'period' | 'latest'): Promise<string | null> {
+  if (snapshot === 'latest') return null;
+  const periods = await availableSnapshotPeriods();
+  const stored = `Stored Semrush data: ${[...periods.map(monthLabel), 'the latest snapshot'].join(', ')}.`;
+  if (range.start.slice(0, 7) !== range.end.slice(0, 7)) return `Semrush estimates are stored for single months, so they are not available for ${formatRange(range)}. ${stored}`;
+  const wanted = range.end.slice(0, 7);
+  return periods.includes(wanted) ? null : `No Semrush estimates are stored for ${monthLabel(wanted)}. ${stored}`;
+}
+
+const titleCase = (value: string) => value.toLowerCase().replace(/_/g, ' ').replace(/(^|\s)([a-z])/g, (_m, sep: string, c: string) => `${sep}${c.toUpperCase()}`);
+
+/** The data source did not answer (network, sign-in or service error). The cause is for the server log only. */
+export class DataSourceError extends Error { constructor(readonly reason: string) { super('Search Console data could not be retrieved.'); this.name = 'DataSourceError'; } }
+export class ToolInputError extends Error { constructor(message: string) { super(message); this.name = 'ToolInputError'; } }
+
+const iso = (date: Date) => date.toISOString().slice(0, 10);
+
+/** One collator for every comparison: the same order as localeCompare, far faster on tens of thousands of rows. */
+const TEXT_ORDER = new Intl.Collator();
+
+/** Sorts by the requested metric; position defaults to best (lowest) first. Missing values always go last; ties fall back to clicks, then text. */
+export function sortRows<T extends Record<string, unknown>>(rows: T[], sortBy: string, direction?: 'asc' | 'desc'): T[] {
+  const key = sortBy === 'position' ? 'avg_position' : sortBy === 'ctr' ? 'ctr_pct' : sortBy;
+  const value = (row: T) => { const raw = row[key]; return typeof raw === 'number' && Number.isFinite(raw) ? raw : null; };
+  const ascending = direction ? direction === 'asc' : sortBy === 'position';
+  const isPosition = key === 'avg_position';
+  return [...rows].sort((a, b) => {
+    const left = value(a); const right = value(b);
+    const leftMissing = left === null || (isPosition && left <= 0); const rightMissing = right === null || (isPosition && right <= 0);
+    if (leftMissing || rightMissing) return leftMissing === rightMissing ? 0 : leftMissing ? 1 : -1;
+    if (left !== right) return ascending ? left! - right! : right! - left!;
+    return Number(b.clicks ?? 0) - Number(a.clicks ?? 0) || TEXT_ORDER.compare(String(a.query ?? a.page ?? ''), String(b.query ?? b.page ?? ''));
+  });
+}
+
+/** Monday-start weeks from daily rows; a week is complete only with all 7 days present. */
+export function weeklyRows(rows: (Metrics & { date: string })[]): WeekRow[] {
+  const weeks = new Map<string, (Metrics & { date: string })[]>();
+  for (const row of [...rows].sort((a, b) => a.date.localeCompare(b.date))) { const day = new Date(`${row.date}T00:00:00Z`); day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() + 6) % 7)); const key = iso(day); weeks.set(key, [...(weeks.get(key) ?? []), row]); }
+  return [...weeks].map(([weekStart, items]) => ({ weekStart, first: items[0].date, last: items[items.length - 1].date, days: items.length, complete: items.length === 7, ...aggregateRows(items) }));
+}
+
+/** Calendar months from daily rows; a month is complete only when every day of the month is present. */
+export function monthlyRows(rows: (Metrics & { date: string })[], range: Range): MonthRow[] {
+  const months = new Map<string, (Metrics & { date: string })[]>();
+  for (const row of [...rows].sort((a, b) => a.date.localeCompare(b.date))) { if (row.date < range.start || row.date > range.end) continue; const key = row.date.slice(0, 7); months.set(key, [...(months.get(key) ?? []), row]); }
+  return [...months].map(([month, items]) => {
+    const [year, number] = month.split('-').map(Number);
+    const daysInMonth = new Date(Date.UTC(year, number, 0)).getUTCDate();
+    return { month, weekStart: `${month}-01`, first: items[0].date, last: items[items.length - 1].date, days: items.length, daysInMonth, complete: items.length === daysInMonth, ...aggregateRows(items) };
+  });
+}
+
+/** Every number in a summary sent to Claude, for narrative grounding checks. */
+export function collectNumbers(value: unknown, into: number[] = []): number[] {
+  if (typeof value === 'number' && Number.isFinite(value)) into.push(value);
+  else if (Array.isArray(value)) value.forEach(item => collectNumbers(item, into));
+  else if (value && typeof value === 'object') Object.values(value).forEach(item => collectNumbers(item, into));
+  return into;
+}
+
+// ---------------------------------------------------------------- row filters
+
+type BrandFilter = 'all' | 'branded' | 'non_branded';
+type RowToolInput = { sort_by: string; sort_direction?: 'asc' | 'desc'; limit: number; position_min?: number; position_max?: number; min_clicks?: number; min_impressions?: number; min_ctr?: number; max_ctr?: number; high_impressions_low_ctr?: boolean; device?: 'mobile' | 'desktop' | 'tablet'; country?: string };
+const METRIC_LABEL: Record<string, string> = { clicks: 'clicks', impressions: 'impressions', ctr: 'CTR', position: 'average position', click_change: 'click change', position_change: 'position change' };
+
+/** Device and country are filtered by GSC itself (they are not dimensions of a keyword or page row). */
+function gscFiltersFor(input: RowToolInput, text: GscFilter | null): GscFilter[] {
+  return [
+    ...(text ? [text] : []),
+    ...(input.device ? [{ dimension: 'device' as const, operator: 'equals' as const, expression: input.device.toUpperCase() }] : []),
+    ...(input.country ? [{ dimension: 'country' as const, operator: 'equals' as const, expression: input.country.toLowerCase() }] : []),
+  ];
+}
+
+function rowFiltersOf(input: RowToolInput, brand: BrandFilter, excludes?: string, contains?: string): IntentFilters {
+  return {
+    brand: brand === 'all' ? null : brand, queryContains: contains ? [contains] : [], queryExcludes: excludes ? [excludes] : [], pageContains: null,
+    positionMin: input.position_min ?? null, positionMax: input.position_max ?? null,
+    device: input.device ?? null, country: input.country ? { code: input.country.toLowerCase(), name: countryName(input.country) } : null,
+    minClicks: input.min_clicks ?? null, maxClicks: null, minImpressions: input.min_impressions ?? null, maxImpressions: null, minCtr: input.min_ctr ?? null, maxCtr: input.max_ctr ?? null, highImpressionsLowCtr: input.high_impressions_low_ctr ?? false,
+  };
+}
+
+/** Thresholds named in the question; CTR as a ratio. */
+const statedLowCtr = (input: RowToolInput) => ({ minImpressions: input.min_impressions ?? null, maxCtr: input.max_ctr === undefined ? null : input.max_ctr / 100 });
+const criteriaSummary = (criteria: LowCtrCriteria, noun: string) => ({ definition: describeLowCtrCriteria(criteria, noun), cites: 'impressions_threshold:criteria and ctr_threshold:criteria, e.g. {{impressions_threshold:criteria}}', note: 'Applied by code to every retrieved row, then ranked by impressions. The definition is shown under the table; mention it briefly.' });
+
+function brandLabel(basis: 'configured' | 'inferred' | 'none') {
+  return basis === 'configured' ? 'Branded (configured term)' : basis === 'inferred' ? 'Branded (inferred pattern)' : 'Non-branded';
+}
+
+function resultRow(label: string, row: Record<string, unknown>): ResultRow {
+  const num = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+  return {
+    label, clicks: Number(row.clicks ?? 0), impressions: Number(row.impressions ?? 0), ctr: Number(row.ctr_pct ?? 0), position: num(row.avg_position),
+    ...('click_change' in row ? { prevClicks: num(row.prev_clicks), clickChange: num(row.click_change) } : {}),
+    ...('position_change' in row ? { prevPosition: num(row.prev_position), positionChange: num(row.position_change) } : {}),
+    ...(typeof row.brand === 'string' ? { brand: row.brand } : {}),
+  };
+}
+
+/**
+ * Constrains Claude's tool input to the code-interpreted question: period, result count,
+ * sort metric and direction, brand classification and filters are taken from the
+ * interpretation whenever the question states them. Returns the adjusted input and a
+ * plain-language list of the adjustments made.
+ */
+export function constrainToolInput(name: string, raw: unknown, intent: QueryIntent): { input: Record<string, unknown>; adjusted: string[] } {
+  const input = { ...((raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>) };
+  const adjusted: string[] = [];
+  const set = (key: string, value: unknown, why: string) => { if (value === undefined || value === null) return; if (JSON.stringify(input[key]) !== JSON.stringify(value)) { if (input[key] !== undefined) adjusted.push(why); input[key] = value; } };
+  if (name === 'semrush_snapshot') { set('snapshot', intent.sources.semrushSnapshot, 'Semrush snapshot set from the question'); return { input, adjusted }; }
+  set('start', intent.period.range.start, 'reporting period set to the period in the question');
+  set('end', intent.period.range.end, 'reporting period set to the period in the question');
+  if (intent.comparison.kind === 'custom' && intent.comparison.custom) { set('comparison', 'custom', 'comparison set to the period named in the question'); set('comparison_start', intent.comparison.custom.start, 'comparison period set from the question'); set('comparison_end', intent.comparison.custom.end, 'comparison period set from the question'); }
+  else if (intent.comparison.requested && intent.comparison.kind) set('comparison', intent.comparison.kind, 'comparison period set from the question');
+  if (name !== 'gsc_keyword_rankings' && name !== 'gsc_page_performance') {
+    if (name === 'gsc_breakdown' && intent.limit) set('limit', Math.min(intent.limit, 100), `result count set to ${intent.limit}`);
+    return { input, adjusted };
+  }
+  const entityMatches = (name === 'gsc_keyword_rankings' && intent.entity === 'keywords') || (name === 'gsc_page_performance' && intent.entity === 'pages');
+  if (!entityMatches) return { input, adjusted };
+  if (intent.limit) set('limit', Math.min(intent.limit, 1000), `result count set to ${intent.limit}`);
+  if (intent.sort.explicit) {
+    const sortBy = intent.sort.metric === 'position_change' && name === 'gsc_page_performance' ? 'position' : intent.sort.metric;
+    set('sort_by', sortBy, `sorted by ${METRIC_LABEL[sortBy] ?? sortBy} as asked`);
+    set('sort_direction', intent.sort.direction, 'sort direction set as asked');
+  }
+  const f = intent.filters;
+  if (name === 'gsc_keyword_rankings') {
+    if (f.brand) set('brand', f.brand, `${f.brand === 'non_branded' ? 'non-branded' : 'branded'} classification applied by code`);
+    if (f.queryContains[0]) set('query_contains', f.queryContains[0], `keywords containing “${f.queryContains[0]}”`);
+    if (f.queryExcludes[0]) set('query_excludes', f.queryExcludes[0], `keywords excluding “${f.queryExcludes[0]}”`);
+    if (intent.wantsDistribution) set('include_distribution', true, 'ranking distribution included as asked');
+    else if (input.include_distribution !== undefined && !intent.wantsDistribution && intent.answerKind === 'ranking') set('include_distribution', false, 'ranking distribution left out (not asked for)');
+  } else if (f.pageContains) set('path_contains', f.pageContains, `pages containing “${f.pageContains}”`);
+  if (f.positionMin !== null) set('position_min', f.positionMin, 'position range set from the question');
+  if (f.positionMax !== null) set('position_max', f.positionMax, 'position range set from the question');
+  if (f.minClicks !== null) set('min_clicks', f.minClicks, 'click threshold set from the question');
+  if (f.minImpressions !== null) set('min_impressions', f.minImpressions, 'impression threshold set from the question');
+  if (f.minCtr !== null) set('min_ctr', f.minCtr, 'CTR threshold set from the question');
+  if (f.maxCtr !== null) set('max_ctr', f.maxCtr, 'CTR threshold set from the question');
+  if (f.highImpressionsLowCtr) set('high_impressions_low_ctr', true, 'high-impression, low-CTR selection applied by code');
+  if (f.device) set('device', f.device, `${f.device} searches only`);
+  if (f.country) set('country', f.country.code, `searches from ${f.country.name} only`);
+  return { input, adjusted };
+}
+
+/** The tool call that retrieves the primary data for an interpreted question (run by code before Claude answers). */
+export function primaryToolCalls(intent: QueryIntent): { name: ToolName; input: Record<string, unknown> }[] {
+  const calls: { name: ToolName; input: Record<string, unknown> }[] = [];
+  const chosen = intent.comparison.kind ? intent.comparison : defaultComparison(intent.period.range);
+  const comparison = intent.comparison.requested ? (chosen.kind === 'custom' ? { comparison: 'custom', comparison_start: chosen.custom?.start, comparison_end: chosen.custom?.end } : { comparison: chosen.kind }) : {};
+  if (intent.sources.selected.includes('gsc')) {
+    const base = { start: intent.period.range.start, end: intent.period.range.end };
+    if (intent.entity === 'keywords') calls.push({ name: 'gsc_keyword_rankings', input: { ...base, ...comparison, sort_by: intent.sort.explicit ? intent.sort.metric : 'clicks', limit: intent.limit ?? (intent.answerKind === 'report' ? 20 : 10) } });
+    else if (intent.entity === 'pages') calls.push({ name: 'gsc_page_performance', input: { ...base, ...comparison, sort_by: intent.sort.explicit ? (intent.sort.metric === 'position_change' ? 'position' : intent.sort.metric) : 'clicks', limit: intent.limit ?? 10 } });
+    else if (intent.entity === 'device' || intent.entity === 'country' || intent.entity === 'searchAppearance') calls.push({ name: 'gsc_breakdown', input: { ...base, ...comparison, dimension: intent.entity, limit: Math.min(intent.limit ?? (intent.entity === 'country' ? 20 : 15), 100) } });
+    else calls.push({ name: 'gsc_search_performance', input: { ...base, ...comparison } });
+    if (intent.answerKind === 'report' && intent.entity !== 'overview' && intent.entity !== 'trend') calls.push({ name: 'gsc_search_performance', input: { ...base } });
+  }
+  if (intent.sources.selected.includes('semrush')) calls.push({ name: 'semrush_snapshot', input: { report: intent.entity === 'keywords' && !intent.sources.selected.includes('gsc') ? 'keywords' : 'overview', limit: 20 } });
+  // The same constraints as Claude's own calls: brand, filters, sort direction, count and period from the question.
+  return calls.map(call => ({ name: call.name, input: constrainToolInput(call.name, call.input, intent).input }));
+}

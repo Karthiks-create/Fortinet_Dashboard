@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
+import { dataPath } from './persistent-data';
 
 export type SemrushSnapshot = {
   client: 'fortinet'; domain: string; database: string;
@@ -12,7 +13,7 @@ export type SemrushSnapshot = {
   datasets?: Array<{ report: string; reportingPeriod: string | null; retrievedAt: string; coverage: 'complete' | 'limited'; apiUnits: number | null; rows: Record<string, unknown>[] }>;
 };
 
-export const snapshotDirectory = path.join(process.cwd(), 'data', 'fortinet', 'semrush');
+export const snapshotDirectory = dataPath('fortinet', 'semrush');
 
 // Semrush's domain_rank CSV shortens the position bucket headers to X0-XA.
 // The retained response metadata URL explicitly lists the requested export

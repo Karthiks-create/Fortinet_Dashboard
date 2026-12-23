@@ -1,47 +1,27 @@
-export const visibilityOptions = [
-  'KPI Cards',
-  'Line Charts',
-  'Bar Charts',
-  'Area Charts',
-  'Pie Charts',
-  'Donut Charts',
-  'Tables',
-  'Insights',
-] as const;
+/** Section names, used in the dashboard, in Ask AI and in exports. */
+export const SECTION = {
+  metrics: 'Key Metrics',
+  overview: 'Performance Overview',
+  details: 'Detailed Performance',
+  insights: 'Insights & Recommendations',
+} as const;
 
-export type VisibilityOption = typeof visibilityOptions[number];
-export type TimelineChart = 'Line Chart' | 'Bar Chart' | 'Area Chart';
-export type DistributionChart = 'Horizontal Bar Chart' | 'Vertical Bar Chart' | 'Doughnut Chart' | 'Pie Chart';
+export const chartTypes = ['Line', 'Area', 'Bar', 'Pie', 'Donut'] as const;
+export type ChartType = typeof chartTypes[number];
 
-export function isEverythingSelected(selected: readonly VisibilityOption[]) {
-  return visibilityOptions.every(option => selected.includes(option));
-}
-
-export function toggleVisibility(selected: readonly VisibilityOption[], option: VisibilityOption): VisibilityOption[] {
-  const next = selected.includes(option)
-    ? selected.filter(item => item !== option)
-    : [...selected, option];
-  return visibilityOptions.filter(item => next.includes(item));
-}
-
-export function selectEverything(): VisibilityOption[] {
-  return [...visibilityOptions];
-}
-
-export function selectedTimelineCharts(selected: readonly VisibilityOption[]): TimelineChart[] {
+/**
+ * Chart types that say something true about the data: line, area and bar need values over time (one
+ * interval is only a bar); pie and donut need parts of a whole.
+ */
+export function availableChartTypes({ intervals, hasShares }: { intervals: number; hasShares: boolean }): ChartType[] {
   return [
-    selected.includes('Line Charts') ? 'Line Chart' : null,
-    selected.includes('Bar Charts') ? 'Bar Chart' : null,
-    selected.includes('Area Charts') ? 'Area Chart' : null,
-  ].filter((value): value is TimelineChart => value !== null);
+    ...(intervals > 1 ? ['Line', 'Area', 'Bar'] as const : intervals === 1 ? ['Bar'] as const : []),
+    ...(hasShares ? ['Pie', 'Donut'] as const : []),
+  ];
 }
 
-export function selectedDistributionCharts(selected: readonly VisibilityOption[], keywords: boolean): DistributionChart[] {
-  if (!keywords) return [];
-  return [
-    selected.includes('Bar Charts') ? 'Horizontal Bar Chart' : null,
-    selected.includes('Bar Charts') ? 'Vertical Bar Chart' : null,
-    selected.includes('Pie Charts') ? 'Pie Chart' : null,
-    selected.includes('Donut Charts') ? 'Doughnut Chart' : null,
-  ].filter((value): value is DistributionChart => value !== null);
+/** Line for values over time; for a single snapshot its composition says more than one bar. A chosen type is kept while it is available. */
+export function resolveChartType(chosen: ChartType | null, available: readonly ChartType[]): ChartType | null {
+  if (chosen && available.includes(chosen)) return chosen;
+  return available.includes('Line') ? 'Line' : available.includes('Donut') ? 'Donut' : available[0] ?? null;
 }

@@ -21,6 +21,7 @@ function findUsage(value: unknown): { api_units?: number; api_units_left?: numbe
 
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { dataPath } from './persistent-data';
 import { assertMeteredRequestAllowed, recordSemrushUsage } from './semrush-budget';
 
 export class SemrushMcpError extends Error {
@@ -142,7 +143,7 @@ export class SemrushMcpClient {
 
 
   private async saveDiagnostic(report: string, arguments_: Json, response: Json, body: Json) {
-    const directory = path.join(process.cwd(), 'data', 'fortinet', 'semrush', 'diagnostics');
+    const directory = dataPath('fortinet', 'semrush', 'diagnostics');
     await mkdir(directory, { recursive: true });
     const safeReport = report.replace(/[^a-z0-9_-]/gi, '_');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');

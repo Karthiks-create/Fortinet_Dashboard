@@ -66,6 +66,37 @@ select option:hover {
 
 /* Print / Save-as-PDF: one slide per page, no chrome. */
 @media print {
+  /* Ask AI: print only the chosen answer, without navigation, composer or actions. */
+  [data-print-hide] {
+    display: none !important;
+  }
+  body[data-print-answer] [data-turn]:not([data-print-target]) {
+    display: none !important;
+  }
+  [data-ask-ai] [data-table-scroll] {
+    overflow: visible !important;
+  }
+  /* Collapsed sections were not asked for: leave out their headings too. */
+  [data-ask-ai] [data-collapsible='plain']:has(> button[aria-expanded='false']) {
+    display: none !important;
+  }
+  /* Grid rows overlap when a table continues on the next page; normal flow does not. */
+  [data-ask-ai] [data-turn],
+  [data-ask-ai] [data-answer],
+  [data-ask-ai] [data-answer-table],
+  [data-ask-ai] [data-answer-sections] {
+    display: block !important;
+  }
+  [data-ask-ai] [data-turn] > * + *,
+  [data-ask-ai] [data-answer] > * + * {
+    margin-top: 16px;
+  }
+  [data-ask-ai] [data-answer-table] > * + * {
+    margin-top: 8px;
+  }
+  [data-ask-ai] tr {
+    break-inside: avoid;
+  }
   .screen-only {
     display: none !important;
   }

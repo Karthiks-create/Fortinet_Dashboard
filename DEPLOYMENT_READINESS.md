@@ -1,5 +1,7 @@
 # Fortinet Dashboard — Deployment Readiness Audit
 
+> This audit describes the state on 14 December 2026. The production setup has since changed to a single VPS: see [DEPLOYMENT_VPS.md](DEPLOYMENT_VPS.md).
+
 Audit date: 14 December 2026 (Asia/Calcutta)
 
 ## Executive status
@@ -71,7 +73,7 @@ Local snapshots are Git-ignored. Vercel must receive the validated `SEMRUSH_SNAP
 
 ### Medium — export coverage
 
-The approved dashboard has a working CSV path. Excel and several PDF/PowerPoint paths are marked pending or are limited to the existing GSC deck route. They were not reported as fully working exports.
+The dashboard exports Excel and CSV. Ask AI answers export to Excel, CSV, PowerPoint and PDF. The dashboard has no PDF or PowerPoint export.
 
 ## Environment checklist
 

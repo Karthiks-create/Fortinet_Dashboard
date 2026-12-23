@@ -19,6 +19,9 @@ exports/
 design_reference/
 data/fortinet/semrush/
 data/imports/semrush/
+data/anthropic/
+data/guard/
+data/auth/
 
 
 .vercel

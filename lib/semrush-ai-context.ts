@@ -13,8 +13,8 @@ function numeric(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-export async function loadSemrushAiContext(selection: 'historical' | 'current' = 'historical'): Promise<SemrushAiContext | null> {
-  const snapshot = selection === 'current' ? await readCurrentSnapshot() : await readSnapshot('2026-11');
+export async function loadSemrushAiContext(selection: 'historical' | 'current' = 'historical', period = '2026-11'): Promise<SemrushAiContext | null> {
+  const snapshot = selection === 'current' ? await readCurrentSnapshot() : await readSnapshot(period);
   if (!snapshot) return null;
   const aggregate = snapshot.data[0] ?? {};
   const rankingDistribution = Object.fromEntries(

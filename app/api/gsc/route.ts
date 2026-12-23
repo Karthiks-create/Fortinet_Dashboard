@@ -1,5 +1,10 @@
+import { promisify } from 'node:util';
+import { gunzip, gzip } from 'node:zlib';
 import { NextResponse } from 'next/server';
 import { getGoogleAccessToken } from '@/lib/connectors/google-auth';
+import { expectedErrorResponse } from '@/lib/api-errors';
+import { boundedStore, envNumber, MB } from '@/lib/memory-budget';
+import { withLargeRequestSlot } from '@/lib/request-gate';
 import { requireAuth } from '@/lib/require-auth';
 import { intervalRanges, rankingSummary, type TimelineGrain } from '@/lib/gsc-timeline';
 
@@ -9,7 +14,14 @@ export const dynamic = 'force-dynamic';
 type GscRow = { keys?: string[]; clicks?: number; impressions?: number; ctr?: number; position?: number };
 type Dimension = 'query' | 'page' | 'date' | 'device' | 'country' | 'query,page';
 type PagedRows = { rows: GscRow[]; truncated: boolean; pages: number };
-const cache = new Map<string, { expires: number; value: unknown }>();
+// Reports are kept compressed (about a sixth of their size) for a minute; identical requests in progress share one retrieval.
+const reports = () => boundedStore<Buffer>('dashboard', { maxBytes: () => envNumber('DASHBOARD_CACHE_MAX_MB', 64, 1, 1024) * MB, maxEntries: 200, ttlMs: () => 60_000 });
+const inProgress = new Map<string, Promise<Buffer>>();
+
+/** Sent uncompressed: Next.js drops a content-encoding set here, and compresses responses itself. */
+async function reportResponse(body: Buffer) {
+  return new NextResponse(new Uint8Array(await promisify(gunzip)(body)), { headers: { 'content-type': 'application/json' } });
+}
 
 function dateRange(searchParams: URLSearchParams) {
   const lag = Number(process.env.GSC_REPORTING_LAG_DAYS ?? 3);
@@ -65,8 +77,11 @@ export async function GET(req: Request) {
     const requestedGrain = searchParams.get('grain') as TimelineGrain | null;
     const timelineEnabled = searchParams.get('keywordTimeline') === '1' && requestedGrain !== null && ['Daily', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'].includes(requestedGrain);
     const key = `${site}|${range.start}|${range.end}|${timelineEnabled ? requestedGrain : ''}`;
-    const cached = cache.get(key);
-    if (cached && cached.expires > Date.now()) return NextResponse.json(cached.value);
+    const cached = reports().get(key);
+    if (cached) return await reportResponse(cached);
+    const running = inProgress.get(key);
+    if (running) return await reportResponse(await running);
+    const retrieval = withLargeRequestSlot(async () => {
     const common = { startDate: range.start, endDate: range.end, type: 'web', dataState: 'final' };
     const [totals, trend, queries, pages, queryPages, devices, countries] = await Promise.all([
       queryPaged(site, common), queryPaged(site, common, 'date'), queryPaged(site, common, 'query'), queryPaged(site, common, 'page'), queryPaged(site, common, 'query,page'), queryPaged(site, common, 'device'), queryPaged(site, common, 'country'),
@@ -84,9 +99,15 @@ export async function GET(req: Request) {
     })() : undefined;
     const coverage = { totals: { rows: totals.rows.length, pages: totals.pages, truncated: totals.truncated }, trend: { rows: trend.rows.length, pages: trend.pages, truncated: trend.truncated }, queries: { rows: queries.rows.length, pages: queries.pages, truncated: queries.truncated }, pages: { rows: pages.rows.length, pages: pages.pages, truncated: pages.truncated }, queryPages: { rows: queryPages.rows.length, pages: queryPages.pages, truncated: queryPages.truncated }, devices: { rows: devices.rows.length, pages: devices.pages, truncated: devices.truncated }, countries: { rows: countries.rows.length, pages: countries.pages, truncated: countries.truncated } };
     const value = { source: 'gsc', availability: 'available', property: site, period: range, availableThrough: range.cutoff, fetchedAt: new Date().toISOString(), totals: aggregate(totals.rows), trend: trend.rows.map(r => ({ date: r.keys?.[0], ...aggregate([r]) })), queries: queries.rows.map(r => normalize(r, 'query')), pages: pages.rows.map(r => normalize(r, 'page')), queryPages: queryPages.rows.map(r => normalize(r, 'query,page')), devices: devices.rows.map(r => normalize(r, 'device')), countries: countries.rows.map(r => normalize(r, 'country')), keywordTimeline, coverage: { ...coverage, truncated: Object.values(coverage).some(item => item.truncated) || Boolean(keywordTimeline?.truncated), maxRowsPerQuery: 25000, maxPages: Math.min(Math.max(Number(process.env.GSC_MAX_PAGES ?? 4), 1), 8), requestPages: Object.values(coverage).reduce((sum, item) => sum + item.pages, 0) } };
-    cache.set(key, { expires: Date.now() + 60_000, value });
-    return NextResponse.json(value);
+    const body = await promisify(gzip)(JSON.stringify(value));
+    reports().set(key, body, body.byteLength);
+    return body;
+    });
+    inProgress.set(key, retrieval);
+    try { return await reportResponse(await retrieval); } finally { inProgress.delete(key); }
   } catch (err) {
+    const expected = expectedErrorResponse(err);
+    if (expected) return expected;
     const status = err instanceof Error && err.message.includes('403') ? 403 : 502;
     return NextResponse.json({ source: 'gsc', availability: 'unavailable', error: status === 403 ? 'Google Search Console access is not available for this property.' : 'Google Search Console data is temporarily unavailable.' }, { status });
   }

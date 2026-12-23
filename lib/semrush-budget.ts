@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { dataPath } from './persistent-data';
 
 export const SEMRUSH_ADDITIONAL_BUDGET = 2000;
-export const semrushLedgerPath = path.join(process.cwd(), 'data', 'fortinet', 'semrush', 'usage-ledger.json');
+export const semrushLedgerPath = dataPath('fortinet', 'semrush', 'usage-ledger.json');
 
 export type UsageRecord = { capturedAt: string; report: string; requestedMaxUnits: number; actualUnits: number | null; remainingBalance: number | null; status: 'success' | 'error' };
 export type BudgetAuthorization = { authorizedAt: string; units: number; observedBalance: number | null; scope: string };

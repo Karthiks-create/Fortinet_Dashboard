@@ -1,3 +1,4 @@
+import { formatRange, mondayOf, previousCompleteMonth as completeMonth } from '@/lib/reporting-periods'
 import { Eye, MousePointer2, Percent, Search, Target } from 'lucide-react'
 
 export const grains = ['Daily', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'] as const
@@ -15,7 +16,7 @@ export type KeywordChange = { name: string; value: number; color: string }
 export type KeywordChangeSummary = { categories: KeywordChange[]; positionDelta: number; clicksDelta: number; impressionsDelta: number; limited: boolean }
 export type Report = {
   kind: SampleCategory | 'LLM Visibility'; metrics: Metric[]; now: Entry[]; before: Entry[];
-  totals: number[]; previous: (number | null)[]; rows: ReportRow[]; keywordRows?: ReportRow[]; insights: Insight[];
+  totals: number[]; previous: (number | null)[]; /** The comparison period, e.g. "October 2026". */ previousLabel?: string; rows: ReportRow[]; keywordRows?: ReportRow[]; insights: Insight[];
   supplementalTables?: Array<{ title: string; rows: ReportRow[]; metrics: Metric[] }>;
   disclaimer: string; tableTitle: string; tableMetrics?: Metric[]; bands?: Band[];
   timelineBands?: TimelineBand[];
@@ -32,22 +33,26 @@ export const today = () => {
 }
 const shift = (date: string, days: number) => dateKey(new Date(toDate(date).getTime() + days * dayMs))
 export const daysIn = ({ start, end }: Range) => Math.round((toDate(end).getTime() - toDate(start).getTime()) / dayMs) + 1
+/** Weeks run Monday to Sunday, so a period that starts midweek begins with a partial week. */
+export const weeklyBucketIndex = (rangeStart: string, date: string) => Math.max(0, Math.round((toDate(mondayOf(date)).getTime() - toDate(mondayOf(rangeStart)).getTime()) / dayMs / 7))
+/** Search Console figures are final about three days after the day ends. */
+export const finalizedThrough = () => new Date(Date.now() - 3 * dayMs).toISOString().slice(0, 10)
 export const lastDays = (days: number, end = today()): Range => ({ start: shift(end, 1 - days), end })
-export const previousCompleteMonth = (): Range => {
-  const now = new Date()
-  const end = new Date(Date.UTC(now.getFullYear(), now.getMonth(), 0))
-  const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), 1))
-  return { start: dateKey(start), end: dateKey(end) }
+export const previousCompleteMonth = (): Range => completeMonth(finalizedThrough())
+/** The last Monday-to-Sunday week, up to the latest day with final data (the same week Ask AI uses). */
+export const lastCalendarWeek = (): Range => {
+  const start = shift(mondayOf(new Date().toISOString().slice(0, 10)), -7); const end = shift(start, 6); const through = finalizedThrough()
+  return { start, end: end > through ? through : end }
 }
 export const shortDate = (date: string) => toDate(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
 export const longDate = (date: string) => toDate(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
-export const rangeLabel = (range: Range) => `${range.start.slice(0, 4) === range.end.slice(0, 4) ? shortDate(range.start) : longDate(range.start)} – ${longDate(range.end)}`
+export const rangeLabel = (range: Range) => formatRange(range)
 export const number = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 })
 export const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 })
 export const display = (value: number | null | undefined, metric: Metric | undefined, abbreviated = false) => !metric || value === null || value === undefined || !Number.isFinite(value) ? '—' : metric.unit === 'count'
-  ? (abbreviated && value >= 1000 ? compact.format(value) : number.format(value))
-  : `${value.toFixed(metric.unit === 'percent' ? 2 : 1)}${metric.unit === 'percent' ? '%' : ''}`
-const colors = ['#e52b25', '#078887', '#a0640b', '#7953bd', '#247950']
+  ? (abbreviated && value >= 1000 && !(metric.lower && value < 100_000) ? compact.format(value) : number.format(value))
+  : `${value.toFixed(2)}${metric.unit === 'percent' ? '%' : ''}`
+const colors = ['#176655', '#2f6fb0', '#b9722a', '#7953bd', '#247950']
 const metric = (id: string, label: string, index: number, unit: Metric['unit'] = 'count', lower = false): Metric => ({
   id, label, unit, lower, color: colors[index],
   tint: ['#fff0ef', '#e6f8f6', '#fff4dd', '#f2edfc', '#e7f6ed'][index],

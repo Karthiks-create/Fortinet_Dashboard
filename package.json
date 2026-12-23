@@ -6,6 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "ledger": "tsx scripts/ledger.ts",
+    "production:check": "tsx scripts/production-check.ts",
+    "test:production-hardening": "tsx scripts/test-production-hardening.ts",
+    "test:reporting-periods": "tsx scripts/test-reporting-periods.ts",
     "lint": "eslint . --ext .js,.mjs,.ts,.tsx",
     "semrush:plan": "tsx scripts/semrush-snapshot.ts plan",
     "semrush:fetch": "tsx scripts/semrush-snapshot.ts fetch",
@@ -26,6 +30,7 @@
     "test:client-cache": "tsx scripts/test-client-report-cache.ts",
     "test:visibility": "tsx scripts/test-visibility.ts",
     "test:visibility-rendering": "tsx scripts/test-visibility-rendering.tsx",
+    "test:focus-behavior": "tsx scripts/test-focus-behavior.ts",
     "semrush:status": "tsx scripts/semrush-snapshot.ts status",
     "semrush:prepare-env": "tsx scripts/prepare-semrush-env.ts",
     "semrush:import": "tsx scripts/semrush-import.ts",
@@ -34,14 +39,19 @@
     "test:semrush-live": "tsx scripts/test-semrush-live-service.ts",
     "test:ai-fallback": "tsx scripts/test-ai-fallback.ts",
     "test:source-aware-ask": "tsx scripts/test-source-aware-ask.ts",
+    "test:claude": "tsx scripts/test-claude-poc.ts",
+    "test:claude-accuracy": "tsx scripts/test-claude-accuracy.tsx",
+    "test:claude-functional": "tsx scripts/test-claude-functional.tsx",
     "test:gsc-reporting": "tsx scripts/test-gsc-reporting.ts",
+    "test:gsc-report-focus": "tsx scripts/test-gsc-report-focus.ts",
     "test:gsc-timeline": "tsx scripts/test-gsc-timeline.ts",
-    "gsc:coverage": "tsx scripts/gsc-november-coverage.ts"
+    "gsc:coverage": "tsx scripts/gsc-november-coverage.ts",
+    "test:ask-experience": "tsx scripts/test-ask-experience.tsx"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.39.0",
     "lucide-react": "^1.90.0",
-    "next": "^15.1.6",
+    "next": "^15.5.31",
     "pptxgenjs": "^3.12.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
@@ -55,11 +65,19 @@
     "autoprefixer": "^10.4.20",
     "dotenv": "^16.4.7",
     "eslint": "^8.57.1",
-    "eslint-config-next": "^15.5.29",
+    "eslint-config-next": "^15.5.31",
     "postcss": "^8.5.1",
     "tailwindcss": "^3.4.17",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
     "xlsx": "^0.18.5"
+  },
+  "overrides": {
+    "next": {
+      "postcss": "$postcss"
+    },
+    "pptxgenjs": {
+      "image-size": "^2.4.0"
+    }
   }
 }

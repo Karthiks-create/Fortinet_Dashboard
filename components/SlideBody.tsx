@@ -5,6 +5,8 @@ import { KpiTiles } from './slides/KpiTiles';
 import { PageTable } from './slides/PageTable';
 import { TrendChart } from './slides/TrendChart';
 import { CompareBars } from './slides/CompareBars';
+import { ShareChart } from './slides/ShareChart';
+import { DataTable } from './slides/DataTable';
 import { METRIC_BY_KEY } from '@/lib/metrics';
 import type { ResolvedDeck, ResolvedSlide } from '@/lib/report-types';
 
@@ -47,7 +49,7 @@ export function SlideBody({
 
     case 'kpi_tiles':
       return (
-        <KpiTiles totals={slide.totals} compare={deck.compare} granularity={deck.granularity} />
+        <KpiTiles totals={slide.totals} compare={deck.compare} granularity={deck.granularity} compareLabel={deck.comparisonLabel} />
       );
 
     case 'trend_chart':
@@ -76,7 +78,13 @@ export function SlideBody({
         />
       );
 
+    case 'share_chart':
+      return <ShareChart chart={slide.chart} rows={slide.rows} valueLabel={slide.valueLabel} unit={slide.unit} note={slide.note} />;
+
+    case 'data_table':
+      return <DataTable columns={slide.columns} rows={slide.rows} totalRows={slide.totalRows} note={slide.note} caption={slide.title} />;
+
     case 'compare_bars':
-      return <CompareBars totals={slide.totals} compareLabel={COMPARE_SHORT[deck.compare]} />;
+      return <CompareBars totals={slide.totals} compareLabel={deck.comparisonLabel ? 'Previous' : COMPARE_SHORT[deck.compare]} />;
   }
 }

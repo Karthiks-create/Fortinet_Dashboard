@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { validateSpec } from '@/lib/deck-spec';
 import { liveDeck } from '@/lib/live-deck';
+import { internalErrorResponse } from '@/lib/api-errors';
 import { requireAuth } from '@/lib/require-auth';
 
 export const runtime = 'nodejs';
@@ -16,8 +17,6 @@ export async function POST(req: Request) {
     const deck = await liveDeck(spec);
     return NextResponse.json({ deck });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unknown error';
-    console.error('[api/data]', message);
-    return NextResponse.json({ error: message }, { status: 500 });
+    return internalErrorResponse('api/data', err, 'The report could not be refreshed. Please try again later.');
   }
 }

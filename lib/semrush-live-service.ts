@@ -263,6 +263,7 @@ export async function retrieveLiveSemrushBundle(input: LiveSemrushRequest[], opt
       const providerUnits = results.reduce((sum, result) => sum + (result.providerUsage?.api_units ?? 0), 0);
       const lastRemaining = results.at(-1)?.providerUsage?.api_units_left;
       const bundle = { results, estimatedMaxUnits: results.reduce((sum, result) => sum + result.estimatedMaxUnits, 0), providerUsage: providerUnits || lastRemaining !== undefined ? { api_units: providerUnits || undefined, api_units_left: lastRemaining } : undefined, retrievedAt, cached: false, snapshot };
+      for (const [known, entry] of cache) if (entry.expiresAt <= Date.now()) cache.delete(known);
       cache.set(key, { expiresAt: Date.now() + cacheTtlMs, bundle });
       return bundle;
     } finally {

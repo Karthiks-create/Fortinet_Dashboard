@@ -3,7 +3,7 @@
 import { useRef, useState } from 'react';
 import { DeckToolbar } from '../DeckToolbar';
 import { UnifiedAssistantResponse } from '../UnifiedAssistantResponse';
-import { MicButton, SpeakerToggle, useVoiceInput, speak, stopSpeaking, deckSummaryForSpeech } from '../VoiceInput';
+import { MicButton, SpeakerToggle, StopSpeakingButton, useVoiceInput, speak, stopSpeaking, deckSummaryForSpeech } from '../VoiceInput';
 import type { ResolvedDeck } from '@/lib/report-types';
 import { assistantSources, type AssistantSource } from '@/lib/assistant';
 import type { Filters } from './reportData';
@@ -67,6 +67,7 @@ export function LiveAssistant({ client, page, filters, selectedSources }: LiveAs
       </form>
       <div className="mt-3 flex flex-wrap items-center gap-3">
         <SpeakerToggle on={readAloud} onChange={setReadAloud}/>
+        <StopSpeakingButton />
         {voice.listening && <span className="text-xs text-accent" role="status">Listening… click the microphone to stop.</span>}
         {!voice.listening && prompt.trim() && <span className="text-xs text-muted">Review the transcript, then press Send.</span>}
       </div>

@@ -1,4 +1,8 @@
 import type { Insight } from '@/lib/claude';
+import { RichText } from './RichText';
+
+/** Long, multi-line insights (such as the AI analysis) span the full row and keep their structure. */
+export const isLongInsight = (body: string) => body.length > 280 || body.includes('\n');
 
 const TONE = {
   positive: {
@@ -27,7 +31,7 @@ export function InsightCards({ insights }: { insights: Insight[] }) {
       {insights.map((insight, i) => {
         const tone = TONE[insight.tone] ?? TONE.neutral;
         return (
-          <div key={i} className={`rounded-xl border p-4 ${tone.wrap}`}>
+          <div key={i} className={`rounded-xl border p-4 ${tone.wrap} ${isLongInsight(insight.body) ? 'sm:col-span-2 lg:col-span-3' : ''}`}>
             <div className="flex gap-2.5">
               <span className={`mt-0.5 text-sm ${tone.label}`} aria-hidden>
                 {tone.icon}
@@ -36,7 +40,9 @@ export function InsightCards({ insights }: { insights: Insight[] }) {
                 <div className={`font-mono text-[11px] font-bold uppercase tracking-[0.08em] ${tone.label}`}>
                   {insight.label}
                 </div>
-                <p className="mt-1.5 text-sm leading-relaxed text-ink">{insight.body}</p>
+                {isLongInsight(insight.body)
+                  ? <div className="mt-1.5 max-w-4xl break-words text-sm leading-relaxed text-ink"><RichText text={insight.body} /></div>
+                  : <p className="mt-1.5 whitespace-pre-line break-words text-sm leading-relaxed text-ink">{insight.body}</p>}
               </div>
             </div>
           </div>

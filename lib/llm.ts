@@ -17,6 +17,7 @@ export function provider(): Provider {
 }
 
 function fallbackProvider(): Provider | null {
+  if (process.env.AI_FALLBACK_ENABLED !== 'true') return null;
   const configured = (process.env.AI_FALLBACK_PROVIDER ?? '').toLowerCase();
   return configured === 'gemini' || configured === 'groq' || configured === 'anthropic' ? configured : null;
 }
