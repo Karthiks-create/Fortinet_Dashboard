@@ -5,7 +5,7 @@ import { useLiveReport, useSemrushReport, type SemrushLiveStatus } from './liveB
 import { CollapsibleSection } from './CollapsibleSection';
 import {
   ArrowRight, CalendarDays, ChartNoAxesCombined, Check, ChevronDown, Database, Download, Eye, EyeOff,
-  FileSpreadsheet, FileText, Globe2, LockKeyhole, LogOut, Menu, PanelLeft, PanelLeftClose, RefreshCw, Sparkles,
+  CircleDollarSign, FileSpreadsheet, FileText, Globe2, Hash, ListOrdered, LockKeyhole, LogOut, Medal, Menu, MousePointerClick, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Search, Sparkles, Target, TrendingUp, Trophy,
 } from 'lucide-react'
 import {
   daysIn, display, finalizedThrough, lastCalendarWeek, lastDays, llmReports, previousCompleteMonth, rangeLabel, toDate,
@@ -159,7 +159,11 @@ function ReportSidebar({ group, pageId, onSelect, collapsed, onToggle, mobileOpe
   // The narrow rail exists on large screens only; the mobile menu always shows names.
   const rail = collapsed && !mobileOpen
   return <aside id="report-navigation" data-print-hide className={`${mobileOpen ? 'block' : 'hidden'} fixed inset-x-0 top-[60px] bottom-0 z-20 shrink-0 overflow-y-auto border-edge bg-white p-3 lg:sticky lg:inset-x-auto lg:bottom-auto lg:block lg:h-[calc(100vh-60px)] lg:overflow-y-auto lg:border-r lg:border-b-0 ${rail ? 'lg:w-[64px]' : 'lg:w-[240px]'}`}>
-    <nav className="grid gap-0.5" aria-label="Reports">
+    <div className={`mb-2 hidden min-h-9 items-center lg:flex ${rail ? 'justify-center' : 'justify-between pl-2.5'}`}>
+      {!rail && <h2 className="text-[13px] font-semibold text-muted">Reports</h2>}
+      <button type="button" onClick={onToggle} aria-expanded={!rail} aria-controls="report-list" aria-label={rail ? 'Expand sidebar' : 'Collapse sidebar'} title={rail ? 'Expand sidebar' : 'Collapse sidebar'} className="grid size-9 place-items-center rounded-md text-muted hover:bg-[#f2f6f3] hover:text-ink">{rail ? <PanelLeftOpen size={17} aria-hidden="true" /> : <PanelLeftClose size={17} aria-hidden="true" />}</button>
+    </div>
+    <nav id="report-list" className="grid gap-0.5" aria-label="Reports">
       {reportNavigation.map(item => {
         const Icon = item.icon
         const active = group.id === item.id
@@ -181,7 +185,6 @@ function ReportSidebar({ group, pageId, onSelect, collapsed, onToggle, mobileOpe
         </div>
       })}
     </nav>
-    <button type="button" onClick={onToggle} aria-label={rail ? 'Expand menu' : 'Collapse menu'} title={rail ? 'Expand menu' : undefined} className={`mt-3 hidden min-h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-[13px] text-muted hover:bg-[#f2f6f3] hover:text-ink lg:flex ${rail ? 'justify-center' : ''}`}>{rail ? <PanelLeft size={16} /> : <><PanelLeftClose size={16} /> Collapse menu</>}</button>
   </aside>
 }
 
@@ -311,16 +314,32 @@ function DateRangeSelector({ value, onApply, source }: { value: Filters; onApply
 const unitOf = (metric: Metric) => metric.unit === 'rank' ? 'position' as const : metric.unit
 
 /** Key figures side by side on one surface, each with its change in the metric's own terms (as in Ask AI). */
+/** An icon for what the metric measures, chosen by its name so every report uses the same one. */
+function metricIcon(label: string) {
+  if (/cost/i.test(label)) return CircleDollarSign
+  if (/click/i.test(label)) return MousePointerClick
+  if (/impression|visib/i.test(label)) return Eye
+  if (/ctr|share|rate/i.test(label)) return Percent
+  if (/^position 1/i.test(label)) return Trophy
+  if (/^top 3$/i.test(label)) return Medal
+  if (/^top \d/i.test(label)) return ListOrdered
+  if (/position/i.test(label)) return Target
+  if (/traffic|session|user/i.test(label)) return TrendingUp
+  if (/keyword/i.test(label)) return Search
+  if (/rank/i.test(label)) return Hash
+  return ChartNoAxesCombined
+}
+
 function KeyMetrics({ report }: { report: Report }) {
-  const columns = report.metrics.length > 4 ? 'sm:grid-cols-3 xl:grid-cols-6' : report.metrics.length === 1 ? '' : 'xl:grid-cols-4'
-  return <dl data-visualization="key-metrics" className={`grid gap-x-6 gap-y-5 ${report.metrics.length === 1 ? '' : 'grid-cols-2'} ${columns}`}>
+  return <dl data-visualization="key-metrics" className={`grid gap-3 sm:gap-4 ${report.metrics.length === 1 ? 'sm:grid-cols-2' : 'grid-cols-2'} lg:grid-cols-4`}>
     {report.metrics.map((metric, index) => {
       const previous = report.previous[index]
+      const Icon = metricIcon(metric.label)
       const change = Number.isFinite(report.totals[index]) && previous !== null && previous !== undefined ? describeChange(unitOf(metric), !metric.lower, report.totals[index], previous) : null
-      return <div key={metric.id} className="min-w-0">
-        <dt title={metric.description} className="text-[13px] text-muted">{metric.label}</dt>
-        <dd title={display(report.totals[index], metric)} className="mt-1 font-display text-[28px] leading-none font-bold tracking-[-.02em] text-ink tabular-nums sm:text-[32px]">{display(report.totals[index], metric, true)}</dd>
-        <dd className="mt-2 text-[12.5px] leading-5 text-muted">
+      return <div key={metric.id} data-metric-card className="flex min-w-0 flex-col rounded-lg border border-[#e1e8e3] bg-white p-3 shadow-[0_1px_2px_#102b220a] sm:p-4">
+        <dt title={metric.description} className="flex min-h-7 items-center justify-between gap-2 text-[13px] leading-[1.3] font-medium text-muted"><span className="min-w-0">{metric.label}</span><span aria-hidden="true" className="hidden size-7 shrink-0 place-items-center rounded-md bg-[#eef5f1] text-[#176655] min-[360px]:grid"><Icon size={15} /></span></dt>
+        <dd title={display(report.totals[index], metric)} className="mt-2.5 font-display text-[26px] leading-none font-bold tracking-[-.02em] text-ink tabular-nums sm:text-[30px]">{display(report.totals[index], metric, true)}</dd>
+        <dd className="mt-3 text-[12.5px] leading-5 text-muted">
           {change ? <><span title={change.title} className={`font-semibold ${change.good === null ? '' : change.good ? 'text-[#17714f]' : 'text-[#b3362f]'}`}>{change.text}</span><span className="block">from {display(previous, metric, true)}{report.metrics.length === 1 && report.previousLabel ? ` in ${report.previousLabel}` : ''}</span></> : 'No earlier period to compare'}
         </dd>
       </div>
@@ -430,7 +449,7 @@ function SkeletonBlock({ className }: { className: string }) {
 
 function ReportSkeleton() {
   return <div className="grid gap-4" aria-label="Loading report" role="status">
-    <div className={`${card} grid grid-cols-2 gap-6 p-5 xl:grid-cols-4`}>{[0, 1, 2, 3].map(index => <div key={index}><SkeletonBlock className="h-3 w-24" /><SkeletonBlock className="mt-3 h-8 w-28" /><SkeletonBlock className="mt-3 h-3 w-20" /></div>)}</div>
+    <div className={`${card} grid grid-cols-2 gap-3 p-4 sm:gap-4 sm:p-5 lg:grid-cols-4`}>{[0, 1, 2, 3].map(index => <div key={index} className="rounded-lg border border-[#e1e8e3] p-3 sm:p-4"><SkeletonBlock className="h-3 w-24" /><SkeletonBlock className="mt-3 h-8 w-28" /><SkeletonBlock className="mt-3 h-3 w-20" /></div>)}</div>
     <div className={`${card} p-5`}><SkeletonBlock className="h-4 w-56" /><SkeletonBlock className="mt-5 h-[280px] w-full" /></div>
   </div>
 }

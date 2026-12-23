@@ -12,7 +12,10 @@ import { Segmented, Select } from './controls'
 const TYPE_ICON = { Line: ChartLine, Area: ChartArea, Bar: ChartColumn, Pie: ChartPie, Donut } as const
 const GRAIN_LABEL: Record<Grain, string> = { Daily: 'Daily', Weekly: 'Weekly', Monthly: 'Monthly', Quarterly: 'Quarterly', Yearly: 'Yearly' }
 const TICK = { fill: '#566578', fontSize: 12 }
-const TOOLTIP = { borderRadius: 8, borderColor: '#dfe6df', boxShadow: '0 6px 16px #102b221a', fontSize: 13 }
+const TOOLTIP = { borderRadius: 8, borderColor: '#dfe6df', boxShadow: '0 4px 12px #102b2214', fontSize: 13, padding: '8px 12px' }
+const TOOLTIP_LABEL = { color: '#102b22', fontWeight: 600, marginBottom: 2 }
+const TOOLTIP_ITEM = { color: '#3d5148', padding: '1px 0' }
+const GRID = '#e9eeea'
 const SHARE_COLORS = ['#176655', '#3fa58c', '#9bd0bd', '#e0a93f', '#b9722a', '#9aa7a0']
 
 type Share = { label: string; unit: string; bands: Band[] }
@@ -91,10 +94,10 @@ export function PerformanceOverview({ report, filters: applied, onFilters }: { r
 
     {overTime && view === 'Trend' && (usable.length > 1 || hasPrior) && <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
       <div className="-ml-1 flex flex-wrap gap-0.5" role="group" aria-label="Metric">
-        {usable.map(index => <button key={report.metrics[index].id} type="button" aria-pressed={!combine && index === single} onClick={() => { setTogether(false); setMetricId(report.metrics[index].id) }} className="inline-flex min-h-9 items-center gap-2 rounded-md px-2.5 text-[13px] font-medium text-muted hover:bg-[#f2f6f3] hover:text-ink aria-pressed:bg-[#eaf3ee] aria-pressed:font-semibold aria-pressed:text-ink"><span className="size-2 rounded-full" style={{ background: report.metrics[index].color }} />{report.metrics[index].label}</button>)}
+        {usable.map(index => <button key={report.metrics[index].id} type="button" aria-pressed={combine || index === single} onClick={() => { setTogether(false); setMetricId(report.metrics[index].id) }} className="inline-flex min-h-9 items-center gap-2 rounded-md px-2.5 text-[13px] font-medium text-muted hover:bg-[#f2f6f3] hover:text-ink aria-pressed:bg-[#eaf3ee] aria-pressed:font-semibold aria-pressed:text-ink"><span className="size-2 rounded-full" style={{ background: report.metrics[index].color }} />{report.metrics[index].label}</button>)}
       </div>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        {hasPrior && <Toggle label={`Compare with ${report.previousLabel ?? 'previous period'}`} on={showPrior} onChange={setShowPrior} />}
+        {hasPrior && <Toggle label={`Compare with ${report.previousLabel ?? 'previous period'}`} on={showPrior} onChange={setShowPrior} swatch={type === 'Bar' ? 'solid' : 'dashed'} />}
         {usable.length > 1 && (sameScale || points.length > 1) && <Toggle label={sameScale ? 'Show all groups' : 'Compare all (indexed)'} on={combine} onChange={setTogether} />}
       </div>
     </div>}
@@ -107,8 +110,9 @@ export function PerformanceOverview({ report, filters: applied, onFilters }: { r
   </div>
 }
 
-function Toggle({ label, on, onChange }: { label: string; on: boolean; onChange: (value: boolean) => void }) {
-  return <label className="inline-flex min-h-9 cursor-pointer items-center gap-2 text-[13px] text-muted hover:text-ink"><input type="checkbox" checked={on} onChange={event => onChange(event.target.checked)} className="size-4 accent-[#176655]" />{label}</label>
+/** `swatch` shows how the series is drawn, so the control is also its legend. */
+function Toggle({ label, on, onChange, swatch }: { label: string; on: boolean; onChange: (value: boolean) => void; swatch?: 'dashed' | 'solid' }) {
+  return <label className="inline-flex min-h-9 cursor-pointer items-center gap-2 text-[13px] text-muted hover:text-ink"><input type="checkbox" checked={on} onChange={event => onChange(event.target.checked)} className="size-4 accent-[#176655]" />{swatch && <span aria-hidden="true" className={swatch === 'dashed' ? 'w-4 border-t-2 border-dashed border-[#93a39b]' : 'size-2.5 rounded-sm bg-[#ccd6d0]'} />}{label}</label>
 }
 
 function TimeChart({ metrics, selected, points, grain, type, indexed, priorLabel }: { metrics: Metric[]; selected: number[]; points: TimelineBucket[]; grain: Grain; type: 'Line' | 'Area' | 'Bar'; indexed: boolean; priorLabel: string | null }) {
@@ -120,31 +124,29 @@ function TimeChart({ metrics, selected, points, grain, type, indexed, priorLabel
   const series = [...(priorLabel ? [{ key: 'prev', name: priorLabel, color: '#93a39b', prior: true, index: selected[0] }] : []), ...selected.map(index => ({ key: `metric${index}`, name: metrics[index].label, color: metrics[index].color, prior: false, index }))]
   // Positions and rates vary within a narrow band; a zero baseline would flatten them. Bars and areas keep zero.
   const fromZero = !indexed && (type !== 'Line' || first.unit === 'count')
-  return <div>
-    <div data-chart={type} className="h-[280px] w-full min-w-0 sm:h-[320px]" role="img" aria-label={`${type} chart of ${selected.map(index => metrics[index].label).join(', ')}${indexed ? ', indexed to 100' : ''}`}>
+  // Monotone curves pass through every point and never rise above or fall below the two points they join.
+  return <div data-chart={type} className="h-[280px] w-full min-w-0 sm:h-[320px]" role="img" aria-label={`${type} chart of ${selected.map(index => metrics[index].label).join(', ')}${indexed ? ', indexed to 100' : ''}`}>
       <ResponsiveContainer width="100%" height="100%" minWidth={0}>
         <Chart data={rows} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
           <defs>{series.map(item => <linearGradient key={item.key} id={`${gradient}-${item.key}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={item.color} stopOpacity={selected.length > 1 ? .1 : .2} /><stop offset="100%" stopColor={item.color} stopOpacity={.02} /></linearGradient>)}</defs>
-          <CartesianGrid vertical={false} stroke="#e8ede9" />
+          <CartesianGrid vertical={false} stroke={GRID} />
           <XAxis dataKey="date" tickFormatter={value => axisLabel(String(value), grain)} minTickGap={24} tickMargin={10} tick={TICK} axisLine={false} tickLine={false} padding={type === 'Bar' ? undefined : { left: 8, right: 12 }} />
           <YAxis width={52} tickFormatter={axis} tick={TICK} axisLine={false} tickLine={false} tickCount={5} domain={fromZero ? [0, 'auto'] : ['auto', 'auto']} />
           {indexed && <ReferenceLine y={100} stroke="#93a39b" strokeDasharray="4 4" />}
-          <Tooltip labelFormatter={value => grain === 'Weekly' && value !== 'latest' ? `Week of ${longDate(String(value))}` : periodLabel(String(value), grain)} contentStyle={TOOLTIP} cursor={type === 'Bar' ? { fill: '#f2f6f3' } : { stroke: '#c3cfc8' }}
+          <Tooltip labelFormatter={value => grain === 'Weekly' && value !== 'latest' ? `Week of ${longDate(String(value))}` : periodLabel(String(value), grain)} contentStyle={TOOLTIP} labelStyle={TOOLTIP_LABEL} itemStyle={TOOLTIP_ITEM} cursor={type === 'Bar' ? { fill: '#f2f6f3' } : { stroke: '#a9bab1', strokeDasharray: '3 3' }}
             formatter={(value, name, item) => { const entry = series.find(candidate => candidate.key === item.dataKey); const real = indexed && entry ? item.payload?.current?.[entry.index] : value; return [display(Number(real), entry ? metrics[entry.index] : first), name] }} />
           {series.map(item => type === 'Bar'
             ? <Bar key={item.key} dataKey={item.key} name={item.name} fill={item.prior ? '#ccd6d0' : item.color} radius={[3, 3, 0, 0]} maxBarSize={44} isAnimationActive={false} />
             : type === 'Line'
-              ? <Line key={item.key} dataKey={item.key} name={item.name} stroke={item.color} strokeWidth={item.prior ? 1.75 : 2.5} strokeDasharray={item.prior ? '5 5' : undefined} dot={points.length <= 14 && !item.prior ? { r: 3, fill: '#fff', strokeWidth: 2 } : false} type="linear" isAnimationActive={false} />
-              : <Area key={item.key} dataKey={item.key} name={item.name} stroke={item.color} strokeWidth={item.prior ? 1.75 : 2.5} strokeDasharray={item.prior ? '5 5' : undefined} fill={item.prior ? 'none' : `url(#${gradient}-${item.key})`} baseValue={indexed ? 'dataMin' : 0} dot={false} type="linear" isAnimationActive={false} />)}
+              ? <Line key={item.key} dataKey={item.key} name={item.name} stroke={item.color} strokeWidth={item.prior ? 1.75 : 2.5} strokeDasharray={item.prior ? '5 5' : undefined} strokeLinecap="round" dot={points.length <= 14 && !item.prior ? { r: 3, fill: '#fff', strokeWidth: 2 } : false} activeDot={{ r: item.prior ? 3.5 : 5, fill: item.color, stroke: '#fff', strokeWidth: 2 }} type="monotone" isAnimationActive={false} />
+              : <Area key={item.key} dataKey={item.key} name={item.name} stroke={item.color} strokeWidth={item.prior ? 1.75 : 2.5} strokeDasharray={item.prior ? '5 5' : undefined} fill={item.prior ? 'none' : `url(#${gradient}-${item.key})`} baseValue={indexed ? 'dataMin' : 0} dot={false} activeDot={{ r: item.prior ? 3.5 : 5, fill: item.color, stroke: '#fff', strokeWidth: 2 }} type="monotone" isAnimationActive={false} />)}
         </Chart>
       </ResponsiveContainer>
     </div>
-    {series.length > 1 && <Legend items={series.map(item => ({ name: item.name, color: item.color, dashed: item.prior }))} />}
-  </div>
 }
 
-function Legend({ items }: { items: { name: string; color: string; dashed?: boolean }[] }) {
-  return <ul className="mt-1 flex flex-wrap justify-center gap-x-5 gap-y-1 text-[12.5px] text-muted" aria-label="Chart legend">{items.map(item => <li key={item.name} className="inline-flex items-center gap-2"><span className={`w-4 border-t-[3px] ${item.dashed ? 'border-dashed' : ''}`} style={{ borderColor: item.color }} />{item.name}</li>)}</ul>
+function Legend({ items }: { items: { name: string; color: string }[] }) {
+  return <ul className="mt-1 flex flex-wrap justify-center gap-x-5 gap-y-1 text-[12.5px] text-muted" aria-label="Chart legend">{items.map(item => <li key={item.name} className="inline-flex items-center gap-2"><span className="size-2.5 rounded-sm" style={{ background: item.color }} />{item.name}</li>)}</ul>
 }
 
 function ShareChart({ share, type }: { share: Share; type: 'Pie' | 'Donut' }) {
@@ -164,11 +166,11 @@ function PositionGroups({ intervals, grain }: { intervals: TimelineBand[]; grain
   const names = [...bands.keys()]
   const data = intervals.map(interval => ({ date: interval.date, ...Object.fromEntries(names.map(name => [name, interval.bands.find(band => band.name === name)?.value ?? 0])) }))
   return <div>
-    <div className="h-[280px] w-full min-w-0 sm:h-[320px]" data-chart="Bar"><ResponsiveContainer width="100%" height="100%" minWidth={0}><BarChart data={data} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}><CartesianGrid vertical={false} stroke="#e8ede9" /><XAxis dataKey="date" tickFormatter={value => axisLabel(String(value), grain)} tickMargin={10} minTickGap={16} tick={TICK} axisLine={false} tickLine={false} /><YAxis width={52} tickFormatter={value => compact.format(Number(value))} tick={TICK} axisLine={false} tickLine={false} /><Tooltip contentStyle={TOOLTIP} cursor={{ fill: '#f2f6f3' }} labelFormatter={value => periodLabel(String(value), grain)} formatter={(value, name, item) => { const total = names.reduce((sum, key) => sum + Number(item.payload?.[key] ?? 0), 0); return [`${number.format(Number(value))} (${total ? (Number(value) / total * 100).toFixed(1) : '0.0'}%)`, name] }} />{names.map(name => <Bar key={name} dataKey={name} stackId="positions" fill={bands.get(name)} stroke="#fff" strokeWidth={1} maxBarSize={56} isAnimationActive={false} />)}</BarChart></ResponsiveContainer></div>
+    <div className="h-[280px] w-full min-w-0 sm:h-[320px]" data-chart="Bar"><ResponsiveContainer width="100%" height="100%" minWidth={0}><BarChart data={data} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}><CartesianGrid vertical={false} stroke={GRID} /><XAxis dataKey="date" tickFormatter={value => axisLabel(String(value), grain)} tickMargin={10} minTickGap={16} tick={TICK} axisLine={false} tickLine={false} /><YAxis width={52} tickFormatter={value => compact.format(Number(value))} tick={TICK} axisLine={false} tickLine={false} /><Tooltip contentStyle={TOOLTIP} labelStyle={TOOLTIP_LABEL} itemStyle={TOOLTIP_ITEM} cursor={{ fill: '#f2f6f3' }} labelFormatter={value => periodLabel(String(value), grain)} formatter={(value, name, item) => { const total = names.reduce((sum, key) => sum + Number(item.payload?.[key] ?? 0), 0); return [`${number.format(Number(value))} (${total ? (Number(value) / total * 100).toFixed(1) : '0.0'}%)`, name] }} />{names.map(name => <Bar key={name} dataKey={name} stackId="positions" fill={bands.get(name)} stroke="#fff" strokeWidth={1} maxBarSize={56} isAnimationActive={false} />)}</BarChart></ResponsiveContainer></div>
     <Legend items={names.map(name => ({ name, color: bands.get(name)! }))} />
   </div>
 }
 
 function Movement({ changes }: { changes: KeywordChangeSummary }) {
-  return <div className="h-[260px] min-w-0" data-chart="Bar"><ResponsiveContainer width="100%" height="100%" minWidth={0}><BarChart data={changes.categories} layout="vertical" margin={{ top: 8, right: 16, bottom: 0, left: 0 }}><CartesianGrid horizontal={false} stroke="#e8ede9" /><XAxis type="number" tickFormatter={value => number.format(Math.abs(Number(value)))} tick={TICK} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" width={132} tick={TICK} axisLine={false} tickLine={false} /><ReferenceLine x={0} stroke="#93a39b" /><Tooltip contentStyle={TOOLTIP} cursor={{ fill: '#f2f6f3' }} formatter={value => [number.format(Math.abs(Number(value))), 'Keywords']} /><Bar dataKey="value" radius={3} maxBarSize={26} isAnimationActive={false}>{changes.categories.map(category => <Cell key={category.name} fill={category.color} />)}</Bar></BarChart></ResponsiveContainer></div>
+  return <div className="h-[260px] min-w-0" data-chart="Bar"><ResponsiveContainer width="100%" height="100%" minWidth={0}><BarChart data={changes.categories} layout="vertical" margin={{ top: 8, right: 16, bottom: 0, left: 0 }}><CartesianGrid horizontal={false} stroke={GRID} /><XAxis type="number" tickFormatter={value => number.format(Math.abs(Number(value)))} tick={TICK} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" width={132} tick={TICK} axisLine={false} tickLine={false} /><ReferenceLine x={0} stroke="#93a39b" /><Tooltip contentStyle={TOOLTIP} cursor={{ fill: '#f2f6f3' }} formatter={value => [number.format(Math.abs(Number(value))), 'Keywords']} /><Bar dataKey="value" radius={3} maxBarSize={26} isAnimationActive={false}>{changes.categories.map(category => <Cell key={category.name} fill={category.color} />)}</Bar></BarChart></ResponsiveContainer></div>
 }

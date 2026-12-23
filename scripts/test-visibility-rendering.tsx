@@ -27,6 +27,8 @@ const count = (html: string, pattern: RegExp) => (html.match(pattern) ?? []).len
 const html = render()
 const sections = [...html.matchAll(/aria-expanded="(true|false)"[^>]*><span[^>]*><span>([^<]+)<\/span>/g)].map(match => `${match[2]}=${match[1]}`)
 assert.deepEqual(sections, ['Key Metrics=true', 'Search Performance Overview=true', 'Detailed Performance=true', 'Insights &amp; Recommendations=false'])
+assert.equal(count(html, /data-metric-card/g), report.metrics.length, 'one card per metric')
+assert.equal(count(html, /aria-label="Chart legend"/g), 0, 'the metric buttons are the legend')
 assert.equal(count(html, /KPI Cards|Line Charts|Area Charts|Bar Charts|Pie Charts|Donut Charts/g), 0, 'no separate section per chart type')
 assert.deepEqual([...html.matchAll(/data-chart="(\w+)"/g)].map(match => match[1]), ['Line'], 'one chart, line by default')
 assert.deepEqual([...html.matchAll(/role="radio" aria-checked="(true|false)"/g)].map(match => match[1]), ['true', 'false', 'false', 'false', 'false'], 'five chart types, one chosen')
