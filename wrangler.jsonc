@@ -1,0 +1,25 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "fortinet-dashboard-demo",
+  "main": ".open-next/worker.js",
+  "compatibility_date": "2026-12-23",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+  "workers_dev": true,
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "SHARED_STORAGE": "redis",
+    "DATA_REFRESH_SCHEDULE_ENABLED": "false",
+    "AHREFS_PAID_REQUESTS_ENABLED": "false",
+    "AHREFS_PAID_REQUESTS_AUTHORIZED": "false",
+    "SEMRUSH_LIVE_RETRIEVAL_ENABLED": "false",
+    "SEMRUSH_LIVE_RETRIEVAL_AUTHORIZED": "false",
+    "SEMRUSH_METERED_REQUESTS_ENABLED": "false",
+    "SEMRUSH_METERED_REQUESTS_AUTHORIZED": "false"
+  }
+}

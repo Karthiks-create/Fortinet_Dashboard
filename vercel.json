@@ -3,6 +3,7 @@
   "git": {
     "deploymentEnabled": {
       "feature/ga4-integration": false,
+      "cloudflare-workers-free": false,
       "main": false
     }
   },

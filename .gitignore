@@ -1,5 +1,8 @@
 node_modules/
 .next/
+.open-next/
+.wrangler/
+.wrangler-dry-run/
 .env
 .env.local
 !.env.example
