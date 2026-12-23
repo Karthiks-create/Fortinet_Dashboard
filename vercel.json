@@ -1,5 +1,11 @@
 {
   "fluid": true,
+  "git": {
+    "deploymentEnabled": {
+      "feature/ga4-integration": false,
+      "main": false
+    }
+  },
   "functions": {
     "app/api/gsc/route.ts": { "maxDuration": 120 },
     "app/api/ask/route.ts": { "maxDuration": 60 },
