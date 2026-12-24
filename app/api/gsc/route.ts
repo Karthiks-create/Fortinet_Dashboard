@@ -1,6 +1,5 @@
 import { Readable } from 'node:stream';
-import { promisify } from 'node:util';
-import { createGunzip, gzip } from 'node:zlib';
+import { createGunzip, createGzip } from 'node:zlib';
 import { NextResponse } from 'next/server';
 import { getGoogleAccessToken } from '@/lib/connectors/google-auth';
 import { logDataQuality } from '@/lib/data-quality';
@@ -23,9 +22,32 @@ type PagedRows = { rows: GscRow[]; truncated: boolean; pages: number };
 const reports = () => boundedStore<Buffer>('dashboard', { maxBytes: () => envNumber('DASHBOARD_CACHE_MAX_MB', 64, 1, 1024) * MB, maxEntries: 200, ttlMs: () => 30 * 60_000 });
 const inProgress = new Map<string, Promise<Buffer>>();
 
-/** Stream the full report to the client; the gzip cache body is decompressed as it leaves the Worker. */
-async function reportResponse(body: Buffer, origin: 'live' | 'cache') {
-  return new NextResponse(streamNode(Readable.from([body]).pipe(createGunzip())), { headers: { 'content-type': 'application/json', 'x-data-origin': origin } });
+/** Use the already compressed cache body when the client accepts gzip; otherwise stream its JSON form. */
+async function reportResponse(body: Buffer, origin: 'live' | 'cache', request: Request) {
+  const acceptsGzip = /(?:^|,)\s*gzip(?:\s*;[^,]*)?(?:,|$)/i.test(request.headers.get('accept-encoding') ?? '');
+  if (acceptsGzip) return new NextResponse(body as unknown as BodyInit, { headers: { 'content-type': 'application/json', 'content-encoding': 'gzip', 'vary': 'Accept-Encoding', 'x-data-origin': origin } });
+  return new NextResponse(streamNode(Readable.from([body]).pipe(createGunzip())), { headers: { 'content-type': 'application/json', 'vary': 'Accept-Encoding', 'x-data-origin': origin } });
+}
+
+/** Compress top-level report arrays incrementally so a large result does not also allocate a full JSON string. */
+async function gzipJson(value: Record<string, unknown>): Promise<Buffer> {
+  function* chunks() {
+    yield '{'; let first = true;
+    for (const [key, item] of Object.entries(value)) {
+      if (item === undefined) continue;
+      if (!Array.isArray(item) && JSON.stringify(item) === undefined) continue;
+      yield `${first ? '' : ','}${JSON.stringify(key)}:`; first = false;
+      if (Array.isArray(item)) {
+        yield '[';
+        for (let index = 0; index < item.length; index += 1) yield `${index ? ',' : ''}${JSON.stringify(item[index])}`;
+        yield ']';
+      } else yield JSON.stringify(item)!;
+    }
+    yield '}';
+  }
+  const output: Buffer[] = [];
+  for await (const chunk of Readable.from(chunks()).pipe(createGzip())) output.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  return Buffer.concat(output);
 }
 
 function dateRange(searchParams: URLSearchParams) {
@@ -99,9 +121,9 @@ export async function GET(req: Request) {
     // The filters are part of the key, so a changed rule or list is never answered with an older report.
     const key = `${site}|${range.start}|${range.end}|${timelineEnabled ? requestedGrain : ''}|${scope ? JSON.stringify([scope.info.id, scope.groups]) : ''}|${comparison ? 'comparison' : ''}`;
     const cached = searchParams.get('refresh') === '1' ? undefined : reports().get(key);
-    if (cached) return await reportResponse(cached, 'cache');
+    if (cached) return await reportResponse(cached, 'cache', req);
     const running = inProgress.get(key);
-    if (running) return await reportResponse(await running, 'live');
+    if (running) return await reportResponse(await running, 'live', req);
     const retrieval = withLargeRequestSlot(async () => {
     const common = { startDate: range.start, endDate: range.end, type: 'web', dataState: 'final' };
     const groups = scope?.groups ?? null; const ask = (dimension?: Dimension) => queryScoped(site, common, groups, dimension);
@@ -127,12 +149,12 @@ export async function GET(req: Request) {
     logDataQuality(`gsc/${scope?.info.id ?? 'website'} ${range.start} to ${range.end}`, [...Object.entries(coverage).filter(([, item]) => item.truncated).map(([name, item]) => `${name} list stopped at the request limit (${item.rows} rows)`), ...(keywordTimeline?.intervals.some(item => item.coverage.truncated) ? ['keyword timeline: intervals stopped at the request limit'] : []), ...(keywordTimeline?.truncated ? ['keyword timeline: too many intervals'] : [])]);
     const scoped: GscScopeInfo | undefined = scope ? { ...scope.info, ...(scope.topics.length && !scope.info.category ? { categories: categoryRows(scope.topics, pages.rows, queryPages.rows) } : {}) } : undefined;
     const value = { source: 'gsc', scope: scoped, availability: 'available', property: site, period: range, availableThrough: range.cutoff, fetchedAt: new Date().toISOString(), totals: aggregate(totals.rows), trend: [...trend.rows].sort((a, b) => String(a.keys?.[0]).localeCompare(String(b.keys?.[0]))).map(r => ({ date: r.keys?.[0], ...aggregate([r]) })), queries: queries.rows.map(r => normalize(r, 'query')), pages: pages.rows.map(r => normalize(r, 'page')), queryPages: queryPages.rows.map(r => normalize(r, 'query,page')), devices: devices.rows.map(r => normalize(r, 'device')), countries: countries.rows.map(r => normalize(r, 'country')), keywordTimeline, coverage: { ...coverage, truncated: Object.values(coverage).some(item => item.truncated) || Boolean(keywordTimeline?.truncated), maxRowsPerQuery: 25000, maxPages: Math.min(Math.max(Number(process.env.GSC_MAX_PAGES ?? 4), 1), 8), requestPages: Object.values(coverage).reduce((sum, item) => sum + item.pages, 0) } };
-    const body = await promisify(gzip)(JSON.stringify(value));
+    const body = await gzipJson(value);
     reports().set(key, body, body.byteLength);
     return body;
     });
     inProgress.set(key, retrieval);
-    try { return await reportResponse(await retrieval, 'live'); } finally { inProgress.delete(key); }
+    try { return await reportResponse(await retrieval, 'live', req); } finally { inProgress.delete(key); }
   } catch (err) {
     if (err instanceof GscScopeError) return NextResponse.json({ source: 'gsc', error: err.message }, { status: 400 });
     const expected = expectedErrorResponse(err);

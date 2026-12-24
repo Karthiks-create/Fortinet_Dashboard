@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import PptxGenJS from 'pptxgenjs';
 import { validateSpec } from '@/lib/deck-spec';
-import { liveDeck } from '@/lib/live-deck';
+import { pptxLiveDeck } from '@/lib/pptx-live-deck';
 import { METRIC_BY_KEY } from '@/lib/metrics';
 import { describeChange, formatValue } from '@/lib/format';
 import { planChartPanels } from '@/lib/chart-plan';
@@ -40,10 +40,10 @@ export async function POST(req: Request) {
       const context = loadContext(body.contextId, (await getSessionOwner()) ?? '');
       if (!context?.deck) return NextResponse.json({ error: 'This report has expired. Ask the question again to export it.' }, { status: 404 });
       deck = context.deck;
-    } else deck = await liveDeck(validateSpec(body.spec));
+    } else deck = await pptxLiveDeck(validateSpec(body.spec));
     const ai = Boolean(deck.layout);
     const logo = path.join(process.cwd(), 'public', 'leadwalnut.png');
-    const ordered: ResolvedSlide[] = ai && deck.layout ? [...deck.layout.primary, ...deck.layout.sections.flatMap(item => item.slides)].map(index => deck.slides[index]).filter(Boolean) : deck.slides;
+    const ordered: ResolvedSlide[] = (ai && deck.layout ? [...deck.layout.primary, ...deck.layout.sections.flatMap(item => item.slides)].map(index => deck.slides[index]).filter(Boolean) : deck.slides).filter(slide => slide.type !== 'insights' || slide.insights.length > 0);
 
     const pptx = new PptxGenJS();
     pptx.layout = 'LAYOUT_16x9'; // 10 x 5.625 in
