@@ -16,6 +16,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type Anthropic from '@anthropic-ai/sdk';
 import { answerWithClaude, type ClaudeAnswer } from '../lib/anthropic-ask';
 import { GSC_AI_TOOLS, clearGscCacheForTests, cutoffDate, monthlyRows, setGscTransportForTests, type GscRawRow } from '../lib/gsc-ai-tools';
+import { loadDatasetRows } from '../lib/gsc-rows';
 import { comparisonPolicy, requestedMonthRange } from '../lib/reporting-periods';
 import { clearContextsForTests, loadContext } from '../lib/ai-context-store';
 import { countryLabel, countryName } from '../lib/country-names';
@@ -155,7 +156,7 @@ async function main() {
       assert(call.prefetched && call.name === 'gsc_keyword_rankings' && call.input.limit === 100 && call.input.comparison === 'none' && call.input.include_distribution === true, 'keyword data prefetched by code: limit 100, distribution, no comparison');
       assert(a.telemetry.toolCalls.slice(1).every(item => item.duplicate), "Claude's identical call is de-duplicated");
       assert(a.requests.length === 1 && a.requests[0].dimensions[0] === 'query' && a.requests[0].startDate === NOV.start && a.requests[0].endDate === NOV.end, 'one GSC query request for November');
-      const ds = getDataset(role(a, 'full').id, 'owner-a')!;
+      const ds = await loadDatasetRows(getDataset(role(a, 'full').id, 'owner-a')!);
       assert(ds.rows.length === 3000 && ds.coverage.truncated === false, 'complete dataset (optional): all 3,000 query rows');
       const result = getDataset(role(a, 'result').id, 'owner-a')!;
       assert(result.rows.length === 100 && a.datasets[0].role === 'result', 'result dataset: exactly the 100 requested rows, listed first');
@@ -195,7 +196,7 @@ async function main() {
       const firstUser = String((a.rounds.at(-1)!.body.messages as { role: string; content: unknown }[]).find(m => m.role === 'user' && typeof m.content === 'string')!.content);
       const sent = (JSON.parse(firstUser.split('\n').find(line => line.startsWith('[{"tool"'))!) as { summary: { top_keywords: { rows: unknown[]; showing: string }; input_limit_note?: string } }[])[0].summary;
       assert(/ of 3000$/.test(sent.top_keywords.showing) && Number(sent.top_keywords.showing.split(' ')[0]) < 100 && sent.input_limit_note, `explicit coverage after shortening (${sent.top_keywords.showing})`);
-      assert(!a.deck.details?.some(item => item.label === 'Analysis scope') && getDataset(role(a, 'full').id, 'owner-a')!.rows.length === 3000 && getDataset(role(a, 'result').id, 'owner-a')!.rows.length === 100, 'shortening is a diagnostic only; result and full datasets stay complete');
+      assert(!a.deck.details?.some(item => item.label === 'Analysis scope') && (await loadDatasetRows(getDataset(role(a, 'full').id, 'owner-a')!)).rows.length === 3000 && getDataset(role(a, 'result').id, 'owner-a')!.rows.length === 100, 'shortening is a diagnostic only; result and full datasets stay complete');
       assert(noIssues(a), JSON.stringify(issues(a)));
     });
 

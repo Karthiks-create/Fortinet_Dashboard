@@ -704,9 +704,12 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
     ? `${entity === 'keywords' ? 'Keyword performance' : 'Performance'}: ${sources.selected.map(id => sourceLabel(client, id)).join(' and ')}`
     : sources.selected[0] === 'semrush' ? `Semrush ${entity === 'keywords' ? 'keyword rankings' : 'search visibility'}` : intent.bothDirections && sort.metric === 'click_change' ? `Top ${intent.limit ?? 10} ${subjectNoun(entity === 'keywords' ? 'keywords' : 'pages', intent.filters, client.id)} gaining and losing clicks` : describeRequest(intent, client.id);
   const rankedList = !providers && answerKind === 'ranking' && (entity === 'keywords' || entity === 'pages');
-  if (rankedList && !sort.explicit && !filters.highImpressionsLowCtr) intent.assumption = `${assumedKeywords ? 'Showing keywords, ranked' : 'Ranked'} by clicks${namedMetrics.some(([metric]) => metric === 'position') ? '; the Avg position column shows where each one ranks' : ''}. You can also ask for a ranking by impressions, CTR or average position.`;
+  // Semrush has no clicks, impressions or CTR, so its list is never described as ranked by them.
+  if (rankedList && entity === 'keywords' && sources.selected.join() === 'semrush') intent.assumption = 'Shown in the order Semrush supplied them. This is a sample of keywords with estimated positions, not a ranking by clicks.';
+  else if (rankedList && !sort.explicit && !filters.highImpressionsLowCtr && sources.selected.includes('gsc')) intent.assumption = `${assumedKeywords ? 'Showing keywords, ranked' : 'Ranked'} by clicks${namedMetrics.some(([metric]) => metric === 'position') ? '; the Avg position column shows where each one ranks' : ''}. You can also ask for a ranking by impressions, CTR or average position.`;
   const rules = [...compareTopics, ...subject];
-  if (rules.length) {
+  // Semrush estimates cover the whole website; that a topic does not apply to them is said below.
+  if (rules.length && sources.selected.join() !== 'semrush') {
     const inheritedNote = inherits ? `Continuing with ${joinNames(rules)} from the previous question; ask for overall performance to see the whole site.` : '';
     intent.assumption = [inheritedNote, shortRule(rules, matchOn ?? 'pages', client.id, subjectFilters.related), intent.assumption].filter(Boolean).join(' ');
   }
@@ -817,23 +820,29 @@ function suggestionsFor(intent: QueryIntent, finalizedThrough: string, corrected
 }
 
 /** Topic, section and exclusion rules for returned keywords or pages: Search Console applied them already, except those it cannot express. */
-export function categoryMatcher(kind: MatchOn, filters: IntentFilters, clientId = DEFAULT_CLIENT_ID): (text: string) => boolean {
+/** `all`: there is no rule, so every row belongs. */
+export function categoryMatcher(kind: MatchOn, filters: IntentFilters, clientId = DEFAULT_CLIENT_ID): ((text: string) => boolean) & { all: boolean } {
   const of = (names: string[] | undefined) => (names ?? []).map(name => resolveCategory(name, clientId));
   const wanted = filters.matchOn ?? kind;
   const rules = [of(filters.topics).filter(item => matchedOn(item, wanted) === kind), of(filters.sections).filter(() => kind === 'pages')].filter(list => list.length);
   const required = rules.map(list => list.map(item => ruleMatcher(categoryRule([item], kind, filters.related))));
   const left = of(filters.excludeCategories).filter(item => matchedOn(item, kind) === kind).map(item => ruleMatcher(categoryRule([item], kind)));
-  return text => required.every(list => list.some(matches => matches(text))) && !left.some(matches => matches(text));
+  return Object.assign((text: string) => required.every(list => list.some(matches => matches(text))) && !left.some(matches => matches(text)), { all: !required.length && !left.length });
 }
+/** No condition that code has to check row by row (device, country and pages are applied by Search Console). */
+export const keepsEveryRow = (filters: IntentFilters) => !filters.brand && !filters.queryContains.length && !filters.queryExcludes.length && !filters.highImpressionsLowCtr
+  && [filters.positionMin, filters.positionMax, filters.minClicks, filters.maxClicks, filters.minImpressions, filters.maxImpressions, filters.minCtr, filters.maxCtr].every(value => value === null);
 
 /** Whether a keyword/page row passes the question's filters (applied by code to the complete dataset). */
 export type FilterableRow = { text: string; clicks: number; impressions: number; ctr: number; position: number; branded?: boolean; };
 export function passesFilters(row: FilterableRow, filters: IntentFilters): boolean {
   if (filters.brand === 'non_branded' && row.branded) return false;
   if (filters.brand === 'branded' && row.branded === false) return false;
-  const text = row.text.toLowerCase();
-  if (filters.queryContains.some(term => !text.includes(term.toLowerCase()))) return false;
-  if (filters.queryExcludes.some(term => text.includes(term.toLowerCase()))) return false;
+  if (filters.queryContains.length || filters.queryExcludes.length) {
+    const text = row.text.toLowerCase();
+    if (filters.queryContains.some(term => !text.includes(term.toLowerCase()))) return false;
+    if (filters.queryExcludes.some(term => text.includes(term.toLowerCase()))) return false;
+  }
   if (filters.positionMin !== null && !(row.position >= filters.positionMin - 0.5)) return false;
   if (filters.positionMax !== null && !(row.position > 0 && row.position < filters.positionMax + 0.5)) return false;
   if (filters.minClicks !== null && row.clicks < filters.minClicks) return false;

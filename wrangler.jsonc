@@ -1,7 +1,8 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "fortinet-dashboard-demo",
-  "main": ".open-next/worker.js",
+  "main": "cloudflare/worker.ts",
+  "alias": { "next/headers": "./cloudflare/next-headers.ts", "next/server": "./cloudflare/next-server.ts" },
   "compatibility_date": "2026-12-23",
   "compatibility_flags": ["nodejs_compat"],
   "assets": {

@@ -1,16 +1,15 @@
 import { cleanForAi } from './private-text';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { getGoogleAccessToken } from './connectors/google-auth';
-import { countExactPositionOne } from './ranking-metrics';
-import { saveDataset, type DatasetColumn, type DatasetCell, type StoredDataset } from './ai-dataset-store';
-import { stringBytes, type BoundedStore } from './memory-budget';
+import { saveDataset, type DatasetColumn, type DatasetCell, type DatasetRow, type StoredDataset } from './ai-dataset-store';
 import { gscCacheStore, withLargeRequestSlot } from './request-gate';
 import { EvidenceRegistry, familyOf, type Evidence, type EvidenceUnit } from './ai-evidence';
 import { TREND_METHOD, metricValue, periodLabel, trendFacts, type PeriodKind, type TrendFacts, type TrendMetric } from './trend-facts';
 import { countryLabel, countryName } from './country-names';
-import { brandMatcherFor, DEFAULT_CLIENT_ID, loadClientConfig } from './client-config';
-import { listedPages, categoryMatcher, describeFilters, explainCategories, passesFilters, type IntentFilters, type QueryIntent } from './query-intent';
+import { brandMatcherFor, DEFAULT_CLIENT_ID, loadClientConfig, type BrandClassification } from './client-config';
+import { brandLabel, compareCells, cutoffDate, fetchLeaders, fetchRows, firstRows, GscRequestLog, lostRows, metricCells, NO_COMPARISON, orderBy, placeOf, readRow, retainedSince, RETENTION_DAYS, saveCompleteList, sortRows, type FetchParams, type GscFilter, type KeyedRow, type Metrics } from './gsc-rows';
+import { countPositions, type PositionCounts } from './gsc-scan';
+import { listedPages, categoryMatcher, describeFilters, keepsEveryRow, explainCategories, passesFilters, type IntentFilters, type QueryIntent } from './query-intent';
 import { categoryRule, findCategory, joinNames, matchedOn, resolveCategory, subjectNoun, type MatchOn } from './categories';
 import { describeLowCtrCriteria, isHighImpressionLowCtr, lowCtrCriteria, type LowCtrCriteria } from './low-ctr';
 import { loadSemrushAiContext } from './semrush-ai-context';
@@ -27,83 +26,10 @@ import { dayCount, defaultComparison, describePeriod, formatRange, resolveCompar
  * question-specific summary for Claude.
  */
 
-export type GscRawRow = { keys?: string[]; clicks?: number; impressions?: number; ctr?: number; position?: number };
-export type GscTransport = (body: Record<string, unknown>) => Promise<{ rows?: GscRawRow[] }>;
-export type Metrics = { clicks: number; impressions: number; ctr: number; position: number };
-export type KeyedRow = Metrics & { key: string };
-export type { Range };
+export type { KeyedRow, Metrics, Range };
+export { clearGscCacheForTests, cutoffDate, NO_COMPARISON, retainedSince, setGscTransportForTests, sortRows, type GscRawRow } from './gsc-rows';
 export type ToolName = 'gsc_search_performance' | 'gsc_keyword_rankings' | 'gsc_page_performance' | 'gsc_breakdown' | 'gsc_topic_comparison' | 'gsc_keyword_page_performance' | 'semrush_snapshot' | ProviderToolName;
 type GscToolName = Exclude<ToolName, ProviderToolName>;
-
-// ---------------------------------------------------------------- transport
-
-const defaultTransport: GscTransport = async body => {
-  const site = process.env.GSC_SITE_URL; if (!site) throw new Error('GSC_SITE_URL is not configured.');
-  const token = await getGoogleAccessToken(['https://www.googleapis.com/auth/webmasters.readonly']);
-  const response = await fetch(`https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(site)}/searchAnalytics/query`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(25_000) });
-  if (!response.ok) throw new Error(`GSC ${response.status}`);
-  return (await response.json()) as { rows?: GscRawRow[] };
-};
-let transport: GscTransport = defaultTransport;
-export const gscTransportForTests = () => transport;
-export function setGscTransportForTests(value: GscTransport | null) { transport = value ?? defaultTransport; }
-
-export class GscRequestLog { requests = 0; cacheHits = 0; rowsRetrieved = 0; /** When Search Console supplied each list that was used. */ times: string[] = []; }
-
-/** `id` identifies one retrieval, so datasets built from the same rows can share them. */
-type FetchResult = { rows: KeyedRow[]; requests: number; truncated: boolean; id: string; at: string };
-// Finished retrievals are kept by size and time; requests in progress are shared.
-const cache = () => gscCacheStore() as BoundedStore<FetchResult>;
-const globalPending = globalThis as typeof globalThis & { __gscPending?: Map<string, Promise<FetchResult>> };
-const pending = (globalPending.__gscPending ??= new Map()); // shared across route bundles
-export function clearGscCacheForTests() { cache().clear(); pending.clear(); }
-
-export function cutoffDate() { const date = new Date(); date.setUTCDate(date.getUTCDate() - Number(process.env.GSC_REPORTING_LAG_DAYS ?? 3)); return date.toISOString().slice(0, 10); }
-/** Search Console keeps about 16 months of data. */
-const RETENTION_DAYS = 486;
-/** The first day Search Console certainly still has. `margin` allows for the days it often keeps longer. */
-export function retainedSince(margin = 0) { const date = new Date(`${cutoffDate()}T00:00:00Z`); date.setUTCDate(date.getUTCDate() - RETENTION_DAYS - margin); return date.toISOString().slice(0, 10); }
-export const NO_COMPARISON = 'No comparison is shown:';
-const rowLimit = () => Math.min(Math.max(Number(process.env.GSC_ROW_LIMIT ?? 25000) || 25000, 1), 25000);
-const maxPages = () => Math.min(Math.max(Number(process.env.GSC_MAX_PAGES ?? 20) || 20, 1), 40);
-
-type GscFilter = { dimension: 'query' | 'page' | 'device' | 'country'; operator: 'contains' | 'notContains' | 'equals' | 'includingRegex' | 'excludingRegex'; expression: string };
-type FetchParams = Range & { dimensions: string[]; filters?: GscFilter[] };
-
-async function fetchRows(log: GscRequestLog, params: FetchParams): Promise<FetchResult> {
-  const key = JSON.stringify([process.env.GSC_SITE_URL ?? '', params, rowLimit(), maxPages()]);
-  const hit = cache().get(key) ?? pending.get(key);
-  if (hit) { log.cacheHits += 1; const kept = await hit; log.times.push(kept.at); return kept; }
-  const id = randomUUID(); const at = new Date().toISOString(); log.times.push(at);
-  const promise = (async (): Promise<FetchResult> => {
-    const body: Record<string, unknown> = { startDate: params.start, endDate: params.end, type: 'web', dataState: 'final', dimensions: params.dimensions };
-    if (params.filters?.length) body.dimensionFilterGroups = [{ groupType: 'and', filters: params.filters.map(filter => ({ dimension: filter.dimension, operator: filter.operator, expression: filter.expression })) }];
-    // A request without dimensions returns one property-level total row.
-    if (!params.dimensions.length) {
-      log.requests += 1;
-      const rows = ((await transport(body)).rows ?? []).map(row => toRow(row));
-      log.rowsRetrieved += rows.length;
-      return { rows, requests: 1, truncated: false, id, at };
-    }
-    const limit = rowLimit(); const pages = maxPages(); const rows: KeyedRow[] = []; const seen = new Set<string>();
-    for (let page = 0; page < pages; page += 1) {
-      log.requests += 1;
-      const batch = (await transport({ ...body, rowLimit: limit, startRow: page * limit })).rows ?? [];
-      for (const raw of batch) { const row = toRow(raw); if (!seen.has(row.key)) { seen.add(row.key); rows.push(row); } }
-      log.rowsRetrieved += batch.length;
-      if (batch.length < limit) return { rows, requests: page + 1, truncated: false, id, at };
-    }
-    return { rows, requests: pages, truncated: true, id, at };
-  })();
-  pending.set(key, promise);
-  const settled = () => { if (pending.get(key) === promise) pending.delete(key); };
-  promise.then(result => { cache().set(key, result, 256 + result.rows.reduce((sum, row) => sum + 112 + stringBytes(row.key), 0)); settled(); }, settled);
-  return promise;
-}
-
-function toRow(raw: GscRawRow): KeyedRow {
-  return { key: (raw.keys ?? []).join('\u241f'), clicks: raw.clicks ?? 0, impressions: raw.impressions ?? 0, ctr: raw.ctr ?? 0, position: raw.position ?? 0 };
-}
 
 // ---------------------------------------------------------------- math
 
@@ -236,28 +162,18 @@ function coverageNote(truncated: boolean, rows: number, scope: string) {
 }
 
 /** Exact values for datasets: tables round for display, CSV exports keep these. */
-function metricCells(row: Metrics) { return { clicks: row.clicks, impressions: row.impressions, ctr_pct: row.ctr * 100, avg_position: row.impressions ? row.position : null }; }
 /** Rounded values for the compact summaries Claude reads. */
 function summaryCells(row: Metrics) { return [row.clicks, row.impressions, ctrPct(row.ctr), row.impressions ? r2(row.position) : null]; }
 
-type CompareCells = { prev_clicks: number | null; click_change: number | null; prev_position: number | null; position_change: number | null };
-function compareCells(current: KeyedRow | undefined, previous: KeyedRow | undefined): CompareCells {
-  return {
-    prev_clicks: previous ? previous.clicks : null,
-    click_change: (current?.clicks ?? 0) - (previous?.clicks ?? 0),
-    prev_position: previous ? previous.position : null,
-    // Positive = moved up (a lower position number is better).
-    position_change: current && previous && current.position > 0 && previous.position > 0 ? previous.position - current.position : null,
-  };
-}
 
-const RANK_BUCKETS: [string, (p: number) => boolean][] = [['1-3', p => p <= 3], ['4-10', p => p > 3 && p <= 10], ['11-20', p => p > 10 && p <= 20], ['21-50', p => p > 20 && p <= 50], ['51-100', p => p > 50 && p <= 100], ['>100', p => p > 100]];
-function distribution(rows: readonly KeyedRow[]) {
-  const ranked = rows.filter(row => row.position > 0);
+/** In the order of the groups that lib/gsc-scan.ts counts. */
+const RANK_BUCKETS = ['1-3', '4-10', '11-20', '21-50', '51-100', '>100'];
+function distribution({ groups, first }: PositionCounts) {
+  const within = (buckets: number) => groups.slice(0, buckets).reduce((sum, count) => sum + count, 0);
   return {
-    exclusive_buckets: Object.fromEntries(RANK_BUCKETS.map(([label, test]) => [label, ranked.filter(row => test(row.position)).length])),
-    cumulative: { top3: ranked.filter(row => row.position <= 3).length, top10: ranked.filter(row => row.position <= 10).length, top20: ranked.filter(row => row.position <= 20).length, top50: ranked.filter(row => row.position <= 50).length, top100: ranked.filter(row => row.position <= 100).length },
-    exact_position_1: countExactPositionOne(ranked),
+    exclusive_buckets: Object.fromEntries(RANK_BUCKETS.map((label, index) => [label, groups[index]])),
+    cumulative: { top3: within(1), top10: within(2), top20: within(3), top50: within(4), top100: within(5) },
+    exact_position_1: first,
   };
 }
 
@@ -693,15 +609,17 @@ export class GscToolSession {
   /** Keyword and page pairs. Pairs overlap (one search can show several pages), so they are never added up. */
   private async keywordPages(range: Range, input: RowToolInput): Promise<ToolResult> {
     const source = 'gsc_keyword_page_performance' as const;
-    const current = await fetchRows(this.log, { ...range, dimensions: ['query', 'page'], filters: scopeFilters(input, 'queries', this.clientId) });
+    const wanted: FetchParams = { ...range, dimensions: ['query', 'page'], filters: scopeFilters(input, 'queries', this.clientId) }; const current = await fetchRows(this.log, wanted);
     const matcher = brandMatcherFor(this.clientId); const query = rowMatcher('queries', input, this.clientId); const url = rowMatcher('pages', input, this.clientId);
     const filters = rowFiltersOf(input, input.brand ?? 'all', this.clientId);
-    const all = current.rows.map(row => { const [text, page = ''] = row.key.split('\u241f'); return { row, query: text, page }; });
-    const matching = all.filter(item => query(item.query) && url(item.page) && passesFilters({ text: item.query, clicks: item.row.clicks, impressions: item.row.impressions, ctr: item.row.ctr, position: item.row.position, branded: matcher.classify(item.query).branded }, filters));
-    const cells = (item: (typeof all)[number]) => ({ query: item.query, page: item.page, ...metricCells(item.row) });
+    const split = (row: KeyedRow) => { const at = row.key.indexOf('\u241f'); return at < 0 ? [row.key, ''] : [row.key.slice(0, at), row.key.slice(at + 1)]; };
+    const all = current.rows;
+    const matching = all.filter(row => { const [text, page] = split(row); return query(text) && url(page) && passesFilters({ text, clicks: row.clicks, impressions: row.impressions, ctr: row.ctr, position: row.position, branded: filters.brand ? matcher.classify(text).branded : undefined }, filters); });
+    const cells = (row: KeyedRow) => { const [text, page] = split(row); return { query: text, page, ...metricCells(row) }; };
     const direction = input.sort_direction ?? (input.sort_by === 'position' ? 'asc' : 'desc');
-    const sorted = sortRows(matching.map(cells), input.sort_by, input.sort_direction); const top = sorted.slice(0, input.limit); const listed = top.slice(0, CLAUDE_LIST_MAX);
-    const byKey = new Map(matching.map(item => [`${item.query}\u241f${item.page}`, item.row]));
+    // One search can come with several pages, so ties are settled by the search alone, as in the table.
+    const topRows = firstRows(matching, input.limit, orderBy<KeyedRow>(input.sort_by, input.sort_direction, { ...readRow(input.sort_by, new Map(), false), text: row => split(row)[0] })); const top = topRows.map(cells); const listed = top.slice(0, CLAUDE_LIST_MAX);
+    const byKey = new Map(topRows.map(row => [row.key, row]));
     const rowOf = (row: { query: string; page: string }) => byKey.get(`${row.query}\u241f${row.page}`)!;
     listed.forEach((row, index) => this.registerMetrics(`kp${index + 1}`, rowOf(row), range, { dimension: 'query_page', value: `${row.query} ${row.page}`, label: `query "${row.query}" on ${pathOf(row.page)}` }, source));
     this.evidence.markListed('query_page', listed.map((_, index) => `kp${index + 1}`));
@@ -713,46 +631,56 @@ export class GscToolSession {
     };
     const columns: DatasetColumn[] = [{ key: 'query', label: 'Keyword', type: 'text', width: 'wide' }, { key: 'page', label: 'Page', type: 'text', width: 'wide' }, ...METRIC_COLUMNS];
     const result = saveDataset({ owner: this.owner, kind: 'keyword_pages_result', role: 'result', title: `${top.length < matching.length ? `Top ${top.length} ` : ''}${subjectNoun('keywords', scopeSubject(input, 'queries', this.clientId), this.clientId)} with their pages`.replace(/^./, c => c.toUpperCase()), range, columns: [{ key: 'rank', label: '#', type: 'integer', width: 'rank' }, ...columns], rows: top.map((row, index) => ({ rank: index + 1, ...row })) as Record<string, DatasetCell>[], coverage: { rows: top.length, gscRequests: current.requests, truncated, note: `${top.length.toLocaleString('en-US')} of ${matching.length.toLocaleString('en-US')} keyword and page pairs, ${direction === 'asc' ? 'lowest' : 'highest'} ${METRIC_LABEL[input.sort_by] ?? input.sort_by} first. One search can show several pages, so pairs do not add up to a total.` } });
-    const full = saveDataset({ shared: { key: `pairs|${current.id}`, rowKey: 'pair' }, owner: this.owner, kind: 'keyword_pages', role: 'full', title: 'All retrieved keyword and page pairs', range, columns: [...columns, { key: 'pair', label: 'Pair', type: 'text', exportOnly: true }], rows: all.map(item => ({ ...cells(item), pair: item.row.key })) as Record<string, DatasetCell>[], coverage: { rows: all.length, gscRequests: current.requests, truncated, note: coverageNote(truncated, all.length, 'keyword and page pairs') } });
+    const full = saveCompleteList({ owner: this.owner, kind: 'keyword_pages', role: 'full', title: 'All retrieved keyword and page pairs', range, columns: [...columns, { key: 'pair', label: 'Pair', type: 'text', exportOnly: true }], coverage: { rows: all.length, gscRequests: current.requests, truncated, note: coverageNote(truncated, all.length, 'keyword and page pairs') } },
+      { list: 'pairs', current: wanted, previous: null, sortBy: input.sort_by, clientId: this.clientId }, all, new Map(), { key: `pairs|${current.id}`, rowKey: 'pair' });
     return { tool: source, range, comparison: null, summary, datasets: [result, full], deckData: { kind: 'keyword_pages', observed: all.length, matching: matching.length, top: top.map(row => ({ ...resultRow(row.query, row), page: pathOf(row.page) })), sortBy: input.sort_by, direction, resultDatasetId: result.id, fullDatasetId: full.id }, recordsSentToClaude: listed.length, truncated };
   }
 
   private async keywordRankings(range: Range, resolved: ResolvedComparison | null, input: RowToolInput & { brand: BrandFilter; include_distribution: boolean }): Promise<ToolResult> {
     const source = 'gsc_keyword_rankings' as const;
     const gscFilters = scopeFilters(input, 'queries', this.clientId); const noun = input.pages?.length ? listedPages(input.pages.length, true) : subjectNoun('keywords', scopeSubject(input, 'queries', this.clientId), this.clientId);
-    const [current, previous] = await Promise.all([fetchRows(this.log, { ...range, dimensions: ['query'], filters: gscFilters }), resolved ? fetchRows(this.log, { ...resolved.range, dimensions: ['query'], filters: gscFilters }) : Promise.resolve(null)]);
-    const previousMap = new Map((previous?.rows ?? []).map(row => [row.key, row]));
-    const currentMap = new Map(current.rows.map(row => [row.key, row]));
+    const wanted: FetchParams = { ...range, dimensions: ['query'], filters: gscFilters }; const earlier: FetchParams | null = resolved ? { ...resolved.range, dimensions: ['query'], filters: gscFilters } : null;
+    const filters = rowFiltersOf(input, input.brand, this.clientId); const inScope = rowMatcher('queries', input, this.clientId);
+    // "Top 10 by clicks" of everything: the leaders are read, the rest is counted.
+    const leaders = !earlier && input.sort_by === 'clicks' && input.sort_direction !== 'asc' && inScope.all && keepsEveryRow(filters) ? await fetchLeaders(this.log, wanted, input.limit) : null;
+    const [current, previous] = leaders ? [leaders, null] : await Promise.all([fetchRows(this.log, wanted), earlier ? fetchRows(this.log, earlier) : Promise.resolve(null)]);
+    const previousMap = new Map((previous?.rows ?? []).map(row => [row.key, row])); const observedRows = leaders?.counts.rows ?? current.rows.length;
     const truncated = current.truncated || Boolean(previous?.truncated);
 
-    // 1. classify every retrieved query with the client's brand rules (code, not the model)
-    const matcher = brandMatcherFor(this.clientId);
-    const inScope = rowMatcher('queries', input, this.clientId);
+    // 1. classify the retrieved queries with the client's brand rules (code, not the model); all of them when brand is asked about
+    const matcher = brandMatcherFor(this.clientId); const byBrand = input.brand !== 'all';
+    const brands = new Map<string, BrandClassification>();
+    const brandOf = (query: string) => { let known = brands.get(query); if (!known) brands.set(query, known = matcher.classify(query)); return known; };
     // A keyword that no longer appears has lost all its clicks, so it belongs in a list of click changes.
-    const gone = input.sort_by === 'click_change' && previous ? previous.rows.filter(row => !currentMap.has(row.key)).map((row): KeyedRow => ({ key: row.key, clicks: 0, impressions: 0, ctr: 0, position: 0 })) : [];
-    const rowFor = (query: string) => currentMap.get(query) ?? { key: query, clicks: 0, impressions: 0, ctr: 0, position: 0 };
-    const classified = [...current.rows, ...gone].map(row => ({ row, brand: matcher.classify(row.key) }));
-    const counts = { configured: classified.filter(item => item.brand.basis === 'configured').length, inferred: classified.filter(item => item.brand.basis === 'inferred').length };
+    const gone = input.sort_by === 'click_change' && previous ? lostRows(current.rows, previous.rows) : []; const absent = new Set(gone);
+    const everything = gone.length ? [...current.rows, ...gone] : current.rows;
+    const counts = { configured: 0, inferred: 0 };
+    if (byBrand) for (const row of everything) { const { basis } = brandOf(row.key); if (basis !== 'none') counts[basis] += 1; }
     // 2. filter the complete dataset, 3. sort by the requested metric, 4. select the top N
-    const filters = rowFiltersOf(input, input.brand, this.clientId);
     // Changes: only keywords that moved the way asked for, and for rankings only those with enough impressions to mean something.
     const seen = (minimum: number) => (row: KeyedRow) => row.impressions >= minimum && (previousMap.get(row.key)?.impressions ?? 0) >= minimum;
     const moverMinimum = input.topics?.length || input.sections?.length ? (current.rows.filter(seen(MOVER_MIN_IMPRESSIONS)).length >= 20 ? MOVER_MIN_IMPRESSIONS : 10) : MOVER_MIN_IMPRESSIONS;
     const changed = (row: KeyedRow) => { if (input.sort_by === 'click_change') { const change = row.clicks - (previousMap.get(row.key)?.clicks ?? 0); return input.sort_direction === 'asc' ? change < 0 : change > 0; } return input.sort_by !== 'position_change' || (seen(moverMinimum)(row) && previousMap.get(row.key)!.position !== row.position); };
-    const passing = classified.filter(item => inScope(item.row.key) && changed(item.row) && passesFilters({ text: item.row.key, clicks: item.row.clicks, impressions: item.row.impressions, ctr: item.row.ctr, position: item.row.position, branded: item.brand.branded }, filters));
-    const criteria = input.high_impressions_low_ctr ? lowCtrCriteria(passing.map(item => item.row), statedLowCtr(input)) : null;
-    const matching = criteria ? passing.filter(item => (isHighImpressionLowCtr(item.row, criteria) && !SEARCH_OPERATOR.test(item.row.key))) : passing;
-    const toRow = (item: (typeof classified)[number]) => ({ query: item.row.key, ...metricCells(item.row), brand: brandLabel(item.brand.basis), brand_term: item.brand.term, ...(previous ? compareCells(item.row, previousMap.get(item.row.key)) : {}) });
-    const sorted = sortRows(matching.map(toRow), input.sort_by, input.sort_direction);
+    const passing = everything.filter(row => inScope(row.key) && changed(row) && passesFilters({ text: row.key, clicks: row.clicks, impressions: row.impressions, ctr: row.ctr, position: row.position, branded: byBrand ? brandOf(row.key).branded : undefined }, filters));
+    const criteria = input.high_impressions_low_ctr ? lowCtrCriteria(passing, statedLowCtr(input)) : null;
+    const matching = criteria ? passing.filter(row => (isHighImpressionLowCtr(row, criteria) && !SEARCH_OPERATOR.test(row.key))) : passing;
+    const toRow = (row: KeyedRow) => { const brand = brandOf(row.key); return { query: row.key, ...metricCells(row), brand: brandLabel(brand.basis), brand_term: brand.term, ...(previous ? compareCells(row, previousMap.get(row.key)) : {}) }; };
+    const order = orderBy(input.sort_by, input.sort_direction, readRow(input.sort_by, previousMap, true));
     const direction = input.sort_direction ?? (input.sort_by === 'position' ? 'asc' : 'desc');
-    const top = sorted.slice(0, input.limit);
+    const topRows = firstRows(matching, input.limit, order); const top = topRows.map(toRow);
+    // The retrieved row of a keyword that is shown; a keyword that no longer appears has none.
+    const shownRows = new Map(topRows.map(row => [row.key, row]));
+    const retrieved = (query: string) => { const row = shownRows.get(query) ?? matching.find(item => item.key === query); return row && !absent.has(row) ? row : undefined; };
+    const rowFor = (query: string) => retrieved(query) ?? { key: query, clicks: 0, impressions: 0, ctr: 0, position: 0 };
+    const rankOf = (query: string) => { const at = topRows.findIndex(row => row.key === query); if (at >= 0) return at + 1; const row = matching.find(item => item.key === query); return row ? placeOf(matching, row, order) : 0; };
     const claudeTop = top.slice(0, CLAUDE_LIST_MAX);
 
     const observed: Entity = { dimension: 'query_set', value: noun, label: noun === 'keywords' && !gscFilters.length ? 'observed queries' : `observed ${noun}` };
     const matchingEntity: Entity = { dimension: 'query_set', value: 'matching', label: `keywords matching the request (${describeFilters(filters).join('; ') || 'no filters'})` };
-    const dist = distribution(matching.map(item => item.row));
-    this.register('keywords_observed:total', 'keywords_observed', current.rows.length, 'count', range, observed, source);
-    this.register('keywords_matching:total', 'keywords_matching', matching.length, 'count', range, matchingEntity, source);
+    const matched = leaders ? observedRows : matching.length;
+    const dist = distribution(leaders?.counts ?? countPositions(matching.map(row => row.position)));
+    this.register('keywords_observed:total', 'keywords_observed', observedRows, 'count', range, observed, source);
+    this.register('keywords_matching:total', 'keywords_matching', matched, 'count', range, matchingEntity, source);
     if (criteria) this.registerCriteria(criteria, range, matchingEntity, source);
     this.register('keywords_position_1:total', 'keywords_position_1', dist.exact_position_1, 'count', range, matchingEntity, source);
     for (const [bucket, count] of Object.entries(dist.exclusive_buckets)) this.register(`keywords_in_positions:${bucket}`, 'keywords_in_positions', count, 'count', range, { ...matchingEntity, value: bucket, label: `matching keywords at positions ${bucket}` }, source);
@@ -764,9 +692,9 @@ export class GscToolSession {
     const citeFor = (query: string) => {
       const existing = cites.get(query); if (existing) return existing;
       const id = `q${cites.size + 1}`; cites.set(query, id);
-      const row = currentMap.get(query); const entity: Entity = { dimension: 'query', value: query, label: `query "${query}"` };
-      const rank = sorted.findIndex(item => item.query === query) + 1;
-      if (rank > 0) this.register(`${rankMetric(input.sort_by)}:${id}`, rankMetric(input.sort_by), rank, 'rank', range, { ...entity, label: `${entity.label}, rank by ${input.sort_by} among ${sorted.length} matching keywords` }, source);
+      const row = retrieved(query); const entity: Entity = { dimension: 'query', value: query, label: `query "${query}"` };
+      const rank = rankOf(query);
+      if (rank > 0) this.register(`${rankMetric(input.sort_by)}:${id}`, rankMetric(input.sort_by), rank, 'rank', range, { ...entity, label: `${entity.label}, rank by ${input.sort_by} among ${matched} matching keywords` }, source);
       if (row) { this.registerMetrics(id, row, range, entity, source); const prior = previousMap.get(query); if (prior && resolved) { this.registerMetrics(`${id}:comparison`, prior, resolved.range, entity, source); this.registerChanges(id, row, prior, range, entity, source, resolved); } }
       return id;
     };
@@ -776,29 +704,28 @@ export class GscToolSession {
     const filterText = describeFilters(filters);
     const rules = matcher.rules;
     // The most-searched matches of each kind, so the report details show what was classified by which rule.
-    const brandExamples = (basis: 'configured' | 'inferred') => classified.filter(item => item.brand.basis === basis).sort((a, b) => b.row.impressions - a.row.impressions).slice(0, 5).map(item => item.row.key);
+    const brandExamples = (basis: 'configured' | 'inferred') => firstRows(everything.filter(row => brandOf(row.key).basis === basis), 5, (a, b) => b.impressions - a.impressions).map(row => row.key);
     const summary: Record<string, unknown> = {
       tool: source, period: { ...range, label: describePeriod(range) }, citation_guide: CITATION_GUIDE, data_scope: 'Observed query rows from GSC. Anonymized queries are excluded, so query rows do not add up to property totals; do not present sums of these rows as site totals.',
       request: { filters: filterText.length ? filterText : 'none', sorted_by: input.sort_by, direction: direction === 'asc' ? 'lowest first' : 'highest first', records_requested: input.limit, note: 'Filtering and sorting were applied by code to every retrieved keyword before the top records were selected. The user sees exactly these records in the result table.' },
       ...(criteria ? { selection_criteria: criteriaSummary(criteria, 'keywords') } : {}),
-      observed_keywords: { cite: 'keywords_observed:total', value: current.rows.length },
-      matching_keywords: { cite: 'keywords_matching:total', value: matching.length },
+      observed_keywords: { cite: 'keywords_observed:total', value: observedRows },
+      matching_keywords: { cite: 'keywords_matching:total', value: matched },
       ...(input.brand !== 'all' ? { brand_classification: { rule: 'Applied by code from the client brand rules (configured brand and product names, aliases and misspellings; plus an inferred pattern, reported separately). The configured list is not exhaustive. Never reclassify keywords yourself.', configured_matches: { cite: 'keywords_branded_configured:total', value: counts.configured }, inferred_matches: { cite: 'keywords_branded_inferred:total', value: counts.inferred } } } : {}),
       ...(input.include_distribution ? { ranking_distribution: { ...dist, scope: 'matching keywords', cites: 'keywords_in_positions:<bucket> and keywords_position_1:total' } } : {}),
       rank_cite: `{{${rankMetric(input.sort_by)}:<cite>}} renders the rank by ${input.sort_by}, e.g. "19th"; for other metrics use rankings_within_list. Never type an ordinal yourself.`,
-      top_keywords: { sorted_by: input.sort_by, direction, showing: `${listed.length} of ${matching.length}`, columns, rows: listed },
+      top_keywords: { sorted_by: input.sort_by, direction, showing: `${listed.length} of ${matched}`, columns, rows: listed },
       rankings_within_list: listRankings(claudeTop.map(row => ({ cite: cites.get(row.query)!, row: rowFor(row.query) }))),
-      coverage: { truncated, note: coverageNote(truncated, current.rows.length, 'query rows') },
+      coverage: { truncated, note: coverageNote(truncated, observedRows, 'query rows') },
     };
     let moversSent = 0; let movement: KeywordDeckData['movement'] = null;
     if (previous && resolved) {
-      const matchingKeys = new Set(matching.map(item => item.row.key));
-      const both = current.rows.filter(row => matchingKeys.has(row.key) && previousMap.has(row.key));
+      const both = matching.filter(row => !absent.has(row) && previousMap.has(row.key));
       const eligible = both.filter(row => seen(moverMinimum)(row));
       const moves = eligible.map(row => ({ row, gain: previousMap.get(row.key)!.position - row.position }));
       const compact = (move: { row: KeyedRow }) => [citeFor(move.row.key), move.row.key, r2(move.row.position), r2(previousMap.get(move.row.key)!.position)];
       const up = moves.filter(move => move.gain > 0).sort((a, b) => b.gain - a.gain); const down = moves.filter(move => move.gain < 0).sort((a, b) => a.gain - b.gain);
-      if (input.sort_by === 'position_change') { const shown = (list: typeof moves) => list.slice(0, input.limit).map(move => resultRow(move.row.key, toRow({ row: move.row, brand: matcher.classify(move.row.key) }))); movement = { up: shown(up), down: shown(down), improved: up.length, declined: down.length, minImpressions: moverMinimum }; }
+      if (input.sort_by === 'position_change') { const shown = (list: typeof moves) => list.slice(0, input.limit).map(move => resultRow(move.row.key, toRow(move.row))); movement = { up: shown(up), down: shown(down), improved: up.length, declined: down.length, minImpressions: moverMinimum }; }
       const improved = up.slice(0, 10).map(compact);
       const declined = down.slice(0, 10).map(compact);
       moversSent = improved.length + declined.length;
@@ -811,16 +738,17 @@ export class GscToolSession {
     const gscRequests = current.requests + (previous?.requests ?? 0);
     const metricWord = METRIC_LABEL[input.sort_by] ?? input.sort_by;
     const brandWord = input.brand === 'non_branded' ? 'non-branded ' : input.brand === 'branded' ? 'branded ' : '';
-    const resultTitle = criteria ? `${top.length < matching.length ? `Top ${top.length} ` : ''}${brandWord}${noun} with high impressions and low CTR`.replace(/^./, c => c.toUpperCase()) : `${top.length < matching.length ? `Top ${top.length} ` : ''}${brandWord}${noun} by ${direction === 'asc' && input.sort_by !== 'position' ? 'lowest ' : ''}${metricWord}`.replace(/^./, c => c.toUpperCase());
-    const leftOut = Boolean(criteria && passing.some(item => isHighImpressionLowCtr(item.row, criteria) && SEARCH_OPERATOR.test(item.row.key)));
-    const resultNote = `${criteria ? `${describeLowCtrCriteria(criteria, 'keywords')} ${leftOut ? 'Automated searches using operators such as “-word” are left out. ' : ''}` : ''}${top.length.toLocaleString('en-US')} of ${matching.length.toLocaleString('en-US')} ${noun === 'keywords' ? 'matching keywords' : noun}${matching.length !== current.rows.length ? ` (from ${current.rows.length.toLocaleString('en-US')} available)` : ''}, ${direction === 'asc' ? 'lowest' : 'highest'} ${metricWord} first.${input.sort_by === 'position_change' ? ` Only keywords with at least ${moverMinimum} impressions in both periods.` : ''}`;
+    const resultTitle = criteria ? `${top.length < matched ? `Top ${top.length} ` : ''}${brandWord}${noun} with high impressions and low CTR`.replace(/^./, c => c.toUpperCase()) : `${top.length < matched ? `Top ${top.length} ` : ''}${brandWord}${noun} by ${direction === 'asc' && input.sort_by !== 'position' ? 'lowest ' : ''}${metricWord}`.replace(/^./, c => c.toUpperCase());
+    const leftOut = Boolean(criteria && passing.some(row => isHighImpressionLowCtr(row, criteria) && SEARCH_OPERATOR.test(row.key)));
+    const resultNote = `${criteria ? `${describeLowCtrCriteria(criteria, 'keywords')} ${leftOut ? 'Automated searches using operators such as “-word” are left out. ' : ''}` : ''}${top.length.toLocaleString('en-US')} of ${matched.toLocaleString('en-US')} ${noun === 'keywords' ? 'matching keywords' : noun}${matched !== observedRows ? ` (from ${observedRows.toLocaleString('en-US')} available)` : ''}, ${direction === 'asc' ? 'lowest' : 'highest'} ${metricWord} first.${input.sort_by === 'position_change' ? ` Only keywords with at least ${moverMinimum} impressions in both periods.` : ''}`;
     const resultDataset = saveDataset({ owner: this.owner, kind: 'keywords_result', role: 'result', title: resultTitle, range, columns: [{ key: 'rank', label: '#', type: 'integer', width: 'rank' }, { key: 'query', label: 'Keyword', type: 'text', width: 'wide' }, ...METRIC_COLUMNS, ...(previous ? COMPARE_COLUMNS : [])], rows: top.map((row, index) => ({ rank: index + 1, ...row })) as Record<string, DatasetCell>[], coverage: { rows: top.length, gscRequests, truncated, note: resultNote } });
-    const fullRows = sortRows(classified.map(toRow), input.sort_by, input.sort_direction);
-    const fullDataset = saveDataset({ shared: { key: `keywords|${current.id}|${previous?.id ?? ''}|${createHash('sha256').update(JSON.stringify(rules)).digest('base64url')}`, rowKey: 'query' }, owner: this.owner, kind: 'keywords', role: 'full', title: 'All retrieved keywords', range, columns: [{ key: 'query', label: 'Keyword', type: 'text', width: 'wide' }, ...METRIC_COLUMNS, { key: 'brand', label: 'Brand classification', type: 'text', width: 'label' }, { key: 'brand_term', label: 'Matched brand term', type: 'text', exportOnly: true }, ...(previous ? COMPARE_COLUMNS : [])], rows: fullRows as Record<string, DatasetCell>[], coverage: { rows: fullRows.length, gscRequests, truncated, note: coverageNote(truncated, fullRows.length, 'query rows') } });
+    const fullDataset = saveCompleteList({ owner: this.owner, kind: 'keywords', role: 'full', title: 'All retrieved keywords', range, columns: [{ key: 'query', label: 'Keyword', type: 'text', width: 'wide' }, ...METRIC_COLUMNS, { key: 'brand', label: 'Brand classification', type: 'text', width: 'label' }, { key: 'brand_term', label: 'Matched brand term', type: 'text', exportOnly: true }, ...(previous ? COMPARE_COLUMNS : [])], coverage: { rows: observedRows + gone.length, gscRequests, truncated, note: coverageNote(truncated, observedRows + gone.length, 'query rows') } },
+      { list: 'keywords', current: wanted, previous: earlier, sortBy: input.sort_by, ...(input.sort_direction ? { direction: input.sort_direction } : {}), clientId: this.clientId }, everything, previousMap,
+      { key: `keywords|${current.id}|${previous?.id ?? ''}|${createHash('sha256').update(JSON.stringify(rules)).digest('base64url')}`, rowKey: 'query' }, observedRows + gone.length);
     return {
       tool: source, range, comparison: resolved, summary, datasets: [resultDataset, fullDataset],
       deckData: {
-        kind: 'keyword_rankings', observed: current.rows.length, matching: matching.length, buckets: Object.entries(dist.exclusive_buckets).map(([bucket, count]) => ({ bucket, count })), exactPositionOne: dist.exact_position_1, distributionIncluded: input.include_distribution,
+        kind: 'keyword_rankings', observed: observedRows, matching: matched, buckets: Object.entries(dist.exclusive_buckets).map(([bucket, count]) => ({ bucket, count })), exactPositionOne: dist.exact_position_1, distributionIncluded: input.include_distribution,
         top: top.map(row => resultRow(row.query, row)), sortBy: input.sort_by, direction, filters: filterText, criteria: criteria ? describeLowCtrCriteria(criteria, 'keywords') : null,
         brand: input.brand !== 'all' ? { filter: input.brand, ...counts, configuredExamples: brandExamples('configured'), inferredExamples: brandExamples('inferred'), inferredRule: rules.inferredPatterns.map(item => item.label).join('; '), version: rules.version } : null,
         resultDatasetId: resultDataset.id, fullDatasetId: fullDataset.id, movement,
@@ -1018,29 +946,23 @@ export async function semrushPeriodGap(range: Range, snapshot: 'period' | 'lates
   return periods.includes(wanted) ? null : `No Semrush estimates are available for ${monthLabel(wanted)}. ${stored}`;
 }
 
+/**
+ * The month whose Semrush estimates answer a question that names no period: the latest stored month of the
+ * period under discussion, else the latest stored month. Null when no month is stored.
+ */
+export async function storedSemrushMonth(range: Range): Promise<{ range: Range; label: string } | null> {
+  const periods = await availableSnapshotPeriods();
+  const month = periods.filter(period => period >= range.start.slice(0, 7) && period <= range.end.slice(0, 7)).at(-1) ?? periods.at(-1);
+  if (!month) return null;
+  const [year, number] = month.split('-').map(Number);
+  return { range: { start: `${month}-01`, end: iso(new Date(Date.UTC(year, number, 0))) }, label: monthLabel(month) };
+}
+
 const titleCase = (value: string) => value.toLowerCase().replace(/_/g, ' ').replace(/(^|\s)([a-z])/g, (_m, sep: string, c: string) => `${sep}${c.toUpperCase()}`);
 
 export { DataSourceError, ToolInputError };
 
 const iso = (date: Date) => date.toISOString().slice(0, 10);
-
-/** One collator for every comparison: the same order as localeCompare, far faster on tens of thousands of rows. */
-const TEXT_ORDER = new Intl.Collator();
-
-/** Sorts by the requested metric; position defaults to best (lowest) first. Missing values always go last; ties fall back to clicks, then text. */
-export function sortRows<T extends Record<string, unknown>>(rows: T[], sortBy: string, direction?: 'asc' | 'desc'): T[] {
-  const key = sortBy === 'position' ? 'avg_position' : sortBy === 'ctr' ? 'ctr_pct' : sortBy;
-  const value = (row: T) => { const raw = row[key]; return typeof raw === 'number' && Number.isFinite(raw) ? raw : null; };
-  const ascending = direction ? direction === 'asc' : sortBy === 'position';
-  const isPosition = key === 'avg_position';
-  return [...rows].sort((a, b) => {
-    const left = value(a); const right = value(b);
-    const leftMissing = left === null || (isPosition && left <= 0); const rightMissing = right === null || (isPosition && right <= 0);
-    if (leftMissing || rightMissing) return leftMissing === rightMissing ? 0 : leftMissing ? 1 : -1;
-    if (left !== right) return ascending ? left! - right! : right! - left!;
-    return Number(b.clicks ?? 0) - Number(a.clicks ?? 0) || TEXT_ORDER.compare(String(a.query ?? a.page ?? ''), String(b.query ?? b.page ?? ''));
-  });
-}
 
 /** Monday-start weeks from daily rows; a week is complete only with all 7 days present. */
 export function weeklyRows(rows: (Metrics & { date: string })[]): WeekRow[] {
@@ -1163,9 +1085,6 @@ function rowFiltersOf(input: RowToolInput, brand: BrandFilter, clientId = DEFAUL
 const statedLowCtr = (input: RowToolInput) => ({ minImpressions: input.min_impressions ?? null, maxCtr: input.max_ctr === undefined ? null : input.max_ctr / 100 });
 const criteriaSummary = (criteria: LowCtrCriteria, noun: string) => ({ definition: describeLowCtrCriteria(criteria, noun), cites: 'impressions_threshold:criteria and ctr_threshold:criteria, e.g. {{impressions_threshold:criteria}}', note: 'Applied by code to every retrieved row, then ranked by impressions. The definition is shown under the table; mention it briefly.' });
 
-function brandLabel(basis: 'configured' | 'inferred' | 'none') {
-  return basis === 'configured' ? 'Branded (configured term)' : basis === 'inferred' ? 'Branded (inferred pattern)' : 'Non-branded';
-}
 
 function resultRow(label: string, row: Record<string, unknown>): ResultRow {
   const num = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : null);

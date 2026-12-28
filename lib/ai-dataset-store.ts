@@ -11,6 +11,8 @@ import { boundedStore, envNumber, estimateBytes, MB, stringBytes } from './memor
  *   answers about the same retrieved rows share one copy with their own order.
  * - Limited by size (DATASET_STORE_MAX_MB) and lifetime (DATASET_TTL_MINUTES).
  * - In memory: a restart clears it, and the user is asked to repeat the question.
+ * - The complete list behind a short ranking can hold tens of thousands of rows that are rarely opened. It is
+ *   kept as a description of how to retrieve it (`source`), and its rows are put together when they are needed.
  */
 /** `exportOnly` columns are in CSV downloads but not the on-screen table (they duplicate a display column). */
 export type DatasetColumn = { key: string; label: string; type: 'text' | 'integer' | 'percent' | 'position' | 'number'; width?: 'wide' | 'label' | 'narrow' | 'rank'; exportOnly?: boolean; sortKey?: string };
@@ -25,9 +27,11 @@ export type DatasetCoverage = { rows: number; gscRequests: number; truncated: bo
 export type DatasetRole = 'result' | 'full' | 'supporting';
 export type DatasetMeta = { owner: string; kind: string; role?: DatasetRole; title: string; range: { start: string; end: string }; columns: DatasetColumn[]; coverage: DatasetCoverage };
 /** `rows` builds the row objects on each access; use rowAt/pageDataset/csvChunks for large tables. */
-export type StoredDataset = DatasetMeta & { readonly id: string; readonly createdAt: number; readonly totalRows: number; readonly rows: DatasetRow[]; rowAt(index: number): DatasetRow; cell(index: number, key: string): DatasetCell };
+export type StoredDataset = DatasetMeta & { /** Set while the rows are not in memory; loadDatasetRows brings them. */ readonly source?: DatasetSource; readonly id: string; readonly createdAt: number; readonly totalRows: number; readonly rows: DatasetRow[]; rowAt(index: number): DatasetRow; cell(index: number, key: string): DatasetCell };
 /** `shared`: identifies the retrieved rows; datasets with the same key and rows (in any order) share one copy. */
 export type DatasetInput = DatasetMeta & { rows: DatasetRow[]; shared?: { key: string; rowKey: string } };
+/** How the rows of a complete list are retrieved again (lib/gsc-ai-tools.ts); finalized Search Console data does not change. */
+export type DatasetSource = Record<string, unknown> & { list: string };
 export type DatasetDescriptor = Omit<DatasetMeta, 'owner'> & { id: string; totalRows: number; preview: DatasetRow[] };
 
 export const EXPIRED_MESSAGE = 'This report has expired. Ask the question again to refresh it.';
@@ -86,6 +90,19 @@ class DatasetRecord implements StoredDataset {
   get rows() { return Array.from({ length: this.totalRows }, (_, index) => this.rowAt(index)); }
 }
 
+/** A complete list without its rows: the description, the number of rows and the first ones as a preview. */
+class ListRecord implements StoredDataset {
+  readonly owner: string; readonly kind: string; readonly role?: DatasetRole; readonly title: string;
+  readonly range: { start: string; end: string }; readonly columns: DatasetColumn[]; readonly coverage: DatasetCoverage;
+  constructor(readonly meta: DatasetMeta, readonly source: DatasetSource, readonly totalRows: number, readonly preview: DatasetRow[], readonly id: string = crypto.randomUUID(), readonly createdAt = Date.now()) {
+    this.owner = meta.owner; this.kind = meta.kind; this.role = meta.role; this.title = meta.title; this.range = meta.range; this.columns = meta.columns; this.coverage = meta.coverage;
+  }
+  private absent(): never { throw new Error('The rows of this list have to be loaded first.'); }
+  get rows(): DatasetRow[] { return this.absent(); }
+  rowAt(index: number) { return this.preview[index] ?? this.absent(); }
+  cell(index: number, key: string) { return this.rowAt(index)[key] ?? null; }
+}
+
 /** Position of each row in an existing table holding the same rows, or null when they are not the same. */
 function orderIn(table: CompactTable, rows: readonly DatasetRow[], rowKey: string): Uint32Array | null {
   if (table.length !== rows.length) return null;
@@ -99,7 +116,9 @@ function orderIn(table: CompactTable, rows: readonly DatasetRow[], rowKey: strin
 // ---------------------------------------------------------------- store
 
 export const datasetTtlMs = () => envNumber('DATASET_TTL_MINUTES', 60, 1, 720) * 60_000;
-const store = () => boundedStore<StoredDataset>('datasets', { maxBytes: () => envNumber('DATASET_STORE_MAX_MB', process.env.VERCEL ? 256 : 512, 1, 8192) * MB, maxEntries: 1000, ttlMs: datasetTtlMs });
+// A Cloudflare Worker has 128 MB in all.
+const onWorkers = () => (globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent === 'Cloudflare-Workers';
+const store = () => boundedStore<StoredDataset>('datasets', { maxBytes: () => envNumber('DATASET_STORE_MAX_MB', onWorkers() ? 24 : process.env.VERCEL ? 256 : 512, 1, 8192) * MB, maxEntries: 1000, ttlMs: datasetTtlMs });
 const globalTables = globalThis as typeof globalThis & { __datasetTables?: Map<string, WeakRef<CompactTable>> };
 const tables = (globalTables.__datasetTables ??= new Map());
 
@@ -118,13 +137,29 @@ export function saveDataset({ rows, shared, ...meta }: DatasetInput): StoredData
   return dataset;
 }
 
+/** Keeps a complete list as its description only. `preview`: its first rows, in its own order. */
+export function saveList({ source, totalRows, preview, ...meta }: DatasetMeta & { source: DatasetSource; totalRows: number; preview: DatasetRow[] }): StoredDataset {
+  const list = new ListRecord(meta, source, totalRows, preview);
+  if (!store().set(list.id, list, 1024 + estimateBytes(meta) + estimateBytes(source) + estimateBytes(preview))) throw new DatasetTooLargeError();
+  return list;
+}
+/** Replaces the description by the rows, for the pages and downloads that follow. */
+export function fillList(list: StoredDataset, rows: DatasetRow[]): StoredDataset {
+  const { meta, id, createdAt } = list as ListRecord; const table = new CompactTable(rows);
+  const filled = new DatasetRecord(meta, table, null, id, createdAt);
+  // A list too large to keep is still answered this time.
+  store().set(id, filled, 1024 + estimateBytes(meta) + table.bytes);
+  return filled;
+}
+
 // ---------------------------------------------------------------- shared storage
 
 /** A dataset without its rows, which are stored once per table (`tableId`), column by column. */
-export type DatasetParts = { meta: DatasetMeta; id: string; createdAt: number; tableId: string; order: string | null };
+export type DatasetParts = { meta: DatasetMeta; id: string; createdAt: number; tableId: string; order: string | null; list?: { source: DatasetSource; totalRows: number; preview: DatasetRow[] } };
 export type TableData = { length: number; columns: Record<string, DatasetCell[]> };
 
 export function datasetParts(dataset: StoredDataset): DatasetParts {
+  if (dataset instanceof ListRecord) { const { meta, id, createdAt, source, totalRows, preview } = dataset; return { meta, id, createdAt, tableId: '', order: null, list: { source, totalRows, preview } }; }
   const { table, order, owner, kind, role, title, range, columns, coverage, id, createdAt } = dataset as DatasetRecord;
   return { meta: { owner, kind, role, title, range, columns, coverage }, id, createdAt, tableId: table.id, order: order ? Buffer.from(order.buffer, order.byteOffset, order.byteLength).toString('base64') : null };
 }
@@ -135,7 +170,8 @@ export function tableData(dataset: StoredDataset): TableData {
 const sharedTable = (id: string) => tables.get(`shared|${id}`)?.deref();
 export const hasTable = (id: string) => sharedTable(id) !== undefined;
 /** Puts a dataset read from shared storage into memory, under its original id. */
-export function putDataset({ meta, id, createdAt, tableId, order }: DatasetParts, data: TableData | null) {
+export function putDataset({ meta, id, createdAt, tableId, order, list }: DatasetParts, data: TableData | null) {
+  if (list) { if (!store().set(id, new ListRecord(meta, list.source, list.totalRows, list.preview, id, createdAt), 1024 + estimateBytes(meta) + estimateBytes(list))) throw new DatasetTooLargeError(); return; }
   const keys = data ? Object.keys(data.columns) : [];
   const table = sharedTable(tableId) ?? (data ? new CompactTable(Array.from({ length: data.length }, (_, index) => Object.fromEntries(keys.map(key => [key, data.columns[key][index]]))), tableId) : null);
   if (!table) return;

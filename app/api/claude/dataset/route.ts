@@ -4,6 +4,7 @@ import { getSessionOwner } from '@/lib/auth';
 import { createWorkbook, XLSX_TYPE } from '@/lib/xlsx';
 import { formatRange } from '@/lib/reporting-periods';
 import { internalErrorResponse } from '@/lib/api-errors';
+import { loadDatasetRows } from '@/lib/gsc-rows';
 import { loadSharedDataset } from '@/lib/shared-answers';
 import { streamBytes } from '@/lib/stream-response';
 import { csvChunks, EXPIRED_MESSAGE, getDataset, leaseDataset, pageDataset, type StoredDataset } from '@/lib/ai-dataset-store';
@@ -42,9 +43,14 @@ export async function GET(req: Request) {
   const id = url.searchParams.get('id') ?? '';
   const owner = await getSessionOwner().catch(() => null);
   try { await loadSharedDataset(id, owner); } catch (error) { return internalErrorResponse('api/claude/dataset', error, 'This table could not be loaded. Please try again.'); }
-  const dataset = getDataset(id, owner);
-  if (!dataset) return NextResponse.json({ error: EXPIRED_MESSAGE }, { status: 404 });
+  const stored = getDataset(id, owner);
+  if (!stored) return NextResponse.json({ error: EXPIRED_MESSAGE }, { status: 404 });
   const format = url.searchParams.get('format');
+  // A complete list is retrieved only now that its rows are wanted; what is known of it already needs no retrieval.
+  const first = Number(url.searchParams.get('offset') ?? 0) + Number(url.searchParams.get('limit') ?? 25);
+  const known = stored.source && !format && !url.searchParams.get('sort') && first <= Math.min(25, stored.totalRows);
+  let dataset = stored;
+  if (!known && !(format === 'xlsx' && stored.totalRows > XLSX_MAX_ROWS)) try { dataset = await loadDatasetRows(stored); } catch (error) { return internalErrorResponse('api/claude/dataset', error, 'This table could not be loaded. Please try again.'); }
   if (format === 'xlsx' && dataset.totalRows > XLSX_MAX_ROWS) return NextResponse.json({ error: `This table has more than ${XLSX_MAX_ROWS.toLocaleString('en-US')} rows. Please download it as CSV, which opens in Excel.` }, { status: 413 });
   if (format === 'csv' || format === 'xlsx') {
     const name = `${dataset.title}-${dataset.range.start}-to-${dataset.range.end}`.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 120) + `.${format}`;

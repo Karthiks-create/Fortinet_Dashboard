@@ -21,6 +21,7 @@ import type Anthropic from '@anthropic-ai/sdk';
 import { answerWithClaude, presentNarrative, type ClaudeAnswer } from '../lib/anthropic-ask';
 import { EvidenceRegistry, familyOf, issueCount, renderNarrative, type Evidence, type EvidenceUnit } from '../lib/ai-evidence';
 import { clearGscCacheForTests, cutoffDate, setGscTransportForTests, sortRows, type GscRawRow, retainedSince } from '../lib/gsc-ai-tools';
+import { loadDatasetRows } from '../lib/gsc-rows';
 import { brandMatcherFor, loadClientConfig } from '../lib/client-config';
 import { interpretQuestion, previousCompleteMonth } from '../lib/query-intent';
 import { clearContextsForTests, loadContext } from '../lib/ai-context-store';
@@ -131,7 +132,7 @@ async function main() {
         assert(a.deck.answer?.includes('17,267,198 impressions') && a.deck.answer.includes('proxy'), `narrative cites the same leader (${a.deck.answer})`);
         const csv = datasetToCsv(result(a)).trim().split(/\r?\n/);
         assert(csv.length === 11 && csv.slice(1).every((line, i) => line.includes(expected[i].includes(',') ? `"${expected[i]}"` : expected[i])), 'default CSV: header plus the same 10 rows');
-        const full = getDataset(a.deck.datasets!.full[0], 'owner-a')!;
+        const full = await loadDatasetRows(getDataset(a.deck.datasets!.full[0], 'owner-a')!);
         assert(full.rows.length === fixtureRows!.length && full.columns.some(column => column.key === 'brand'), 'complete dataset kept (optional) with a brand classification column');
         assert(a.telemetry.toolCalls[0].recordsSentToClaude === 10 && a.telemetry.toolCalls[0].recordsRetrieved === fixtureRows!.length, 'Claude receives 10 records, not thousands');
         assert(created.length === 1, 'one paid round (data prefetched by code)');

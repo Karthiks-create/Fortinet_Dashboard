@@ -126,3 +126,5 @@ select option:hover {
     page-break-after: auto;
   }
 }
+
+.returning [data-checking] { visibility: hidden; }

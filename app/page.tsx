@@ -1,18 +1,11 @@
-import type { Metadata } from 'next';
-import { cache } from 'react';
 import ApprovedDashboard from '@/components/approved/ApprovedDashboard';
-import { getSession } from '@/lib/auth';
-import { providerAvailability } from '@/lib/provider-access';
 
-export const dynamic = 'force-dynamic';
+/** The same for every visitor, so it names no client. Sign-in and the available sources are asked for by the page (api/auth/session). */
+export const dynamic = 'force-static';
 
-const signedIn = cache(() => getSession().catch(() => false));
+/** Someone who was signed in sees an empty page, not the sign-in form, until the session is checked. */
+const RETURNING = "try{if(localStorage.getItem('signed-in'))document.documentElement.classList.add('returning')}catch(e){}";
 
-/** The client is named only to signed-in users; everyone else gets the general title from the layout. */
-export async function generateMetadata(): Promise<Metadata> {
-  return await signedIn() ? { title: 'Fortinet SEO & Marketing Intelligence' } : {};
-}
-
-export default async function Page() {
-  return <ApprovedDashboard initialAuthenticated={await signedIn()} providers={providerAvailability()} />;
+export default function Page() {
+  return <><script dangerouslySetInnerHTML={{ __html: RETURNING }} /><ApprovedDashboard /></>;
 }

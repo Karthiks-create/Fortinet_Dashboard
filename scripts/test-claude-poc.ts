@@ -14,6 +14,7 @@ import { answerWithClaude, buildDeck, deckTitle, findUngroundedNumbers, isAnthro
 import { BudgetBlockedError, InteractionBudget, budgetSnapshot, classifyAnthropicFailure, readLedger, reserveAnthropicCall, settleAnthropicCall } from '../lib/anthropic-budget';
 import { actualCostUsd, upperBoundCostUsd } from '../lib/anthropic-pricing';
 import { GSC_AI_TOOLS, GscToolSession, aggregateRows, weeklyRows, clearGscCacheForTests, setGscTransportForTests, type GscRawRow } from '../lib/gsc-ai-tools';
+import { loadDatasetRows } from '../lib/gsc-rows';
 import { getDataset, pageDataset, datasetToCsv } from '../lib/ai-dataset-store';
 
 const run = promisify(execFile);
@@ -125,6 +126,7 @@ async function main() {
       assert(isAnthropicCreditError({ status: 402, message: 'credit balance is too low' }) && !isAnthropicCreditError({ status: 500, message: 'x' }), 'credit detection');
       assert(GSC_AI_TOOLS.length === 6 && GSC_AI_TOOLS.every(tool => tool.name.startsWith('gsc_')), 'six read-only GSC tools (the stored-snapshot Semrush tool is offered only for Semrush questions)');
       assert((await fs.readFile(path.join(process.cwd(), 'lib', 'anthropic-ask.ts'), 'utf8')).includes('maxRetries: 0'), 'SDK client keeps maxRetries: 0');
+      assert((await fs.readFile(path.join(process.cwd(), 'lib', 'anthropic-ask.ts'), 'utf8')).includes('fetch: (url, init) => fetch(url, init)'), "the client uses the runtime's own fetch, which Cloudflare Workers need");
     });
 
     console.log('1. oversized input prevention');
@@ -135,6 +137,14 @@ async function main() {
       // Counting is free and repeats while the prefetched lists are shortened; no paid request is made.
       assert(client.calls.create === 0 && client.calls.count >= 1, 'no paid request was made');
       assert((await readLedger()).calls.length === 0, 'nothing reserved');
+    });
+    await test('when the tool definitions do not fit, the data already retrieved is answered without them', async () => {
+      await setLedger('withouttools');
+      const client = fakeClient(() => message([{ type: 'text', text: 'Clicks were {{clicks:total}}.' }], 'end_turn'), { counted: body => ('tools' in (body as object) ? 9_000 : 2_000) });
+      const result = await answerWithClaude({ owner: 'owner-a', prompt: 'Summarize performance', timeline: RANGE }, { alwaysAskClaude: true, client });
+      const last = client.calls.countedBodies.at(-1) as Anthropic.MessageCountTokensParams;
+      assert(result.telemetry.ai === 'used' && client.calls.create === 1 && !last.tools && !last.tool_choice && !String(last.system).includes('Tool parameters'), 'one paid request, without tools');
+      assert((await readLedger()).calls.length === 1, 'reserved and recorded as usual');
     });
     await test('token count covers system prompt, tool definitions, conversation and tool results', async () => {
       await setLedger('countbody');
@@ -317,7 +327,7 @@ async function main() {
       const call = result.telemetry.toolCalls[0];
       assert(call.recordsSentToClaude <= 35 && call.summaryChars < 12_000, `compact summary (${call.recordsSentToClaude} records, ${call.summaryChars} chars)`);
       assert(Math.max(...result.telemetry.countedInputTokens) < 8000, `round input stays under the limit (${result.telemetry.countedInputTokens.join(', ')})`);
-      const stored = getDataset(keywords.id, 'owner-a')!;
+      const stored = await loadDatasetRows(getDataset(keywords.id, 'owner-a')!);
       assert(getDataset(keywords.id, 'owner-b') === null && getDataset(keywords.id, null) === null, 'datasets are visible only to the session that created them');
       assert(pageDataset(stored, 59_990, 25).rows.length === 10 && datasetToCsv(stored).split('\r\n').length === QUERY_ROWS + 1, 'paging and CSV cover every row');
     });

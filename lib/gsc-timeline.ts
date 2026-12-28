@@ -1,3 +1,4 @@
+import { countPositions, type PositionCounts } from './gsc-scan';
 import { mondayOf } from './reporting-periods';
 
 export type GscTimelineRow = { keys?: string[]; position?: number };
@@ -28,23 +29,11 @@ export function intervalRanges(start: string, end: string, grain: TimelineGrain)
   return { ranges: result, truncated: cursor <= end };
 }
 
-export function rankingSummary(rows: GscTimelineRow[]) {
-  const valid = rows.filter(row => Number.isFinite(row.position) && (row.position ?? 0) > 0);
-  const top = (limit: number) => valid.filter(row => (row.position ?? 0) <= limit).length;
+export const rankingSummary = (rows: GscTimelineRow[]) => summaryOfCounts(countPositions(rows.map(row => (Number.isFinite(row.position) ? row.position! : 0))));
+export function summaryOfCounts({ rows, groups }: PositionCounts) {
+  const top = (count: number) => groups.slice(0, count).reduce((sum, value) => sum + value, 0);
   return {
-    observedKeywords: rows.length,
-    top3: top(3),
-    top10: top(10),
-    top20: top(20),
-    top50: top(50),
-    top100: top(100),
-    positionBuckets: {
-      positions1to3: valid.filter(row => (row.position ?? 0) <= 3).length,
-      positions4to10: valid.filter(row => (row.position ?? 0) > 3 && (row.position ?? 0) <= 10).length,
-      positions11to20: valid.filter(row => (row.position ?? 0) > 10 && (row.position ?? 0) <= 20).length,
-      positions21to50: valid.filter(row => (row.position ?? 0) > 20 && (row.position ?? 0) <= 50).length,
-      positions51to100: valid.filter(row => (row.position ?? 0) > 50 && (row.position ?? 0) <= 100).length,
-      above100: valid.filter(row => (row.position ?? 0) > 100).length,
-    },
+    observedKeywords: rows, top3: top(1), top10: top(2), top20: top(3), top50: top(4), top100: top(5),
+    positionBuckets: { positions1to3: groups[0], positions4to10: groups[1], positions11to20: groups[2], positions21to50: groups[3], positions51to100: groups[4], above100: groups[5] },
   };
 }

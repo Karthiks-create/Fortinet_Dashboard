@@ -9,8 +9,9 @@ import { boundedStore, envNumber, MB } from '@/lib/memory-budget';
 import { streamBytes, streamNode } from '@/lib/stream-response';
 import { withLargeRequestSlot } from '@/lib/request-gate';
 import { requireAuth } from '@/lib/require-auth';
-import { intervalRanges, rankingSummary, type TimelineGrain } from '@/lib/gsc-timeline';
+import { intervalRanges, rankingSummary, summaryOfCounts, type TimelineGrain } from '@/lib/gsc-timeline';
 import { gscScope, GscScopeError, topicRules, type GscScope } from '@/lib/gsc-scope';
+import { addCounts, scanPositions, type PositionCounts } from '@/lib/gsc-scan';
 import { assembleGscReport, collectPages, GSC_LISTS, mergeGroups, type Dimension, type GscListName, type GscPlan, type GscRow, type PagedRows } from '@/lib/gsc-report';
 
 export const runtime = 'nodejs';
@@ -65,11 +66,12 @@ const rowLimit = () => Math.min(Math.max(Number(process.env.GSC_ROW_LIMIT ?? 250
 const maxPages = () => Math.min(Math.max(Number(process.env.GSC_MAX_PAGES ?? 4), 1), 8);
 const timelinePages = () => Math.min(Math.max(Number(process.env.GSC_TIMELINE_MAX_PAGES ?? 2), 1), 4);
 
-/** Google's own answer, not read here. */
-async function request(site: string, body: Record<string, unknown>): Promise<Response> {
+/** Google's own answer, not read here. `passedOn`: the time limit ends when the answer begins, because a slow connection of the browser may need longer to receive it. */
+async function request(site: string, body: Record<string, unknown>, passedOn = false): Promise<Response> {
   const token = await getGoogleAccessToken(['https://www.googleapis.com/auth/webmasters.readonly']);
   for (let attempt = 0; ; attempt += 1) {
-    const res = await fetch(`https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(site)}/searchAnalytics/query?prettyPrint=false`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(25_000) });
+    const limit = new AbortController(); const timer = setTimeout(() => limit.abort(new Error('GSC did not answer in time.')), 25_000);
+    const res = await fetch(`https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(site)}/searchAnalytics/query?prettyPrint=false`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: passedOn ? limit.signal : AbortSignal.timeout(25_000) }).finally(() => clearTimeout(timer));
     if (res.ok) return res;
     if (![429, 500, 502, 503, 504].includes(res.status) || attempt === 2) throw new Error(`GSC ${res.status}`);
     await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
@@ -77,6 +79,8 @@ async function request(site: string, body: Record<string, unknown>): Promise<Res
 }
 
 type Period = { start: string; end: string };
+const LONG_LISTS: readonly GscListName[] = ['query', 'page', 'query,page'];
+const onWorkers = () => typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers';
 /** One request for a list, or for the rows of it that begin at `page`. */
 function listBody(period: Period, list: GscListName, group: readonly object[] | undefined, page: number) {
   return { startDate: period.start, endDate: period.end, type: 'web', dataState: 'final', ...(group ? { dimensionFilterGroups: [{ groupType: 'and', filters: group }] } : {}), ...(list === 'totals' ? {} : { dimensions: list.split(',') }), rowLimit: rowLimit(), startRow: page * rowLimit() };
@@ -85,7 +89,19 @@ function listBody(period: Period, list: GscListName, group: readonly object[] | 
 async function queryScoped(site: string, period: Period, groups: readonly object[][] | null, list: GscListName, pageLimit = maxPages()): Promise<PagedRows> {
   return mergeGroups(await Promise.all((groups ?? [undefined]).map(group => collectPages(async page => ((await (await request(site, listBody(period, list, group, page))).json()) as { rows?: GscRow[] }).rows ?? [], rowLimit(), pageLimit))));
 }
+/** The keywords of a list by position, counted without reading the rows. Null when the answer is not as expected. */
+async function countInterval(site: string, period: Period, group: readonly object[] | undefined) {
+  const parts: PositionCounts[] = []; const limit = timelinePages();
+  for (let page = 0; page < limit; page += 1) {
+    const part = scanPositions(new Uint8Array(await (await request(site, listBody(period, 'query', group, page))).arrayBuffer())); if (!part) return null;
+    parts.push(part); if (part.rows < rowLimit()) return { counts: addCounts(parts), pages: page + 1, truncated: false };
+  }
+  return { counts: addCounts(parts), pages: limit, truncated: true };
+}
 async function rankingInterval(site: string, period: Period, groups: readonly object[][] | null) {
+  // Several groups of filters can return the same keyword, so their rows have to be put together.
+  const counted = (groups?.length ?? 1) === 1 ? await countInterval(site, period, groups?.[0]) : null;
+  if (counted) return { ...period, ...summaryOfCounts(counted.counts), coverage: { rows: counted.counts.rows, pages: counted.pages, truncated: counted.truncated } };
   const result = await queryScoped(site, period, groups, 'query', timelinePages());
   return { ...period, ...rankingSummary(result.rows), coverage: { rows: result.rows.length, pages: result.pages, truncated: result.truncated } };
 }
@@ -104,6 +120,8 @@ async function partResponse(site: string, period: Period, scope: GscScope | null
   const kept = params.get('refresh') === '1' ? undefined : reports().get(key);
   if (kept) return keptResponse(kept, 'cache');
   const at = new Date().toISOString();
+  // Cloudflare Workers have little processing time and memory: the long lists go straight on to the browser, which keeps them.
+  if (onWorkers() && list && LONG_LISTS.includes(list)) return new NextResponse((await request(site, listBody(period, list, scope?.groups[wanted.group], wanted.page), true)).body, { headers: headers('live', at) });
   const bytes = list ? new Uint8Array(await (await request(site, listBody(period, list, scope?.groups[wanted.group], wanted.page))).arrayBuffer()) : new TextEncoder().encode(JSON.stringify(await rankingInterval(site, period, scope?.groups ?? null)));
   const body = await promisify<Uint8Array, object, Buffer>(gzip)(bytes, { level: 1 });
   reports().set(key, { body, at }, body.byteLength);

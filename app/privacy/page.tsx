@@ -18,7 +18,7 @@ export const metadata: Metadata = {
 const DETAILS = {
   organization: 'Data Driven services',
   contactEmail: 'datadriven.hostinger@gmail.com',
-  lastUpdated: 'December 24, 2026',
+  lastUpdated: 'December 28, 2026',
 };
 
 const link = 'font-semibold text-[#176655] underline underline-offset-2 hover:text-pine';
@@ -29,6 +29,7 @@ const Status = () => <span className="ml-2 inline-block rounded-full bg-[#e8f6f0
 
 const RETENTION: [string, string][] = [
   ['Search Console data in server memory', 'Up to 30 minutes, for repeated views and follow-up questions'],
+  ['Search Console data in the open browser page', 'Up to 30 minutes, for repeated views; removed when you sign out, reload or close the page'],
   ['Google Analytics reports (totals, page addresses, sources)', 'Up to 6 hours in Upstash Redis and server memory; about 10 minutes when the period includes recent days'],
   ['Google Analytics access token', 'Up to 1 hour, in server memory only'],
   ['Google Analytics refresh token', 'Until access is withdrawn or the connection is removed'],

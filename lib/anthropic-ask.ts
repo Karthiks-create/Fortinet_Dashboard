@@ -5,7 +5,7 @@ import { allSources, answerUpdated, hasFigures, isProvider, missingFigures, prov
 import { AHREFS_AI_TOOL, GA4_AI_TOOL, PAGE_COMPARISON_TOOL, type ProviderDeckData, type ProviderToolName } from './provider-ai-tools';
 import { callTitle, connectedSources, sourceLabel, type ProviderPlan } from './provider-intent';
 import { asksForPaidData, paidRequestFor } from './paid-request';
-import { GSC_AI_TOOLS, GscToolSession, SEMRUSH_AI_TOOL, ToolInputError, completeToolInput, constrainToolInput, literalNames, aggregateRows, scopeOf, DataSourceError, cutoffDate, retainedSince, primaryToolCalls, semrushPeriodGap, TOOL_GUIDE, NO_COMPARISON, type BreakdownDeckData, type KeywordDeckData, type KeywordPageDeckData, type Metrics, type MonthRow, type TopicComparisonDeckData, type PageDeckData, type Range, type ResultRow, type SearchPerformanceDeckData, type SemrushDeckData, type ToolOutcome, type WeekRow } from './gsc-ai-tools';
+import { GSC_AI_TOOLS, GscToolSession, SEMRUSH_AI_TOOL, ToolInputError, completeToolInput, constrainToolInput, literalNames, aggregateRows, scopeOf, DataSourceError, cutoffDate, retainedSince, primaryToolCalls, semrushPeriodGap, storedSemrushMonth, TOOL_GUIDE, NO_COMPARISON, type BreakdownDeckData, type KeywordDeckData, type KeywordPageDeckData, type Metrics, type MonthRow, type TopicComparisonDeckData, type PageDeckData, type Range, type ResultRow, type SearchPerformanceDeckData, type SemrushDeckData, type ToolOutcome, type WeekRow } from './gsc-ai-tools';
 import { loadContext, saveContext } from './ai-context-store';
 import { changeWords, renderNarrative, type Evidence, type NarrativeIssues, type RenderedNarrative } from './ai-evidence';
 import { businessPeriod, comparisonPolicy, describePeriod, formatRange, withDefaultComparison } from './reporting-periods';
@@ -37,8 +37,8 @@ The question was interpreted by code (period, comparison, filters, brand classif
 ${TOOL_GUIDE}
 ${COMMON_RULES}`;
 
-/** Writing the answer after a retrieval Claude planned. */
-const answerSystem = system.replace(`${TOOL_GUIDE}\n`, '');
+/** Writing the answer from data that is complete: no tools are offered, so none are described. */
+const answerSystem = system.replace(`${TOOL_GUIDE}\n`, '').replace(/, and never call a tool for data that is already included\. Call a tool only for data .*\n/, '.\n');
 
 /** For questions code cannot fully read: Claude plans the retrieval with the tools and code calculates everything. */
 const agentSystem = (categories: string[], others: string[] = []) => `You are LeadWalnut AI, an SEO reporting agent for marketing teams with read-only access to the client's Google Search Console data${others.length ? ` and ${others.join(' and ')} data` : ''} through tools.
@@ -153,6 +153,8 @@ function interpretationLines(intent: QueryIntent) {
   return lines;
 }
 
+const SELECTED_PERIOD = 'selected reporting period';
+
 export async function answerWithClaude(input: ClaudeRequest, deps: AskDependencies = {}): Promise<ClaudeAnswer> {
   assertRealLedgerIsForRealRequests(Boolean(deps.client));
   // Nothing is sent to Claude without this; data-only answers never leave the server.
@@ -166,7 +168,8 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   const timeoutMs = positiveInt(process.env.ANTHROPIC_REQUEST_TIMEOUT_MS, 60000);
   const clientId = input.clientId ?? DEFAULT_CLIENT_ID;
   // maxRetries: 0 — failed paid requests must never be retried automatically.
-  const connect = (): AnthropicClientLike => deps.client ?? new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, maxRetries: 0, timeout: timeoutMs });
+  // The runtime's own fetch: the one the SDK brings along needs Node's http agents, which Cloudflare Workers do not have.
+  const connect = (): AnthropicClientLike => deps.client ?? new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, maxRetries: 0, timeout: timeoutMs, fetch: (url, init) => fetch(url, init) });
   const interaction = new InteractionBudget();
   // Follow-ups reuse the data and interpretation of the previous answer (same owner only).
   const prior = input.contextId ? loadContext(input.contextId, input.owner) : null;
@@ -177,7 +180,7 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   // A period selected outside the question (dashboard or API callers) replaces the default period.
   if (intent.period.basis === 'default' && input.timeline?.start && input.timeline?.end) {
     const range = { start: input.timeline.start, end: input.timeline.end };
-    intent.period = { range, label: describePeriod(range), basis: 'default', reason: 'selected reporting period', partial: false };
+    intent.period = { range, label: describePeriod(range), basis: 'default', reason: SELECTED_PERIOD, partial: false };
     if (intent.comparison.kind !== 'custom') { const policy = comparisonPolicy(input.prompt, range); intent.comparison = policy.requested || intent.sort.metric === 'click_change' ? withDefaultComparison(policy, range) : policy; }
   }
   const grain: Grain = input.timeline?.grain === 'Daily' ? 'day' : input.timeline?.grain === 'Weekly' ? 'week' : intent.granularity ?? 'month';
@@ -206,6 +209,19 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
     if (paid) return directAnswer(input, { ...intent, clarification: `New ${refresh === 'semrush' ? 'Semrush' : 'Ahrefs'} data costs provider units, so it is only requested after you confirm it. The data already available can be used at no cost.`, issue: { kind: 'paid_confirmation', suggestions: [] } }, telemetry, prior?.id ?? '', started, now, paid);
   }
   if (intent.sources.selected.includes('semrush')) {
+    // Asked about Semrush alone without a period: a period carried over from another source does not apply to it.
+    const noPeriodNamed = intent.period.basis === 'conversation' || (intent.period.basis === 'default' && intent.period.reason !== SELECTED_PERIOD);
+    if (noPeriodNamed && intent.sources.selected.length === 1 && await semrushPeriodGap(intent.period.range, intent.sources.semrushSnapshot)) {
+      const stored = await storedSemrushMonth(intent.period.range);
+      if (stored) {
+        const note = `Semrush estimates are not available for ${businessPeriod(intent.period.range)}, so these are for ${stored.label}, the latest month available.`;
+        intent = { ...intent, period: { range: stored.range, label: describePeriod(stored.range), basis: intent.period.basis, reason: 'latest month with Semrush estimates (no period was specified)', partial: false }, assumption: [note, intent.assumption].filter(Boolean).join(' ') };
+        telemetry.context.period = `${intent.period.label} (${intent.period.reason})`; recordIntent();
+      } else {
+        const note = `Semrush estimates are not available for ${businessPeriod(intent.period.range)}, so these are the latest estimates.`;
+        intent = { ...intent, sources: { ...intent.sources, semrushSnapshot: 'latest' }, assumption: [note, intent.assumption].filter(Boolean).join(' ') };
+      }
+    }
     const gap = await semrushPeriodGap(intent.period.range, intent.sources.semrushSnapshot);
     if (gap && intent.sources.selected.length === 1) return directAnswer(input, { ...intent, clarification: gap, issue: { kind: 'period_unavailable', suggestions: ['Show the latest Semrush keyword rankings', 'Show the top 10 keywords by clicks for last month'] } }, telemetry, prior?.id ?? '', started, now, await paidRequestFor('semrush', intent));
     if (gap) { intent.sources = { ...intent.sources, selected: intent.sources.selected.filter(id => id !== 'semrush'), periodGaps: [gap], notes: [] }; recordIntent(); }
@@ -288,7 +304,8 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   // Only what a follow-up needs: the last two exchanges, in brief. The data itself is never repeated from history.
   const conversation = (input.conversation ?? []).slice(-4).filter(item => item.content?.trim()).map(item => ({ role: item.role, content: brief(item.content, item.role === 'user' ? 300 : 400) }));
   // Copies, so shortening them to fit the input limit never changes the stored context.
-  const retrieved = (reuse ? prior!.summaries : session.outcomes.map(outcome => ({ tool: outcome.tool, summary: outcome.summary }))).map(item => JSON.parse(JSON.stringify(item)) as { tool: string; summary: Record<string, unknown> });
+  const summaries = () => (reuse ? prior!.summaries : session.outcomes.map(outcome => ({ tool: outcome.tool, summary: outcome.summary }))).map(item => JSON.parse(JSON.stringify(item)) as { tool: string; summary: Record<string, unknown> });
+  const retrieved = summaries();
   // The previous answer's data is included only when the question continues it.
   const earlier = !reuse && prior && intent.period.basis === 'conversation' ? prior.summaries.map(item => JSON.parse(JSON.stringify(item)) as { tool: string; summary: Record<string, unknown> }) : [];
   // After Claude's plan has been retrieved, the answer is written from the data alone: the planning
@@ -356,11 +373,19 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
     }
     // Still too large: shorten the longest lists Claude reads (never the datasets shown to the user) and count again
     // (counting is free). Fail only if it cannot fit.
-    while (Number.isFinite(counted) && counted > maxInput && ((answering && dropSecondary(retrieved.map(item => item.summary))) || shortenSummaries([...pending.map(item => item.summary), ...retrieved.map(item => item.summary), ...earlier.map(item => item.summary)]))) {
+    const shorten = async () => { while (Number.isFinite(counted) && counted > maxInput && ((answering && dropSecondary(retrieved.map(item => item.summary))) || shortenSummaries([...pending.map(item => item.summary), ...retrieved.map(item => item.summary), ...earlier.map(item => item.summary)]))) {
       for (const item of pending) item.block.content = JSON.stringify(item.summary);
       messages[firstIndex] = { role: 'user', content: firstMessage() };
       telemetry.shortenedForTokenLimit += 1;
       counted = (await client.messages.countTokens(countable as Anthropic.MessageCountTokensParams)).input_tokens;
+    } };
+    await shorten();
+    // The tool definitions take more room than the data. The data for the question is already retrieved, so it is answered without them.
+    if (counted > maxInput && round === 0 && !planned && !answering) {
+      answering = true; retrieved.splice(0, retrieved.length, ...summaries()); messages[firstIndex] = { role: 'user', content: firstMessage() };
+      for (const body of [request, countable] as Partial<Anthropic.MessageCreateParamsNonStreaming>[]) { body.system = answerSystem; delete body.tools; delete body.tool_choice; }
+      counted = (await client.messages.countTokens(countable as Anthropic.MessageCountTokensParams)).input_tokens;
+      await shorten();
     }
     telemetry.countedInputTokens.push(counted);
     if (!Number.isFinite(counted) || counted > maxInput) {
@@ -569,6 +594,18 @@ function dropSecondary(summaries: Record<string, unknown>[]): boolean {
     const holders = summaries.filter(summary => key in summary && ('top_pages' in summary || 'top_keywords' in summary));
     if (holders.length) { for (const summary of holders) delete summary[key]; return true; }
   }
+  // Search totals beside another source: the days and weeks are in the charts, and the calculated patterns describe them.
+  for (const key of ['daily_trend', 'weekly_trend']) {
+    const holders = summaries.filter(summary => summary.tool === 'gsc_search_performance' && key in summary);
+    if (holders.length) { for (const summary of holders) delete summary[key]; return true; }
+  }
+  // The Semrush keywords are a sample, shown as a table; the totals are what is compared with another source.
+  const samples = summaries.length > 1 ? summaries.filter(summary => summary.tool === 'semrush_snapshot' && 'keyword_sample' in summary) : [];
+  if (samples.length) { for (const summary of samples) delete summary.keyword_sample; return true; }
+  const facts = summaries.map(summary => summary.trend_facts as Record<string, unknown> | undefined).filter(item => item && 'pattern_text' in item && 'method' in item);
+  if (facts.length) { for (const item of facts) for (const key of Object.keys(item!)) if (key !== 'pattern_text') delete item![key]; return true; }
+  const details = summaries.filter(summary => summary.tool === 'gsc_search_performance' && ('trend_highlights' in summary || 'coverage' in summary));
+  if (details.length) { for (const summary of details) { delete summary.trend_highlights; delete summary.coverage; } return true; }
   return false;
 }
 
@@ -664,7 +701,7 @@ function answerContext(intent: QueryIntent | null, outcomes: readonly ToolOutcom
     client: client.name,
     sources: used.map(id => id === 'semrush' ? 'Semrush (estimates)' : sourceLabel(client, id)), ...(outcomes && (outcomes.some(isProvider) || used.length > 1) ? { sourceNotes: sourceNotes(outcomes) } : outcomes && answerUpdated(outcomes) ? { updated: answerUpdated(outcomes) } : {}),
     period: period.start ? businessPeriod(period) : '', periodDates: period.start ? formatRange(period) : '',
-    comparison: comparisonLabel ?? null, filters: intent ? [...(intent.compareTopics.length ? [`${joinNames(intent.compareTopics)} ${intent.filters.matchOn === 'queries' ? 'keywords' : 'pages'}`] : []), ...describeFilters(intent.filters)] : [], description: intent?.description ?? '',
+    comparison: comparisonLabel ?? null, filters: intent && used.join() !== 'semrush' ? [...(intent.compareTopics.length ? [`${joinNames(intent.compareTopics)} ${intent.filters.matchOn === 'queries' ? 'keywords' : 'pages'}`] : []), ...describeFilters(intent.filters)] : [], description: intent?.description ?? '',
   };
 }
 

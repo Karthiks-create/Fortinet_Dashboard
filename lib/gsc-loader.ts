@@ -1,4 +1,4 @@
-import { fetchJsonCached } from './client-response-cache';
+import { fetchJsonCached, ReportRequestError } from './client-response-cache';
 import { assembleGscReport, collectPages, mergeGroups, type GscListName, type GscParts, type GscPlan, type GscRow, type KeywordTimeline, type PagedRows, type RankingInterval } from './gsc-report';
 import { intervalRanges, rankingSummary, type TimelineGrain } from './gsc-timeline';
 
@@ -12,6 +12,9 @@ import { intervalRanges, rankingSummary, type TimelineGrain } from './gsc-timeli
 export type GscReportRequest = { start: string; end: string; scope?: string; category?: string; fresh?: boolean; /** Counts of ranking keywords for each interval. */ timeline?: TimelineGrain; /** The lists the report uses; the others stay empty. */ lists: readonly GscListName[] };
 type Supplied = { origin?: 'live' | 'cache'; fetchedAt?: string };
 
+/** Only finalized days are requested, which do not change. Refresh asks Google again. */
+const KEPT_MS = 30 * 60_000;
+const RETRY_MS = 800;
 const AT_ONCE = 5;
 let active = 0; const waiting: (() => void)[] = [];
 async function slot<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
@@ -23,8 +26,14 @@ export async function loadGscReport(request: GscReportRequest, signal: AbortSign
   const supplied: Supplied[] = [];
   const ask = async <T extends object>(part: string, period: { start: string; end: string }, more: Record<string, string> = {}) => {
     const params = new URLSearchParams({ start: period.start, end: period.end, part, ...more });
-    if (request.scope) params.set('scope', request.scope); if (request.category) params.set('category', request.category); if (request.fresh && part !== 'plan') params.set('refresh', '1');
-    const body = await slot(signal, () => fetchJsonCached<T & Supplied>(`/api/gsc?${params}`, signal, 'Search Console request failed'));
+    if (request.scope) params.set('scope', request.scope); if (request.category) params.set('category', request.category);
+    const known = `/api/gsc?${params}`; if (request.fresh && part !== 'plan') params.set('refresh', '1');
+    const once = () => slot(signal, () => fetchJsonCached<T & Supplied>(`/api/gsc?${params}`, signal, 'Search Console request failed', { maxAgeMs: KEPT_MS, keepAs: known }));
+    // One interrupted list would lose the whole report, so it is asked for once more. Refusals are final.
+    const body = await once().catch(async (error: unknown) => {
+      if (signal.aborted || (error instanceof ReportRequestError && error.status < 500)) throw error;
+      await new Promise(resolve => setTimeout(resolve, RETRY_MS)); signal.throwIfAborted(); return once();
+    });
     if (part !== 'plan') supplied.push(body);
     return body;
   };

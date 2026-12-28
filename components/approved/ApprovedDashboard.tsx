@@ -19,6 +19,7 @@ import { activeOptions, adaptFilters, shortenedNote, supportedOptions, withinSou
 import { refreshChoices, type RefreshChoice } from './refreshChoices'
 import { DataStatusControl, SOURCE_MEASURES, SOURCE_NAME, SyntheticBanner } from './DataStatusControl'
 import { statusLines } from '@/lib/data-status'
+import { clearCachedJson } from '@/lib/client-response-cache'
 import { describeChange } from '@/lib/format'
 import type { ProviderAvailability } from '@/lib/provider-access'
 import { SECTION } from '@/lib/visibility'
@@ -97,18 +98,19 @@ function ClientMark({ client }: { client: Client }) {
   return client.mark === 'fortinet' ? <svg width="22" height="18" viewBox="0 0 26 22" fill="#e52b25" aria-hidden="true"><path d="M0 5a5 5 0 0 1 5-5h2v6H0zm9-5h8v6H9zm10 0h2a5 5 0 0 1 5 5v1h-7zM0 8h7v6H0zm19 0h7v6h-7zM0 16h7v6H5a5 5 0 0 1-5-5zm9 0h8v6H9zm10 0h7v1a5 5 0 0 1-5 5h-2z"/></svg> : <Globe2 size={18} aria-hidden="true" />
 }
 
-function Login({ onEnter }: { onEnter: () => void }) {
+/** `checking`: it is not known yet whether someone is signed in. The page is readable meanwhile, for visitors without scripts too. */
+function Login({ checking, onEnter }: { checking: boolean; onEnter: () => Promise<boolean> }) {
   const [visible, setVisible] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  return <main className="grid min-h-screen place-items-center px-4 py-8 sm:px-8">
+  return <main data-checking={checking || undefined} className="grid min-h-screen place-items-center px-4 py-8 sm:px-8">
     <div className={`${card} grid w-full max-w-[900px] overflow-hidden lg:grid-cols-[1fr_.97fr]`}>
       <section className="p-6 sm:p-10 lg:p-12">
         <LeadWalnutLogo />
         <p className="mt-6 font-semibold text-[#176655]">LeadWalnut Reporting Dashboard</p>
         <h1 className="mt-2 font-display text-[32px] leading-tight font-extrabold tracking-tight">Sign in</h1>
         <p className="mt-2 leading-6 text-muted">Open your client reporting workspace.</p>
-        <form className="mt-5 grid gap-3" onSubmit={async e => { e.preventDefault(); if (loading) return; setLoading(true); setError(''); const form = new FormData(e.currentTarget); try { const response = await fetch('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: form.get('password') }) }); const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Unable to sign in.'); onEnter() } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to sign in.'); } finally { setLoading(false) } }}>
+        <form className="mt-5 grid gap-3" onSubmit={async e => { e.preventDefault(); if (loading) return; setLoading(true); setError(''); const form = new FormData(e.currentTarget); try { const response = await fetch('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: form.get('password') }) }); const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Unable to sign in.'); if (!await onEnter()) throw new Error('The dashboard could not be opened. Please try again in a moment.') } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to sign in.'); } finally { setLoading(false) } }}>
           <div className="grid gap-1.5">
             <label htmlFor="demo-password" className="font-semibold">Password</label>
             <div className="relative">
@@ -563,10 +565,24 @@ function Workspace({ onExit, providers }: { onExit: () => void; providers: Provi
 
 const NO_PROVIDERS: ProviderAvailability = { ga4: false, ahrefs: false }
 
-export default function App({ initialAuthenticated = false, providers = NO_PROVIDERS }: { initialAuthenticated?: boolean; providers?: ProviderAvailability }) {
-  const [entered, setEntered] = useState(initialAuthenticated)
+type Session = { authenticated: boolean; providers?: ProviderAvailability }
+/** The page itself is the same for everyone; who is signed in is asked afterwards. */
+async function readSession(): Promise<Session> {
+  for (let attempt = 0; ; attempt += 1) {
+    try { const response = await fetch('/api/auth/session', { cache: 'no-store' }); if (response.ok) return await response.json() as Session } catch { /* asked again below */ }
+    if (attempt === 2) return { authenticated: false }
+    await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)))
+  }
+}
+
+export default function App() {
+  const [session, setSession] = useState<Session | null>(null)
+  const entered = session?.authenticated ?? false; const providers = session?.providers ?? NO_PROVIDERS
+  useEffect(() => { let shown = true; void readSession().then(value => { if (shown) setSession(current => current ?? value) }); return () => { shown = false } }, [])
+  // Remembered so that the sign-in form does not appear for a moment when a signed-in page is opened again (app/page.tsx).
+  useEffect(() => { if (session) try { if (session.authenticated) localStorage.setItem('signed-in', '1'); else localStorage.removeItem('signed-in') } catch { /* storage is off */ } }, [session])
   // The client is named in the tab only while someone is signed in.
   useEffect(() => { document.title = entered ? 'Fortinet SEO & Marketing Intelligence' : 'LeadWalnut Reporting Dashboard' }, [entered])
-  async function logout() { await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined); setEntered(false) }
-  return entered ? <Workspace onExit={() => void logout()} providers={providers} /> : <Login onEnter={() => setEntered(true)} />
+  async function logout() { await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined); clearCachedJson(); setSession({ authenticated: false }) }
+  return entered ? <Workspace onExit={() => void logout()} providers={providers} /> : <Login checking={!session} onEnter={async () => { const value = await readSession(); setSession(value); return value.authenticated }} />
 }

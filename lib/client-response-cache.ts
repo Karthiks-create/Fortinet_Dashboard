@@ -3,7 +3,7 @@ export class ReportRequestError extends Error {
   constructor(message: string, readonly status: number, readonly kind?: string) { super(message); this.name = 'ReportRequestError'; }
 }
 
-type CacheEntry = { expires: number; value: unknown };
+type CacheEntry = { expires: number; value: unknown; rows: number };
 type InFlightEntry = {
   promise: Promise<unknown>;
   controller: AbortController;
@@ -13,7 +13,19 @@ type InFlightEntry = {
 
 const cache = new Map<string, CacheEntry>();
 const inFlight = new Map<string, InFlightEntry>();
-const maxAgeMs = 60_000;
+/** Changes at sign-out, so that an answer still on its way is not kept. */
+let generation = 0;
+const defaultAgeMs = 60_000;
+/** Rows kept in all; the oldest answers go first. */
+const MAX_ROWS = 400_000;
+const rowsOf = (value: unknown) => { const rows = (value as { rows?: unknown } | null)?.rows; return Array.isArray(rows) ? rows.length : 0; };
+
+function keep(url: string, value: unknown, maxAgeMs: number) {
+  for (const [known, entry] of cache) if (entry.expires <= Date.now()) cache.delete(known);
+  cache.delete(url); cache.set(url, { expires: Date.now() + maxAgeMs, value, rows: rowsOf(value) });
+  let rows = 0; for (const entry of cache.values()) rows += entry.rows;
+  for (const [known, entry] of cache) { if (rows <= MAX_ROWS) break; rows -= entry.rows; if (entry.rows) cache.delete(known); }
+}
 
 function abortError(reason?: unknown): Error {
   if (reason instanceof Error) return reason;
@@ -22,7 +34,8 @@ function abortError(reason?: unknown): Error {
   return error;
 }
 
-function startRequest<T>(url: string, errorMessage: string): InFlightEntry {
+function startRequest<T>(url: string, errorMessage: string, maxAgeMs: number, keepAs: string): InFlightEntry {
+  const begun = generation;
   const controller = new AbortController();
   const promise = fetch(url, { signal: controller.signal }).then(async response => {
     const body = await response.json() as T & { error?: string };
@@ -31,8 +44,7 @@ function startRequest<T>(url: string, errorMessage: string): InFlightEntry {
     const origin = response.headers?.get?.('x-data-origin');
     const fetchedAt = response.headers?.get?.('x-retrieved-at');
     if (origin && body && typeof body === 'object') Object.assign(body, { origin, ...(fetchedAt ? { fetchedAt } : {}) });
-    for (const [known, entry] of cache) if (entry.expires <= Date.now()) cache.delete(known);
-    cache.set(url, { expires: Date.now() + maxAgeMs, value: body });
+    if (begun === generation) keep(keepAs, body, maxAgeMs);
     return body;
   });
   const entry: InFlightEntry = { promise, controller, consumers: 0, settled: false };
@@ -47,8 +59,8 @@ function startRequest<T>(url: string, errorMessage: string): InFlightEntry {
 /** A report that was live when it arrived is a copy when it is shown again. */
 const reused = <T>(value: T): T => (value && typeof value === 'object' && (value as { origin?: string }).origin === 'live' ? { ...value, origin: 'cache' } : value);
 
-/** Small client-side JSON cache for identical report requests. */
-export async function fetchJsonCached<T>(url: string, signal: AbortSignal, errorMessage: string): Promise<T> {
+/** Small client-side JSON cache for identical report requests. `keepAs`: the address whose copy this answer replaces. */
+export async function fetchJsonCached<T>(url: string, signal: AbortSignal, errorMessage: string, { maxAgeMs = defaultAgeMs, keepAs = url }: { maxAgeMs?: number; keepAs?: string } = {}): Promise<T> {
   const cached = cache.get(url);
   if (cached && cached.expires > Date.now()) return reused(cached.value as T);
   if (cached) cache.delete(url);
@@ -58,7 +70,7 @@ export async function fetchJsonCached<T>(url: string, signal: AbortSignal, error
   let entry = inFlight.get(url);
   if (!entry || entry.controller.signal.aborted) {
     if (entry && inFlight.get(url) === entry) inFlight.delete(url);
-    entry = startRequest<T>(url, errorMessage);
+    entry = startRequest<T>(url, errorMessage, maxAgeMs, keepAs);
   }
 
   entry.consumers += 1;
@@ -82,6 +94,9 @@ export async function fetchJsonCached<T>(url: string, signal: AbortSignal, error
     );
   });
 }
+
+/** At sign-out nothing of a report stays in the page. */
+export function clearCachedJson() { generation += 1; cache.clear(); }
 
 export function invalidateCachedJson(prefix: string) {
   for (const url of cache.keys()) if (url.startsWith(prefix)) cache.delete(url);

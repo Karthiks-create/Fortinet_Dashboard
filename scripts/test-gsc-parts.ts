@@ -37,6 +37,13 @@ async function main() {
   invalidateCachedJson('/api/gsc?'); const stopped = new AbortController(); const cancelled = loadGscReport({ ...period, lists: GSC_LISTS }, stopped.signal); stopped.abort(); await assert.rejects(cancelled)
   invalidateCachedJson('/api/gsc?'); assert.equal((await loadGscReport({ ...period, lists: GSC_LISTS }, signal)).totals.clicks, 201, 'a cancelled report does not block the next one')
 
+  // One interrupted answer is asked for again; a refusal, or a second failure, is final.
+  const answer = globalThis.fetch; let failures = 0; const failing = (times: number, status: number) => { failures = 0; globalThis.fetch = (async (input: string) => (/part=page/.test(input) && failures < times ? (failures += 1, new Response(status ? '{"error":"x"}' : '{"rows":[', { status: status || 200 })) : answer(input))) as typeof fetch; invalidateCachedJson('/api/gsc?') }
+  for (const status of [0, 503]) { failing(1, status); assert.equal((await loadGscReport({ ...period, lists: GSC_LISTS }, signal)).totals.clicks, 201); assert.equal(failures, 1) }
+  failing(99, 502); await assert.rejects(loadGscReport({ ...period, lists: ['page'] }, signal)); await new Promise(resolve => setTimeout(resolve, 1000)); assert.equal(failures, 4, 'each of the two groups twice, never more')
+  failing(99, 403); await assert.rejects(loadGscReport({ ...period, lists: ['page'] }, signal)); await new Promise(resolve => setTimeout(resolve, 1000)); assert.equal(failures, 2, 'a refusal is not repeated')
+  globalThis.fetch = answer; invalidateCachedJson('/api/gsc?')
+
   // Leaving out the lists a view does not use changes nothing in its report.
   const filters = { ...period, grain: 'Weekly' as const }; const earlier = { start: '2026-10-02', end: '2026-10-31' }
   for (const [mode, scope] of [['traffic'], ['search'], ['keywords'], ['keywords', 'cyber-category']] as ['traffic' | 'search' | 'keywords', string?][]) {

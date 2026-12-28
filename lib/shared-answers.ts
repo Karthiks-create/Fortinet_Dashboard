@@ -12,7 +12,7 @@ import { redis, redisBatch, redisRead, sharedKey, sharedStoreEnabled, SharedStor
  *   after reading, so an id from another session finds nothing.
  * - Compressed (a 65,000-row dataset takes under 2 MB), split below the store's
  *   request limit, and removed by the store itself after the usual lifetime.
- * - Rows used by several answers of one session are stored once.
+ * - Rows used by several answers of one session are stored once. Complete lists are stored as a description only.
  * - Memory stays the first place to look; without shared storage nothing happens here.
  */
 const PART = 3_000_000; // characters; requests to the store may not exceed 10 MB
@@ -58,7 +58,7 @@ export async function shareAnswer(owner: string, contextId: string, datasetIds: 
   for (const [name, entry] of known) if (Date.now() - entry.at > datasetTtlMs()) known.delete(name);
   for (const dataset of datasets) {
     const description = datasetParts(dataset); const { tableId } = description;
-    if (!tables.has(tableId)) {
+    if (!description.list && !tables.has(tableId)) {
       const saved = known.get(`${owner}|${tableId}`);
       const partKeys = (count: number) => Array.from({ length: count }, (_, part) => tableKey(owner, tableId, part));
       // Rows already stored for an earlier answer only get their lifetime extended, unless they have gone.
@@ -70,7 +70,7 @@ export async function shareAnswer(owner: string, contextId: string, datasetIds: 
         tables.set(tableId, parts); keys.push(...partKeys(parts));
       }
     }
-    const record: SharedDataset = { ...description, parts: tables.get(tableId)! };
+    const record: SharedDataset = { ...description, parts: tables.get(tableId) ?? 0 };
     records.push(['SET', datasetKey(owner, dataset.id), await pack(record), 'EX', ttl]); keys.push(datasetKey(owner, dataset.id));
   }
   if (context) { records.push(['SET', contextKey(owner, contextId), await pack(context), 'EX', seconds(contextTtlMs())]); keys.push(contextKey(owner, contextId)); }
@@ -88,6 +88,7 @@ export async function loadSharedDataset(id: string, owner: string | null) {
   if (typeof text !== 'string') return;
   const { parts, ...description } = await unpack<SharedDataset>(text);
   if (description.meta.owner !== owner || description.id !== id) return;
+  if (description.list) { putDataset(description, null); return; }
   let table: TableData | null = null;
   if (!hasTable(description.tableId)) {
     const pieces: string[] = [];
