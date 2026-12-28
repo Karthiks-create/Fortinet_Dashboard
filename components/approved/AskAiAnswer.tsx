@@ -8,7 +8,9 @@ import { RichText } from '../slides/RichText';
 import { CollapsibleSection } from './CollapsibleSection';
 import { DatasetTable } from './DatasetTable';
 import { PaidRequestCard } from './PaidRequestCard';
-import { csvHref, downloadCsv, downloadXlsx, xlsxHref } from '@/lib/dataset-download';
+import { csvHref, downloadCsv, downloadXlsx, saveFile, saveFromServer, xlsxHref } from '@/lib/dataset-download';
+import { deckWorkbook, workbookName } from '@/lib/deck-workbook';
+import { XLSX_TYPE } from '@/lib/xlsx';
 import { SECTION } from '@/lib/visibility';
 import type { DatasetDescriptor } from '@/lib/ai-dataset-store';
 import type { PaidRequest, ResolvedDeck, ResolvedSlide } from '@/lib/report-types';
@@ -56,22 +58,19 @@ export function AskAiAnswer({ deck, datasets, contextId, onAsk }: { deck: Resolv
     if (!contextId) return;
     setBusy(true); setExportError('');
     try {
-      const response = await fetch('/api/export/pptx', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ contextId }) });
-      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'The presentation could not be created.');
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement('a');
-      link.href = url; link.download = `${(deck.subtitle || deck.title).replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase()}.pptx`; link.click();
-      URL.revokeObjectURL(url);
+      // Prepared here: the page has the whole report, and it is too much work for one request on the hosting.
+      const { savePresentation } = await import('@/lib/deck-presentation');
+      await savePresentation(deck, `${(deck.subtitle || deck.title).replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase()}.pptx`);
     } catch (cause) { setExportError(cause instanceof Error ? cause.message : 'The presentation could not be created.'); } finally { setBusy(false); }
   }
   async function exportWorkbook() {
     if (!contextId) return;
     setBusy(true); setExportError('');
     try {
-      const response = await fetch(`/api/export/xlsx?contextId=${encodeURIComponent(contextId)}`);
-      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'The Excel file could not be created.');
-      const name = response.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1] ?? 'report.xlsx'; const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement('a'); link.href = url; link.download = name; link.click(); URL.revokeObjectURL(url);
+      // With all rows of its tables in the page the file is prepared here, otherwise by the server.
+      const complete = (id: string) => { const dataset = byId.get(id); return dataset && dataset.preview.length >= dataset.totalRows ? { columns: dataset.columns, rows: dataset.preview } : null; };
+      if (deck.slides.every(slide => slide.type !== 'data_table' || !slide.datasetId || complete(slide.datasetId))) saveFile(new Blob([deckWorkbook(deck, complete)], { type: XLSX_TYPE }), workbookName(deck));
+      else await saveFromServer(`/api/export/xlsx?contextId=${encodeURIComponent(contextId)}`, 'The Excel file could not be created.', 'report.xlsx');
     } catch (cause) { setExportError(cause instanceof Error ? cause.message : 'The Excel file could not be created.'); } finally { setBusy(false); }
   }
   function printAnswer(event: React.MouseEvent<HTMLButtonElement>) {
@@ -110,8 +109,8 @@ export function AskAiAnswer({ deck, datasets, contextId, onAsk }: { deck: Resolv
     {layout.primary.map(index => deck.slides[index] && <SlideBlock key={index} slide={deck.slides[index]} deck={deck} />)}
 
     <div className="flex flex-wrap items-center gap-1 border-y border-edge py-1.5" data-answer-actions data-print-hide>
-      {csv.map(dataset => <a key={dataset.id} href={csvHref(dataset.id)} onClick={event => void downloadCsv(event, dataset.id, setExportError)} className={ACTION} data-csv-scope={dataset.role ?? 'supporting'}><Download size={15} aria-hidden="true" /> {csv.length > 1 ? `CSV: ${dataset.title}` : 'CSV'}</a>)}
-      {results.length > 1 && contextId ? <button type="button" onClick={() => void exportWorkbook()} disabled={busy} className={ACTION}><FileSpreadsheet size={15} aria-hidden="true" /> Excel</button> : results.map(dataset => <a key={`x-${dataset.id}`} href={xlsxHref(dataset.id)} onClick={event => void downloadXlsx(event, dataset.id, setExportError)} className={ACTION}><FileSpreadsheet size={15} aria-hidden="true" /> Excel</a>)}
+      {csv.map(dataset => <a key={dataset.id} href={csvHref(dataset.id)} onClick={event => void downloadCsv(event, dataset, setExportError)} className={ACTION} data-csv-scope={dataset.role ?? 'supporting'}><Download size={15} aria-hidden="true" /> {csv.length > 1 ? `CSV: ${dataset.title}` : 'CSV'}</a>)}
+      {results.length > 1 && contextId ? <button type="button" onClick={() => void exportWorkbook()} disabled={busy} className={ACTION}><FileSpreadsheet size={15} aria-hidden="true" /> Excel</button> : results.map(dataset => <a key={`x-${dataset.id}`} href={xlsxHref(dataset.id)} onClick={event => void downloadXlsx(event, dataset, setExportError)} className={ACTION}><FileSpreadsheet size={15} aria-hidden="true" /> Excel</a>)}
       {contextId && <button type="button" onClick={() => void exportPptx()} disabled={busy} className={ACTION}><Presentation size={15} aria-hidden="true" /> {busy ? 'Preparing…' : 'PowerPoint'}</button>}
       <button type="button" onClick={printAnswer} className={ACTION}><FileText size={15} aria-hidden="true" /> PDF</button>
       {explainable && <button type="button" onClick={() => onAsk?.('Explain these results')} className={`${ACTION} text-[#176655] sm:ml-auto`}><Sparkles size={15} aria-hidden="true" /> Explain these results</button>}

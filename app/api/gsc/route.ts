@@ -138,6 +138,8 @@ export async function GET(req: Request) {
     const range = dateRange(searchParams);
     const scope = searchParams.get('scope') ? gscScope(searchParams.get('scope')!, searchParams.get('category')) : null;
     if (searchParams.has('part')) return await partResponse(site, range, scope, searchParams);
+    // A whole report in one answer needs more processing than a Worker has; the dashboard loads its parts.
+    if (onWorkers()) return NextResponse.json({ source: 'gsc', error: 'This report is available in parts only.' }, { status: 400 });
     const requestedGrain = searchParams.get('grain') as TimelineGrain | null;
     const timelineEnabled = searchParams.get('keywordTimeline') === '1' && requestedGrain !== null && ['Daily', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'].includes(requestedGrain);
     // A comparison period needs no list of keyword and page pairs, devices or countries.

@@ -5,6 +5,8 @@
   "alias": { "next/headers": "./cloudflare/next-headers.ts", "next/server": "./cloudflare/next-server.ts" },
   "compatibility_date": "2026-12-23",
   "compatibility_flags": ["nodejs_compat"],
+  // Smaller code starts sooner, which counts towards the processing time of the first requests of an instance.
+  "minify": true,
   "assets": {
     "directory": ".open-next/assets",
     "binding": "ASSETS"

@@ -1,6 +1,7 @@
 import { cleanForAi } from './private-text';
 import { createHash, randomUUID } from 'node:crypto';
-import { z } from 'zod';
+import * as z from 'zod/mini';
+import { date, direction, list, number, pageAddress, text, toolPeriod, topicName, whole } from './tool-schema';
 import { saveDataset, type DatasetColumn, type DatasetCell, type DatasetRow, type StoredDataset } from './ai-dataset-store';
 import { gscCacheStore, withLargeRequestSlot } from './request-gate';
 import { EvidenceRegistry, familyOf, type Evidence, type EvidenceUnit } from './ai-evidence';
@@ -49,35 +50,32 @@ function pathOf(page: string) { try { const url = new URL(page); return `${url.p
 
 // ---------------------------------------------------------------- input schemas
 
-const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.');
-const comparison = z.enum(['none', 'previous_period', 'previous_month', 'previous_year', 'custom']).default('none');
+const base = toolPeriod;
 // Up to 1,000 records for the result table; Claude's own list is capped at 100 rows.
-const limit = z.number().int().min(1).max(1000).default(15);
+const limit = z._default(whole(1, 1000), 15);
 const CLAUDE_LIST_MAX = 100;
-const direction = z.enum(['desc', 'asc']).optional();
 const rowFilters = {
-  position_min: z.number().min(0).max(1000).optional(), position_max: z.number().min(0).max(1000).optional(),
-  min_clicks: z.number().min(0).optional(), min_impressions: z.number().min(0).optional(), min_ctr: z.number().min(0).max(100).optional(), max_ctr: z.number().min(0).max(100).optional(), high_impressions_low_ctr: z.boolean().optional(),
-  max_clicks: z.number().min(0).optional(), max_impressions: z.number().min(0).optional(),
+  position_min: z.optional(number(0, 1000)), position_max: z.optional(number(0, 1000)),
+  min_clicks: z.optional(number(0)), min_impressions: z.optional(number(0)), min_ctr: z.optional(number(0, 100)), max_ctr: z.optional(number(0, 100)), high_impressions_low_ctr: z.optional(z.boolean()),
+  max_clicks: z.optional(number(0)), max_impressions: z.optional(number(0)),
 };
-const base = { start: date.optional(), end: date.optional(), comparison, comparison_start: date.optional(), comparison_end: date.optional() };
-const words = z.string().trim().min(1).max(120);
-const name = z.string().trim().min(2).max(60).regex(/^[^\u0000-\u001f"\\]+$/, 'Use a plain topic name.');
+const words = text(1, 120);
+const SORTS = ['clicks', 'impressions', 'ctr', 'position'] as const;
 /** What a request is about. Turned into Search Console filters by scopeFilters. */
 const scope = {
-  topics: z.array(name).min(1).max(5).optional(), sections: z.array(name).min(1).max(5).optional(), exclude_categories: z.array(name).max(5).optional(), match_topics_on: z.enum(['keywords', 'pages']).optional(), include_related: z.boolean().optional(),
-  query_contains: z.union([words, z.array(words).min(1).max(3)]).optional(), query_excludes: z.union([words, z.array(words).min(1).max(5)]).optional(), path_contains: words.optional(), path_excludes: words.optional(),
-  pages: z.array(z.string().trim().regex(/^(?:https?:\/\/|\/)[^\s"<>]{0,600}$/, 'Use a full page address or a path starting with /.')).min(1).max(25).optional(),
-  brand: z.enum(['all', 'branded', 'non_branded']).default('all'), device: z.enum(['mobile', 'desktop', 'tablet']).optional(), country: z.string().trim().regex(/^[a-zA-Z]{3}$/, 'Use a 3-letter ISO country code, e.g. usa.').optional(),
+  topics: z.optional(list(topicName, 1, 5)), sections: z.optional(list(topicName, 1, 5)), exclude_categories: z.optional(list(topicName, 0, 5)), match_topics_on: z.optional(z.enum(['keywords', 'pages'])), include_related: z.optional(z.boolean()),
+  query_contains: z.optional(z.union([words, list(words, 1, 3)])), query_excludes: z.optional(z.union([words, list(words, 1, 5)])), path_contains: z.optional(words), path_excludes: z.optional(words),
+  pages: z.optional(list(pageAddress, 1, 25)),
+  brand: z._default(z.enum(['all', 'branded', 'non_branded']), 'all'), device: z.optional(z.enum(['mobile', 'desktop', 'tablet'])), country: z.optional(z.string().check(z.trim(), z.regex(/^[a-zA-Z]{3}$/, 'Use a 3-letter ISO country code, e.g. usa.'))),
 };
 const schemas = {
-  gsc_search_performance: z.object({ ...base, ...scope }).strict(),
-  gsc_topic_comparison: z.object({ ...base, ...scope, topics: z.array(name).min(2).max(5), top_keywords: z.number().int().min(0).max(20).default(0) }).strict(),
-  gsc_keyword_page_performance: z.object({ start: date.optional(), end: date.optional(), comparison: z.literal('none').default('none'), ...rowFilters, ...scope, sort_by: z.enum(['clicks', 'impressions', 'ctr', 'position']).default('clicks'), sort_direction: direction, limit }).strict(),
-  gsc_keyword_rankings: z.object({ ...base, ...rowFilters, ...scope, sort_by: z.enum(['clicks', 'impressions', 'ctr', 'position', 'position_change', 'click_change']).default('clicks'), sort_direction: direction, include_distribution: z.boolean().default(false), limit }).strict(),
-  gsc_page_performance: z.object({ ...base, ...rowFilters, ...scope, sort_by: z.enum(['clicks', 'impressions', 'ctr', 'position', 'click_change']).default('clicks'), sort_direction: direction, limit }).strict(),
-  gsc_breakdown: z.object({ ...base, ...scope, dimension: z.enum(['device', 'country', 'searchAppearance']), limit }).strict(),
-  semrush_snapshot: z.object({ report: z.enum(['overview', 'keywords', 'competitors', 'pages', 'subdomains']).default('overview'), limit: z.number().int().min(1).max(50).default(20), snapshot: z.enum(['period', 'latest']).default('period') }).strict(),
+  gsc_search_performance: z.strictObject({ ...base, ...scope }),
+  gsc_topic_comparison: z.strictObject({ ...base, ...scope, topics: list(topicName, 2, 5), top_keywords: z._default(whole(0, 20), 0) }),
+  gsc_keyword_page_performance: z.strictObject({ start: z.optional(date), end: z.optional(date), comparison: z._default(z.literal('none'), 'none'), ...rowFilters, ...scope, sort_by: z._default(z.enum(SORTS), 'clicks'), sort_direction: direction, limit }),
+  gsc_keyword_rankings: z.strictObject({ ...base, ...rowFilters, ...scope, sort_by: z._default(z.enum([...SORTS, 'position_change', 'click_change']), 'clicks'), sort_direction: direction, include_distribution: z._default(z.boolean(), false), limit }),
+  gsc_page_performance: z.strictObject({ ...base, ...rowFilters, ...scope, sort_by: z._default(z.enum([...SORTS, 'click_change']), 'clicks'), sort_direction: direction, limit }),
+  gsc_breakdown: z.strictObject({ ...base, ...scope, dimension: z.enum(['device', 'country', 'searchAppearance']), limit }),
+  semrush_snapshot: z.strictObject({ report: z._default(z.enum(['overview', 'keywords', 'competitors', 'pages', 'subdomains']), 'overview'), limit: z._default(whole(1, 50), 20), snapshot: z._default(z.enum(['period', 'latest']), 'period') }),
 } as const;
 
 // The shared parameters are explained once (TOOL_GUIDE) rather than in every schema: definitions count as input tokens.

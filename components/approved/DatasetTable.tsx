@@ -3,13 +3,15 @@
 import { useEffect, useState } from 'react';
 import { Download } from 'lucide-react';
 import type { DatasetDescriptor } from '@/lib/ai-dataset-store';
+import { sortedOrder } from '@/lib/dataset-files';
+import { rowsInBrowser } from '@/lib/dataset-rows';
 import { csvHref, downloadCsv } from '@/lib/dataset-download';
 import { formatRange } from '@/lib/reporting-periods';
 import { columnMinWidth, exactCellTitle, formatDatasetCell, tableMinWidth, visibleColumns } from '@/lib/dataset-layout';
 
 const PAGE_SIZE = 25;
 
-/** A dataset from an AI answer: server-side paging, sorting and CSV download. */
+/** A dataset from an AI answer: paging, sorting and CSV download, in the browser where it has the rows and otherwise by the server. */
 export function DatasetTable({ dataset }: { dataset: DatasetDescriptor }) {
   const [offset, setOffset] = useState(0);
   const [sort, setSort] = useState<{ key: string; direction: 'asc' | 'desc' } | null>(null);
@@ -22,12 +24,17 @@ export function DatasetTable({ dataset }: { dataset: DatasetDescriptor }) {
     const controller = new AbortController();
     setLoading(true);
     const params = new URLSearchParams({ id: dataset.id, offset: String(offset), limit: String(PAGE_SIZE), ...(sort ? { sort: sort.key, direction: sort.direction } : {}) });
-    fetch(`/api/claude/dataset?${params}`, { signal: controller.signal })
-      .then(async response => { const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not load rows.'); setRows(body.rows); setError(''); })
+    const fromServer = async () => { const response = await fetch(`/api/claude/dataset?${params}`, { signal: controller.signal }); const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Could not load rows.'); return body.rows as DatasetDescriptor['preview']; };
+    const page = async () => {
+      const all = await rowsInBrowser(dataset)?.catch(() => null); if (!all) return fromServer();
+      const order = sort && dataset.columns.some(column => column.key === sort.key) ? sortedOrder(all.length, index => all[index][sort.key] ?? null, sort.direction) : null;
+      return Array.from({ length: Math.min(PAGE_SIZE, Math.max(all.length - offset, 0)) }, (_, index) => all[order ? order[offset + index] : offset + index]);
+    };
+    page().then(next => { if (!controller.signal.aborted) { setRows(next); setError(''); } })
       .catch(cause => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : 'Could not load rows.'); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [dataset.id, dataset.preview, offset, sort]);
+  }, [dataset, offset, sort]);
 
   const last = Math.min(offset + PAGE_SIZE, dataset.totalRows);
   const columns = visibleColumns(dataset.columns);
@@ -37,7 +44,7 @@ export function DatasetTable({ dataset }: { dataset: DatasetDescriptor }) {
   return <div className="grid gap-2">
     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
       <span>{formatRange(dataset.range)} · {dataset.totalRows.toLocaleString('en-US')} rows</span>
-      <a href={csvHref(dataset.id)} onClick={event => void downloadCsv(event, dataset.id, setError)} className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-edge px-2.5 font-semibold text-ink hover:bg-[#f5f8f4]"><Download size={14} aria-hidden="true" /> Download CSV</a>
+      <a href={csvHref(dataset.id)} onClick={event => void downloadCsv(event, dataset, setError)} className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-edge px-2.5 font-semibold text-ink hover:bg-[#f5f8f4]"><Download size={14} aria-hidden="true" /> Download CSV</a>
     </div>
     {dataset.coverage.note && <p data-table-note className="rounded-lg bg-[#f5f8f4] px-3 py-2 text-xs text-muted">{dataset.coverage.note}</p>}
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}

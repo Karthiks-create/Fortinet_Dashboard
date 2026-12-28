@@ -20,6 +20,7 @@ import { refreshChoices, type RefreshChoice } from './refreshChoices'
 import { DataStatusControl, SOURCE_MEASURES, SOURCE_NAME, SyntheticBanner } from './DataStatusControl'
 import { statusLines } from '@/lib/data-status'
 import { clearCachedJson } from '@/lib/client-response-cache'
+import { forgetRows } from '@/lib/dataset-rows'
 import { describeChange } from '@/lib/format'
 import type { ProviderAvailability } from '@/lib/provider-access'
 import { SECTION } from '@/lib/visibility'
@@ -583,6 +584,6 @@ export default function App() {
   useEffect(() => { if (session) try { if (session.authenticated) localStorage.setItem('signed-in', '1'); else localStorage.removeItem('signed-in') } catch { /* storage is off */ } }, [session])
   // The client is named in the tab only while someone is signed in.
   useEffect(() => { document.title = entered ? 'Fortinet SEO & Marketing Intelligence' : 'LeadWalnut Reporting Dashboard' }, [entered])
-  async function logout() { await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined); clearCachedJson(); setSession({ authenticated: false }) }
+  async function logout() { await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined); clearCachedJson(); forgetRows(); setSession({ authenticated: false }) }
   return entered ? <Workspace onExit={() => void logout()} providers={providers} /> : <Login checking={!session} onEnter={async () => { const value = await readSession(); setSession(value); return value.authenticated }} />
 }

@@ -1,28 +1,30 @@
 import { randomUUID } from 'node:crypto';
-import { fillList, saveDataset, saveList, type DatasetMeta, type DatasetRow, type DatasetSource, type StoredDataset } from './ai-dataset-store';
-import { brandMatcherFor, type BrandClassification } from './client-config';
+import { fillList, saveDataset, saveList, type DatasetMeta, type DatasetSource, type StoredDataset } from './ai-dataset-store';
+import { brandMatcherFor } from './client-config';
 import { getGoogleAccessToken } from './connectors/google-auth';
+import type { BrandRules } from './brand-matcher';
+import { completeList, firstRows, listCells, listOrder, toRow, type GscRawRow, type KeyedRow, type ListShape } from './gsc-list';
 import { addCounts, countPositions, scanPositions, type PositionCounts } from './gsc-scan';
 import type { BoundedStore } from './memory-budget';
 import type { Range } from './reporting-periods';
 import { gscCacheStore, withLargeRequestSlot } from './request-gate';
+
+export { brandLabel, compareCells, firstRows, lostRows, metricCells, orderBy, placeOf, readRow, sortRows, type GscRawRow, type KeyedRow, type Metrics } from './gsc-list';
 
 /**
  * Search Console rows for Ask AI: their retrieval, their order, and the complete lists behind an answer.
  * Reaches no other provider, so table downloads (app/api/claude/dataset) load only this.
  */
 
-export type GscRawRow = { keys?: string[]; clicks?: number; impressions?: number; ctr?: number; position?: number };
 export type GscTransport = (body: Record<string, unknown>) => Promise<{ rows?: GscRawRow[] }>;
-export type Metrics = { clicks: number; impressions: number; ctr: number; position: number };
-export type KeyedRow = Metrics & { key: string };
-
 // ---------------------------------------------------------------- transport
 
-const request = async (body: Record<string, unknown>) => {
+/** `passedOn`: the time limit ends when the answer begins, because a slow connection of the browser may need longer to receive it. */
+const request = async (body: Record<string, unknown>, passedOn = false) => {
   const site = process.env.GSC_SITE_URL; if (!site) throw new Error('GSC_SITE_URL is not configured.');
   const token = await getGoogleAccessToken(['https://www.googleapis.com/auth/webmasters.readonly']);
-  const response = await fetch(`https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(site)}/searchAnalytics/query?prettyPrint=false`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(25_000) });
+  const limit = new AbortController(); const timer = setTimeout(() => limit.abort(new Error('GSC did not answer in time.')), 25_000);
+  const response = await fetch(`https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(site)}/searchAnalytics/query?prettyPrint=false`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: passedOn ? limit.signal : AbortSignal.timeout(25_000) }).finally(() => clearTimeout(timer));
   if (!response.ok) throw new Error(`GSC ${response.status}`);
   return response;
 };
@@ -117,86 +119,15 @@ export async function fetchRows(log: GscRequestLog, params: FetchParams): Promis
   return promise;
 }
 
-function toRow(raw: GscRawRow): KeyedRow {
-  const keys = raw.keys ?? [];
-  return { key: keys.length === 1 ? keys[0] : keys.join('\u241f'), clicks: raw.clicks ?? 0, impressions: raw.impressions ?? 0, ctr: raw.ctr ?? 0, position: raw.position ?? 0 };
-}
-
-// ---------------------------------------------------------------- cells and order
-
-export function metricCells(row: Metrics) { return { clicks: row.clicks, impressions: row.impressions, ctr_pct: row.ctr * 100, avg_position: row.impressions ? row.position : null }; }
-export function brandLabel(basis: 'configured' | 'inferred' | 'none') {
-  return basis === 'configured' ? 'Branded (configured term)' : basis === 'inferred' ? 'Branded (inferred pattern)' : 'Non-branded';
-}
-type CompareCells = { prev_clicks: number | null; click_change: number | null; prev_position: number | null; position_change: number | null };
-export function compareCells(current: KeyedRow | undefined, previous: KeyedRow | undefined): CompareCells {
-  return {
-    prev_clicks: previous ? previous.clicks : null,
-    click_change: (current?.clicks ?? 0) - (previous?.clicks ?? 0),
-    prev_position: previous ? previous.position : null,
-    // Positive = moved up (a lower position number is better).
-    position_change: current && previous && current.position > 0 && previous.position > 0 ? previous.position - current.position : null,
-  };
-}
-
-/** One collator for every comparison: the same order as localeCompare, far faster on tens of thousands of rows. */
-const TEXT_ORDER = new Intl.Collator();
-
-type Order<T> = (a: T, b: T) => number;
-type Read<T> = { value: (row: T) => number | null; clicks: (row: T) => number; /** Left out: rows that tie keep the order they came in. */ text?: (row: T) => string };
-/** The order of a list: by the requested metric; position defaults to best (lowest) first. Missing values always go last; ties fall back to clicks, then text. */
-export function orderBy<T>(sortBy: string, direction: 'asc' | 'desc' | undefined, read: Read<T>): Order<T> {
-  const ascending = direction ? direction === 'asc' : sortBy === 'position'; const isPosition = sortBy === 'position';
-  return (a, b) => {
-    const left = read.value(a); const right = read.value(b);
-    const leftMissing = left === null || (isPosition && left <= 0); const rightMissing = right === null || (isPosition && right <= 0);
-    if (leftMissing || rightMissing) return leftMissing === rightMissing ? 0 : leftMissing ? 1 : -1;
-    if (left !== right) return ascending ? left! - right! : right! - left!;
-    return read.clicks(b) - read.clicks(a) || (read.text ? TEXT_ORDER.compare(read.text(a), read.text(b)) : 0);
-  };
-}
-export function sortRows<T extends Record<string, unknown>>(rows: T[], sortBy: string, direction?: 'asc' | 'desc'): T[] {
-  const key = sortBy === 'position' ? 'avg_position' : sortBy === 'ctr' ? 'ctr_pct' : sortBy;
-  return [...rows].sort(orderBy<T>(sortBy, direction, { value: row => { const raw = row[key]; return typeof raw === 'number' && Number.isFinite(raw) ? raw : null; }, clicks: row => Number(row.clicks ?? 0), text: row => String(row.query ?? row.page ?? '') }));
-}
-/** The first `limit` rows of the sorted list, without sorting the tens of thousands behind them. */
-export function firstRows<T>(rows: readonly T[], limit: number, order: Order<T>): T[] {
-  const best: T[] = [];
-  for (const row of rows) {
-    if (best.length >= limit && (!limit || order(row, best[best.length - 1]) >= 0)) continue;
-    let low = 0; let high = best.length;
-    while (low < high) { const middle = (low + high) >> 1; if (order(row, best[middle]) < 0) high = middle; else low = middle + 1; }
-    best.splice(low, 0, row); if (best.length > limit) best.pop();
-  }
-  return best;
-}
-/** Place of a row in the sorted list (1 = first), counted instead of sorted. */
-export function placeOf<T>(rows: readonly T[], row: T, order: Order<T>): number {
-  let before = 0; let seen = false;
-  for (const other of rows) { if (other === row) { seen = true; continue; } const compared = order(other, row); if (compared < 0 || (compared === 0 && !seen)) before += 1; }
-  return seen ? before + 1 : 0;
-}
-/** What the tools sort retrieved rows by, read from the row as Search Console sent it. */
-export const readRow = (sortBy: string, previous: ReadonlyMap<string, KeyedRow>, ties: boolean): Read<KeyedRow> => ({
-  value: sortBy === 'clicks' ? row => row.clicks : sortBy === 'impressions' ? row => row.impressions : sortBy === 'ctr' ? row => row.ctr : sortBy === 'position' ? row => (row.impressions ? row.position : null)
-    : sortBy === 'click_change' ? row => row.clicks - (previous.get(row.key)?.clicks ?? 0) : row => compareCells(row, previous.get(row.key)).position_change,
-  clicks: row => row.clicks, ...(ties ? { text: row => row.key } : {}),
-});
-
 // ---------------------------------------------------------------- complete lists
 
 /** From this many rows on, the complete list behind an answer is put together only when somebody opens or downloads it. */
 const LIST_ON_DEMAND = 2000;
-type ListSource = DatasetSource & { list: 'keywords' | 'pairs'; current: FetchParams; previous: FetchParams | null; sortBy: string; direction?: 'asc' | 'desc'; clientId: string };
-/** Every retrieved row in the order of the list. Rows that tie keep Google's order: this file is for looking things up, not for ranking. */
-const listOrder = (source: ListSource, previous: ReadonlyMap<string, KeyedRow>) => orderBy(source.sortBy, source.direction, readRow(source.sortBy, previous, false));
-const listCells = (source: ListSource, previous: ReadonlyMap<string, KeyedRow>) => {
-  if (source.list === 'pairs') return (row: KeyedRow): DatasetRow => { const [query, page = ''] = row.key.split('\u241f'); return { query, page, ...metricCells(row), pair: row.key }; };
-  const matcher = brandMatcherFor(source.clientId);
-  return (row: KeyedRow): DatasetRow => { const brand = matcher.classify(row.key); return { query: row.key, ...metricCells(row), brand: brandLabel(brand.basis), brand_term: brand.term, ...(source.previous ? compareCells(row, previous.get(row.key)) : {}) }; };
-};
+type ListSource = DatasetSource & { list: ListShape['list']; current: FetchParams; previous: FetchParams | null; sortBy: string; direction?: 'asc' | 'desc'; clientId: string };
+const shapeOf = ({ list, sortBy, direction, previous }: ListSource): ListShape => ({ list, sortBy, direction, compared: Boolean(previous) });
+const classifierFor = (source: ListSource) => { const matcher = brandMatcherFor(source.clientId); return (query: string) => matcher.classify(query); };
 export function saveCompleteList(meta: DatasetMeta, source: ListSource, rows: readonly KeyedRow[], previous: ReadonlyMap<string, KeyedRow>, shared: { key: string; rowKey: string }, totalRows = rows.length): StoredDataset {
-  const cells = listCells(source, previous); const order = listOrder(source, previous);
+  const shape = shapeOf(source); const cells = listCells(shape, previous, classifierFor(source)); const order = listOrder(shape, previous);
   // Keyword and page pairs are listed as Google sent them.
   const first = (limit: number) => (source.list === 'pairs' ? rows.slice(0, limit) : limit < rows.length ? firstRows(rows, limit, order) : [...rows].sort(order));
   return totalRows < LIST_ON_DEMAND ? saveDataset({ ...meta, shared, rows: first(rows.length).map(cells) }) : saveList({ ...meta, source, totalRows, preview: first(25).map(cells) });
@@ -207,11 +138,24 @@ export async function loadDatasetRows(dataset: StoredDataset): Promise<StoredDat
   const source = dataset.source as ListSource; const log = new GscRequestLog();
   return withLargeRequestSlot(async () => {
     const [current, before] = await Promise.all([fetchRows(log, source.current), source.previous ? fetchRows(log, source.previous) : null]);
-    const previous = new Map((before?.rows ?? []).map(row => [row.key, row])); const rows = [...current.rows];
-    if (source.sortBy === 'click_change' && before) rows.push(...lostRows(current.rows, before.rows));
-    if (source.list !== 'pairs') rows.sort(listOrder(source, previous));
-    return fillList(dataset, rows.map(listCells(source, previous)));
+    return fillList(dataset, completeList(shapeOf(source), current.rows, before?.rows ?? null, classifierFor(source)));
   });
 }
-/** Keywords of the earlier period that no longer appear: they have lost all their clicks. */
-export const lostRows = (current: readonly KeyedRow[], previous: readonly KeyedRow[]): KeyedRow[] => { const present = new Set(current.map(row => row.key)); return previous.filter(row => !present.has(row.key)).map(row => ({ key: row.key, clicks: 0, impressions: 0, ctr: 0, position: 0 })); };
+
+/**
+ * The parts of a complete list for the browser, which puts them together with `completeList`. Tens of
+ * thousands of rows need more processing than Cloudflare Workers Free allows for a request; passing on
+ * Google's answers needs almost none.
+ */
+export type ListPlan = { shape: ListShape; brand: BrandRules; rowLimit: number; maxPages: number };
+export function listPlan(dataset: StoredDataset): ListPlan | null {
+  if (!dataset.source) return null; const source = dataset.source as ListSource;
+  return { shape: shapeOf(source), brand: { ...brandMatcherFor(source.clientId).rules, note: '' }, rowLimit: rowLimit(), maxPages: maxPages() };
+}
+/** Google's own answer for one page of the list; null when there is no such page. */
+export async function listPage(dataset: StoredDataset, period: string, page: number): Promise<BodyInit | null> {
+  const source = dataset.source as ListSource | undefined; const params = period === 'current' ? source?.current : period === 'previous' ? source?.previous : null;
+  if (!params || !Number.isInteger(page) || page < 0 || page >= maxPages()) return null;
+  const body = { ...bodyOf(params), rowLimit: rowLimit(), startRow: page * rowLimit() };
+  return transport === defaultTransport ? (await request(body, true)).body : JSON.stringify(await transport(body));
+}

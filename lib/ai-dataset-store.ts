@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { csvChunks, sortedOrder } from './dataset-files';
 import { boundedStore, envNumber, estimateBytes, MB, stringBytes } from './memory-budget';
 
 /**
@@ -32,8 +33,10 @@ export type StoredDataset = DatasetMeta & { /** Set while the rows are not in me
 export type DatasetInput = DatasetMeta & { rows: DatasetRow[]; shared?: { key: string; rowKey: string } };
 /** How the rows of a complete list are retrieved again (lib/gsc-ai-tools.ts); finalized Search Console data does not change. */
 export type DatasetSource = Record<string, unknown> & { list: string };
-export type DatasetDescriptor = Omit<DatasetMeta, 'owner'> & { id: string; totalRows: number; preview: DatasetRow[] };
+/** `onDemand`: a complete list whose rows the browser puts together itself when they are wanted (lib/dataset-rows.ts). */
+export type DatasetDescriptor = Omit<DatasetMeta, 'owner'> & { id: string; totalRows: number; preview: DatasetRow[]; onDemand?: true };
 
+export { csvChunks };
 export const EXPIRED_MESSAGE = 'This report has expired. Ask the question again to refresh it.';
 export class DatasetTooLargeError extends Error { constructor() { super('This report is too large to prepare. Please choose a shorter period or add a filter.'); this.name = 'DatasetTooLargeError'; } }
 
@@ -194,44 +197,17 @@ export const deleteDatasetsOf = (owner: string) => store().deleteWhere(dataset =
 
 export function describeDataset(dataset: StoredDataset, previewRows = 25): DatasetDescriptor {
   const { id, kind, role, title, range, columns, coverage, totalRows } = dataset;
-  return { id, kind, role, title, range, columns, coverage, totalRows, preview: Array.from({ length: Math.min(previewRows, totalRows) }, (_, index) => dataset.rowAt(index)) };
+  return { id, kind, role, title, range, columns, coverage, totalRows, preview: Array.from({ length: Math.min(previewRows, totalRows) }, (_, index) => dataset.rowAt(index)), ...(dataset.source ? { onDemand: true as const } : {}) };
 }
 
 export function pageDataset(dataset: StoredDataset, offset: number, limit: number, sortKey?: string, direction: 'asc' | 'desc' = 'desc') {
   const safeOffset = Math.max(0, Math.floor(offset) || 0);
   const safeLimit = Math.min(Math.max(1, Math.floor(limit) || 25), 500);
   const total = dataset.totalRows;
-  let order: number[] | null = null;
-  if (sortKey && dataset.columns.some(column => column.key === sortKey)) {
-    const factor = direction === 'asc' ? 1 : -1;
-    const values = Array.from({ length: total }, (_, index) => dataset.cell(index, sortKey));
-    order = values.map((_, index) => index).sort((a, b) => {
-      const left = values[a]; const right = values[b];
-      if (left === right) return 0; if (left === null) return 1; if (right === null) return -1;
-      return (left > right ? 1 : -1) * factor;
-    });
-  }
+  const order = sortKey && dataset.columns.some(column => column.key === sortKey) ? sortedOrder(total, index => dataset.cell(index, sortKey), direction) : null;
   const rows: DatasetRow[] = [];
   for (let index = safeOffset; index < Math.min(safeOffset + safeLimit, total); index += 1) rows.push(dataset.rowAt(order ? order[index] : index));
   return { totalRows: total, offset: safeOffset, limit: safeLimit, rows };
-}
-
-function csvCell(value: DatasetCell) {
-  if (value === null) return '';
-  const text = String(value);
-  // Neutralize spreadsheet formula injection from query/page strings.
-  const safe = /^[=+\-@\t\r]/.test(text) && typeof value === 'string' ? `'${text}` : text;
-  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
-}
-
-/** The CSV in pieces, so a large download never needs the whole file in memory. */
-export function* csvChunks(dataset: StoredDataset, rowsPerChunk = 2000): Generator<string> {
-  yield dataset.columns.map(column => csvCell(column.label)).join(',');
-  for (let start = 0; start < dataset.totalRows; start += rowsPerChunk) {
-    let chunk = '';
-    for (let index = start; index < Math.min(start + rowsPerChunk, dataset.totalRows); index += 1) chunk += `\r\n${dataset.columns.map(column => csvCell(dataset.cell(index, column.key))).join(',')}`;
-    yield chunk;
-  }
 }
 
 export function datasetToCsv(dataset: StoredDataset) { return [...csvChunks(dataset)].join(''); }

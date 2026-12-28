@@ -397,7 +397,7 @@ async function main() {
       const context = loadContext(a.contextId, 'owner-a');
       assert(context?.deck?.layout && loadContext(a.contextId, 'owner-b') === null, 'stored answer (for PowerPoint) is owner-bound');
       const route = fs.readFileSync(path.join(process.cwd(), 'app', 'api', 'export', 'pptx', 'route.ts'), 'utf8');
-      assert(route.includes('requireAuth()') && route.includes('loadContext(body.contextId, (await getSessionOwner())') && route.includes("case 'data_table'") && route.includes('leadwalnut.png'), 'PowerPoint export: authenticated, owner-bound, exports the answer tables, LeadWalnut logo');
+      assert(route.includes('requireAuth()') && route.includes('loadContext(body.contextId, (await getSessionOwner())') && route.includes('deckPptx(') && fs.readFileSync(path.join(process.cwd(), 'lib', 'deck-pptx.ts'), 'utf8').includes("case 'data_table'") && route.includes('leadwalnut.png'), 'PowerPoint export: authenticated, owner-bound, exports the answer tables, LeadWalnut logo');
       const html = renderToStaticMarkup(<AskAiAnswer deck={a.deck} datasets={a.datasets} contextId={a.contextId} />);
       assert(html.includes(`id=${a.datasets[0].id}&amp;format=csv`) && html.includes('data-csv-scope="result"'), 'Download CSV links to the requested records');
       const askRoute = fs.readFileSync(path.join(process.cwd(), 'app', 'api', 'claude', 'ask', 'route.ts'), 'utf8');

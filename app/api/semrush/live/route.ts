@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { z } from 'zod';
+import * as z from 'zod/mini';
 import { retrieveSemrush, semrushRefreshStatus, SemrushLiveError } from '@/lib/semrush-live-service';
 import { requireAuth } from '@/lib/require-auth';
 
@@ -8,7 +8,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 90;
 
-const Body = z.object({ report: z.string().regex(/^[a-z_]{1,40}$/), period: z.string().regex(/^\d{4}-\d{2}$/).nullable().optional(), confirmUnits: z.number().int().positive().max(5000), /** From an Ask AI answer: the limit per question applies as well. */ fromQuestion: z.literal(true).optional() }).strict();
+const Body = z.strictObject({ report: z.string().check(z.regex(/^[a-z_]{1,40}$/)), period: z.optional(z.nullable(z.string().check(z.regex(/^\d{4}-\d{2}$/)))), confirmUnits: z.int().check(z.positive(), z.maximum(5000)), /** From an Ask AI answer: the limit per question applies as well. */ fromQuestion: z.optional(z.literal(true)) });
 const STATUS = { disabled: 403, permission: 403, budget: 409, confirmation: 409, validation: 400, provider: 502 } as const;
 const headers = { 'cache-control': 'private, no-store' };
 

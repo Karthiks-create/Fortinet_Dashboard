@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { z } from 'zod';
+import * as z from 'zod/mini';
 import { ahrefsErrorResponse } from '@/lib/ahrefs/http';
 import { refreshDataset, refreshStatus } from '@/lib/ahrefs/refresh';
 import { ahrefsPaidRequestsEnabled, ahrefsReportsEnabled, ahrefsSynthetic } from '@/lib/provider-access';
@@ -10,7 +10,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 90;
 
-const Body = z.object({ id: z.string().regex(/^[a-z-]{1,40}$/), confirmUnits: z.number().int().positive().max(5000), /** From an Ask AI answer: the limit per question applies as well. */ fromQuestion: z.literal(true).optional() }).strict();
+const Body = z.strictObject({ id: z.string().check(z.regex(/^[a-z-]{1,40}$/)), confirmUnits: z.int().check(z.positive(), z.maximum(5000)), /** From an Ask AI answer: the limit per question applies as well. */ fromQuestion: z.optional(z.literal(true)) });
 const off = () => NextResponse.json({ error: 'Paid Ahrefs requests are switched off.' }, { status: 403 });
 
 export async function GET() {

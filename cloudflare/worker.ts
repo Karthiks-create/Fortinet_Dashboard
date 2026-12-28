@@ -11,7 +11,8 @@ import { withRequest } from './next-headers';
 
 type Handler = (request: Request) => Promise<Response>;
 type RouteModule = Partial<Record<'GET' | 'POST', Handler>>;
-type Next = { fetch: (request: Request, env: unknown, ctx: unknown) => Promise<Response> };
+type Context = { waitUntil: (work: Promise<unknown>) => void };
+type Next = { fetch: (request: Request, env: unknown, ctx: Context) => Promise<Response> };
 
 // Loaded when first asked for, so that a request prepares only the code it uses.
 const ROUTES: Record<string, () => Promise<unknown>> = {
@@ -52,7 +53,12 @@ async function answer(request: Request, load: () => Promise<unknown>) {
 const worker: Next = {
   async fetch(request, env, ctx) {
     const { pathname } = new URL(request.url); const load = Object.hasOwn(ROUTES, pathname) ? ROUTES[pathname] : undefined;
-    if (load) return answer(request, load);
+    if (load) {
+      // Finished even when the browser has gone: work shared with other requests is not left hanging, and an answer
+      // of the AI provider that was paid for is still recorded in the spending ledger.
+      const work = answer(request, load); ctx.waitUntil(work);
+      return work;
+    }
     if (pathname === '/favicon.ico') return new Response(null, { status: 404, headers: { 'cache-control': 'public, max-age=86400' } });
     // @ts-ignore Exists after `npm run cf:build`.
     const next = (await import('../.open-next/worker.js')).default as Next;

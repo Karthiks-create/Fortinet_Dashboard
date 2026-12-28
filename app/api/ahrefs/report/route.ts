@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { z } from 'zod';
+import * as z from 'zod/mini';
 import { ahrefsErrorResponse } from '@/lib/ahrefs/http';
 import { resetAhrefsData } from '@/lib/ahrefs/datasets';
 import { AHREFS_REPORT_IDS, buildAhrefsReport } from '@/lib/ahrefs/reports';
@@ -11,7 +11,7 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-const Query = z.object({ report: z.enum(AHREFS_REPORT_IDS), start: z.string().max(10), end: z.string().max(10), device: z.enum(['desktop', 'mobile']).default('desktop'), category: z.string().regex(/^[a-z0-9-]{1,40}$/).optional(), refresh: z.enum(['1']).optional(), reload: z.enum(['1']).optional() });
+const Query = z.object({ report: z.enum(AHREFS_REPORT_IDS), start: z.string().check(z.maxLength(10)), end: z.string().check(z.maxLength(10)), device: z._default(z.enum(['desktop', 'mobile']), 'desktop'), category: z.optional(z.string().check(z.regex(/^[a-z0-9-]{1,40}$/))), refresh: z.optional(z.literal('1')), reload: z.optional(z.literal('1')) });
 
 /** Works on stored data and free positions only; it never makes a paid request. */
 export async function GET(req: Request) {
