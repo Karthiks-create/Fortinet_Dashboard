@@ -29,7 +29,8 @@ function startRequest<T>(url: string, errorMessage: string): InFlightEntry {
     if (!response.ok) throw new ReportRequestError(body.error ?? errorMessage, response.status, (body as { kind?: string }).kind);
     // Large reports are streamed as they are stored, so the server says in a header whether it reused one.
     const origin = response.headers?.get?.('x-data-origin');
-    if (origin && body && typeof body === 'object') Object.assign(body, { origin });
+    const fetchedAt = response.headers?.get?.('x-retrieved-at');
+    if (origin && body && typeof body === 'object') Object.assign(body, { origin, ...(fetchedAt ? { fetchedAt } : {}) });
     for (const [known, entry] of cache) if (entry.expires <= Date.now()) cache.delete(known);
     cache.set(url, { expires: Date.now() + maxAgeMs, value: body });
     return body;

@@ -1,0 +1,51 @@
+import { fetchJsonCached } from './client-response-cache';
+import { assembleGscReport, collectPages, mergeGroups, type GscListName, type GscParts, type GscPlan, type GscRow, type KeywordTimeline, type PagedRows, type RankingInterval } from './gsc-report';
+import { intervalRanges, rankingSummary, type TimelineGrain } from './gsc-timeline';
+
+/**
+ * Loads a Search Console report in parts, for the dashboard.
+ *
+ * A month of this property is more than 30 MB of rows. Hosting with a short processing limit per request
+ * cannot prepare that in one answer, so each request passes on one list, or 25,000 rows of it, and the
+ * report is put together here.
+ */
+export type GscReportRequest = { start: string; end: string; scope?: string; category?: string; fresh?: boolean; /** Counts of ranking keywords for each interval. */ timeline?: TimelineGrain; /** The lists the report uses; the others stay empty. */ lists: readonly GscListName[] };
+type Supplied = { origin?: 'live' | 'cache'; fetchedAt?: string };
+
+const AT_ONCE = 5;
+let active = 0; const waiting: (() => void)[] = [];
+async function slot<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  if (active >= AT_ONCE) await new Promise<void>(resolve => waiting.push(resolve)); else active += 1;
+  try { signal.throwIfAborted(); return await work(); } finally { const next = waiting.shift(); if (next) next(); else active -= 1; }
+}
+
+export async function loadGscReport(request: GscReportRequest, signal: AbortSignal) {
+  const supplied: Supplied[] = [];
+  const ask = async <T extends object>(part: string, period: { start: string; end: string }, more: Record<string, string> = {}) => {
+    const params = new URLSearchParams({ start: period.start, end: period.end, part, ...more });
+    if (request.scope) params.set('scope', request.scope); if (request.category) params.set('category', request.category); if (request.fresh && part !== 'plan') params.set('refresh', '1');
+    const body = await slot(signal, () => fetchJsonCached<T & Supplied>(`/api/gsc?${params}`, signal, 'Search Console request failed'));
+    if (part !== 'plan') supplied.push(body);
+    return body;
+  };
+  const period = { start: request.start, end: request.end };
+  const plan = await ask<GscPlan>('plan', period);
+  const list = async (part: GscListName): Promise<PagedRows> => mergeGroups(await Promise.all(Array.from({ length: plan.groups }, (_, group) =>
+    collectPages(async page => (await ask<{ rows?: GscRow[] }>(part, period, { group: String(group), page: String(page) })).rows ?? [], plan.rowLimit, plan.maxPages))));
+  const none: PagedRows = { rows: [], truncated: false, pages: 0 }; const optional = async (part: GscListName) => (request.lists.includes(part) ? list(part) : none);
+  const queries = optional('query');
+  const timeline = async (): Promise<KeywordTimeline | undefined> => {
+    if (!request.timeline) return undefined;
+    const { ranges, truncated } = intervalRanges(request.start, request.end, request.timeline);
+    const intervals = await Promise.all(ranges.map(async (interval): Promise<RankingInterval> => {
+      if (interval.start !== request.start || interval.end !== request.end) return ask<RankingInterval>('ranking', interval);
+      const all = await queries; return { ...interval, ...rankingSummary(all.rows), coverage: { rows: all.rows.length, pages: all.pages, truncated: all.truncated } };
+    }));
+    return { grain: request.timeline, intervals, truncated };
+  };
+  const [totals, date, query, page, pairs, device, country, keywordTimeline] = await Promise.all([optional('totals'), optional('date'), queries, optional('page'), optional('query,page'), optional('device'), optional('country'), timeline()]);
+  const parts: GscParts = { totals, date, query, page, 'query,page': pairs, device, country };
+  // The oldest part decides how recent the report is.
+  const fetchedAt = supplied.map(item => item.fetchedAt).filter((item): item is string => Boolean(item)).sort()[0] ?? new Date().toISOString();
+  return { ...assembleGscReport({ parts, period, plan, keywordTimeline, fetchedAt }), origin: supplied.every(item => item.origin === 'live') ? 'live' as const : 'cache' as const };
+}

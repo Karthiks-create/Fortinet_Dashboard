@@ -28,6 +28,7 @@
     "test:source-switching": "tsx scripts/test-source-switching.ts",
     "test:claude-budget": "tsx scripts/test-claude-budget-shared.ts",
     "test:gsc-scope": "tsx scripts/test-gsc-scope.tsx",
+    "test:gsc-parts": "tsx scripts/test-gsc-parts.ts",
     "test:data-sources": "tsx scripts/test-data-sources.tsx",
     "test:provider-reports": "tsx scripts/test-provider-reports.tsx",
     "test:reporting-periods": "tsx scripts/test-reporting-periods.ts",

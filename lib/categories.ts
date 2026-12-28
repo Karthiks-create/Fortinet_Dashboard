@@ -1,4 +1,7 @@
+import { ruleMatcher, type CategoryRule, type MatchOn } from './category-rule';
 import { DEFAULT_CLIENT_ID, loadClientConfig, type Category } from './client-config';
+
+export { ruleMatcher, type CategoryRule, type MatchOn };
 
 /**
  * Topics and website sections (config/clients/<id>.json, "categories").
@@ -12,7 +15,6 @@ import { DEFAULT_CLIENT_ID, loadClientConfig, type Category } from './client-con
  * Rules become RE2 expressions that Search Console applies itself, so totals are calculated by
  * Google for exactly the matching searches. The same expressions run here to check returned rows.
  */
-export type MatchOn = 'queries' | 'pages';
 /** A category by name, or a term nobody configured (matched literally and always disclosed as such). */
 export type ResolvedCategory = Category & { configured: boolean };
 
@@ -51,7 +53,6 @@ export function resolveCategory(name: string, clientId = DEFAULT_CLIENT_ID): Res
 /** Whether a category is matched on keywords or on pages. A website section has pages only. */
 export const matchedOn = (category: Category, wanted: MatchOn): MatchOn => (category.kind === 'section' ? 'pages' : wanted);
 
-export type CategoryRule = { on: MatchOn; include: string; exclude: string | null };
 /** One rule for any of the categories (all matched on the same thing). */
 export function categoryRule(categories: readonly Category[], on: MatchOn, related = false): CategoryRule {
   const flag = '(?i)';
@@ -62,13 +63,6 @@ export function categoryRule(categories: readonly Category[], on: MatchOn, relat
   const excluded = categories.length === 1 ? categories[0].excludeUrls : [];
   const urls = categories.flatMap(item => (item.kind === 'topic' ? item.urls : [])); const paths = categories.flatMap(item => item.paths);
   return { on, include: flag + any([...(urls.length ? [urlPattern(urls)] : []), ...(paths.length ? [pathPattern(paths)] : [])]), exclude: excluded.length ? flag + urlPattern(excluded) : null };
-}
-
-/** The same rule in JavaScript. */
-export function ruleMatcher(rule: CategoryRule): (text: string) => boolean {
-  const compile = (source: string) => new RegExp(source.replace(/^\(\?i\)/, ''), 'i');
-  const include = compile(rule.include); const exclude = rule.exclude ? compile(rule.exclude) : null;
-  return text => include.test(text) && !exclude?.test(text);
 }
 
 const quoted = (terms: string[]) => { const items = terms.map(term => `“${term}”`); return items.length > 1 ? `${items.slice(0, -1).join(', ')} or ${items.at(-1)}` : items[0]; };

@@ -15,6 +15,9 @@
   },
   "vars": {
     "SHARED_STORAGE": "redis",
+    // A Worker has 128 MB of memory in all; the defaults are meant for a server. Workers Free allows 64 variables and secrets together, and all 64 are in use.
+    "DASHBOARD_CACHE_MAX_MB": "24",
+    "GSC_CACHE_MAX_MB": "32",
     "DATA_REFRESH_SCHEDULE_ENABLED": "false",
     "AHREFS_SYNTHETIC_DATA": "false",
     "AHREFS_PAID_REQUESTS_ENABLED": "false",
