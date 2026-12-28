@@ -36,7 +36,10 @@ export class BrandMatcher {
     ].map(item => ({ ...item, re: new RegExp(`${START}${escape(item.term)}${END}`, 'iu') }));
     this.patterns = rules.inferredPatterns.map(item => ({ re: new RegExp(item.pattern, 'iu'), label: item.label }));
     // Whole words only, so an exclusion such as "fortune" never hides the misspelling "fortunet".
-    this.possible = new RegExp([...rules.brandNames, ...rules.productNames, ...rules.aliases, ...rules.misspellings].map(escape).concat(rules.inferredPatterns.map(item => `(?:${item.pattern})`)).join('|') || '(?!)', 'iu');
+    // A term that contains a shorter one ("fortigate" and "forti") adds nothing to this first test, only time.
+    const terms = [...new Set([...rules.brandNames, ...rules.productNames, ...rules.aliases, ...rules.misspellings].map(term => term.toLowerCase()))];
+    const shortest = terms.filter(term => !terms.some(other => other !== term && !/\s/.test(other) && term.includes(other)));
+    this.possible = new RegExp(shortest.map(escape).concat(rules.inferredPatterns.map(item => `(?:${item.pattern})`)).join('|') || '(?!)', 'iu');
     this.exclusions = rules.exclusions.map(term => new RegExp(`${START}${escape(term)}s?${END}`, 'iu'));
   }
 

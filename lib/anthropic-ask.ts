@@ -248,7 +248,9 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
     } catch (error) {
       if (error instanceof ServerBusyError || error instanceof DatasetTooLargeError || error instanceof DataSourceError) throw error;
       planned = false; planGap = gapFor(error);
-      if (session.outcomes.length) { intent = planIntent(intent, session.outcomes); recordIntent(); return withoutClaude(planGap, error); }
+      // The instructions for planning with every source did not fit; explaining the data that code retrieves needs far less.
+      if (error instanceof OversizedInputError && !session.outcomes.length) planGap = null;
+      if (session.outcomes.length) { intent = planIntent(intent, session.outcomes); recordIntent(); return withoutClaude(gapFor(error), error); }
       console.warn(`[claude] question read by code only (${planGap}):`, error instanceof BudgetBlockedError ? error.reason : error instanceof Error ? error.message : 'unknown error');
     }
     intent = readLiterally(intent); recordIntent();

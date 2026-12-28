@@ -127,6 +127,12 @@ async function main() {
       assert.deepEqual([failed.telemetry.ai, calls.create], ['failed', 1], 'not retried');
       for (const result of [large, budget, failed]) { assert.match(result.deck.answer!, /700 clicks/); assert.match(result.deck.notice!, /written insights/i); assert.ok(!/secret|narrow|token|rephrase|budget|credit|switched off/i.test(JSON.stringify([result.deck.notice, result.deck.answer]))); }
     });
+    await test('a plan that does not fit the input limit: the data code retrieved is explained instead', async () => {
+      counted = body => (/reporting agent/.test(JSON.stringify((body as { system: unknown }).system)) ? 9000 : 3000); reset();
+      const result = await answerWithClaude({ owner: 'o', prompt: 'Summarize the wobbling of search performance last month' }, { client });
+      assert.deepEqual([result.telemetry.ai, calls.create], ['used', 1]); assert.ok(!/not available for this much data/.test(result.deck.notice ?? '')); assert.match(result.deck.notice!, /wobbling/); counted = () => 1000;
+      const intent = ask('Which of these findings matters most and why?'); assert.deepEqual(intent.unresolved.words, []); assert.equal(needsClaude('Which of these findings matters most and why?', intent), true);
+    });
     await test('a data source failure is reported as one', async () => {
       clearGscCacheForTests(); setGscTransportForTests(() => Promise.reject(new Error('GSC 500 internal')));
       await assert.rejects(answerWithClaude({ owner: 'o', prompt: 'top 10 kws of last week' }, { client }), error => error instanceof DataSourceError && !/500/.test(error.message));
