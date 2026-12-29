@@ -9,7 +9,7 @@ type Range = { start: string; end: string }
 /** Filters of the GA4 and Ahrefs reports. */
 export type ProviderOptions = { compare?: 'previous' | 'year'; country?: string; device?: 'desktop' | 'mobile' | 'tablet'; sourceMedium?: string; channel?: string; event?: string; page?: string; category?: string; excludeChat?: boolean; excludePortal?: boolean }
 export type Filters = Range & { grain: Grain; semrushSnapshot?: 'historical' | 'current'; options?: ProviderOptions }
-export type Metric = { id: string; label: string; color: string; tint: string; icon: typeof Eye; unit: 'count' | 'percent' | 'rank'; lower?: boolean; description?: string }
+export type Metric = { id: string; label: string; color: string; tint: string; icon: typeof Eye; unit: 'count' | 'percent' | 'rank' | /** Milliseconds since 1970. */ 'date'; lower?: boolean; description?: string }
 export type Entry = { date: string; values: number[] }
 export type ReportRow = { name: string; url: string; urls?: string[]; category?: 'Cyberglossary' | 'Articles'; note?: string; values: number[] }
 export type Insight = { title: string; text: string }
@@ -58,7 +58,7 @@ export const longDate = (date: string) => toDate(date).toLocaleDateString('en-US
 export const rangeLabel = (range: Range) => formatRange(range)
 export const number = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 })
 export const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 })
-export const display = (value: number | null | undefined, metric: Metric | undefined, abbreviated = false) => !metric || value === null || value === undefined || !Number.isFinite(value) ? '—' : metric.unit === 'count'
+export const display = (value: number | null | undefined, metric: Metric | undefined, abbreviated = false) => !metric || value === null || value === undefined || !Number.isFinite(value) ? '—' : metric.unit === 'date' ? longDate(new Date(value).toISOString().slice(0, 10)) : metric.unit === 'count'
   ? (abbreviated && value >= 1000 && !(metric.lower && value < 100_000) ? compact.format(value) : number.format(value))
   : `${value.toFixed(2)}${metric.unit === 'percent' ? '%' : ''}`
 const colors = ['#176655', '#2f6fb0', '#b9722a', '#7953bd', '#247950']

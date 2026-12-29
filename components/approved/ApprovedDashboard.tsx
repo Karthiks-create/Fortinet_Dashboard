@@ -303,7 +303,7 @@ function DateRangeSelector({ value, onApply, source }: { value: Filters; onApply
   </details>
 }
 
-const unitOf = (metric: Metric) => metric.unit === 'rank' ? 'position' as const : metric.unit
+const unitOf = (metric: Metric) => metric.unit === 'rank' ? 'position' as const : metric.unit === 'date' ? 'count' as const : metric.unit
 
 /** Key figures side by side on one surface, each with its change in the metric's own terms (as in Ask AI). */
 /** An icon for what the metric measures, chosen by its name so every report uses the same one. */

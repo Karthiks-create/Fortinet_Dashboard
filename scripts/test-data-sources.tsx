@@ -5,10 +5,10 @@ import React from 'react'
 import { DataStatusControl, SyntheticBanner } from '../components/approved/DataStatusControl'
 import { datasetSheet, fileIntro, reportDatasets } from '../components/approved/DetailedPerformance'
 import { answerUpdated, sourceNotes } from '../lib/provider-deck'
-import { buildKeywordsReport, buildSearchMetricsReport, buildTrafficReport, comparablePeriod, firstDayNote, gscStatus, isEmptyPeriod, semrushStatus } from '../components/approved/liveBindings'
+import { buildKeywordsReport, buildSearchMetricsReport, buildTrafficReport, comparablePeriod, firstDayNote, gscStatus, isEmptyPeriod, semrushDates, semrushDay, semrushStatus } from '../components/approved/liveBindings'
 import { shareViews } from '../components/approved/PerformanceOverview'
 import { providerUrl, toProblem, toReport } from '../components/approved/providerBindings'
-import { type Filters } from '../components/approved/reportData'
+import { display, searchMetrics, type Filters } from '../components/approved/reportData'
 import { liveSources, reportPages, selectSource, sourceOptions } from '../components/approved/reportNavigation'
 import { refreshChoices } from '../components/approved/refreshChoices'
 import { adaptFilters, shortenedNote, withinSource } from '../components/approved/sourceFilters'
@@ -80,6 +80,11 @@ async function main() {
     const row = { clicks: 5, impressions: 100, ctr: 0.05, position: 4 }; const data = { totals: { date: '', ...row }, trend: [{ date: '2026-11-01', ...row }], queries: [{ query: 'q', ...row }], pages: [{ page: 'https://example.com/a', ...row }], countries: [], devices: [], fetchedAt: '2026-12-23T10:00:00Z', origin: 'live' as const }
     const traffic = buildTrafficReport(data, data, filters, range.start); assert.deepEqual(traffic.metrics.map(item => item.label), ['Organic Search Clicks', 'Impressions']); assert.deepEqual(traffic.totals, [5, 100]); assert(!/session|visit/i.test(traffic.metrics.map(item => item.label).join())); assert(reportDatasets(buildSearchMetricsReport(data, data, filters, range.start), filters).some(item => item.tab === 'Pages'))
     assert.equal(gscStatus(data, range).origin, 'live'); assert.equal(gscStatus({ ...data, origin: undefined }, range).origin, 'cache', 'unknown is never called live')
+  })
+  await test('Semrush dates: the ones it gives, by country or keyword; without one, the day of retrieval; files keep them as dates', () => {
+    const seconds = (day: string) => Date.parse(`${day}T21:30:00Z`) / 1000; const at = '2026-12-29T10:58:00Z'; assert.equal(semrushDay({ date: '20261228' }), Date.parse('2026-12-28')); assert.equal(semrushDay({ timestamp: String(seconds('2026-10-15')) }), Date.parse('2026-10-15')); assert(Number.isNaN(semrushDay({ url: 'x' })) && Number.isNaN(semrushDay({ timestamp: '' })))
+    assert.equal(semrushDates([{ date: '20261228' }, { date: '20261228' }], at), 'Semrush data of Dec 28, 2026.'); assert.equal(semrushDates([{ timestamp: seconds('2026-12-29') }, { timestamp: seconds('2026-10-15') }], at, true), 'Semrush last checked these keywords between Oct 15, 2026 and Dec 29, 2026.'); assert.equal(semrushDates([{ url: 'x' }], at), 'Latest data available on Dec 29, 2026.')
+    const checked = { ...searchMetrics[0], id: 'last-checked', label: 'Last Checked', unit: 'date' as const }; assert.equal(display(Date.parse('2026-12-05'), checked), 'Dec 5, 2026'); assert.equal(display(Number.NaN, checked), '—'); assert.deepEqual(datasetSheet({ tab: 'Lost', title: 'Lost keywords', nameLabel: 'Keyword', metrics: [checked], rows: [{ name: 'a', url: '', values: [Date.parse('2026-12-05')] }] }).rows, [['Keyword', 'Last Checked'], ['a', '2026-12-05']])
   })
   await test('Semrush: stored unless it was retrieved in this view after a confirmation', () => {
     const item = { snapshotType: 'historical' as const, reportingPeriod: '2026-11', retrievedAt: '2026-12-12T08:21:11Z' }; const stored = semrushStatus([item], null); assert.equal(stored.origin, 'stored'); assert.equal(stored.reportingDate, 'November 2026'); assert.equal(stored.retrievedAt, item.retrievedAt); assert.equal(updatedText(stored, UTC), 'Updated Dec 12, 2026'); const current = { ...item, snapshotType: 'current' as const, reportingPeriod: null }; assert.equal(semrushStatus([current], null).origin, 'stored'); assert.equal(semrushStatus([current], null).reportingDate, 'Latest available data'); assert.equal(semrushStatus([current], item.retrievedAt).origin, 'live')

@@ -20,16 +20,16 @@ const DAY = 24 * 60 * 60_000;
 type Plan = { report: SemrushReport; title: string; /** Rows of the latest data, and of a past month. */ rows: number; past?: number; sort?: string; columns: string[]; extra?: Record<string, unknown> };
 const BANDS = ['positions_1_3', 'positions_4_10', 'positions_11_20', 'positions_21_30', 'positions_31_40', 'positions_41_50', 'positions_51_60', 'positions_61_70', 'positions_71_80', 'positions_81_90', 'positions_91_100'];
 const TOTALS = ['rank', 'organic_keywords', 'organic_traffic', 'organic_traffic_cost'];
-const change = (kind: 'new' | 'lost' | 'rise' | 'fall', title: string): Plan => ({ report: 'resource_organic', title: `${title} (20 rows)`, rows: 20, sort: 'traffic_desc', columns: ['keyword', 'position', 'previous_position', 'position_difference', 'volume', 'url', 'traffic_share'], extra: { display_positions: kind } });
+const change = (kind: 'new' | 'lost' | 'rise' | 'fall', title: string): Plan => ({ report: 'resource_organic', title: `${title} (20 rows)`, rows: 20, sort: 'traffic_desc', columns: ['keyword', 'position', 'previous_position', 'position_difference', 'volume', 'url', 'traffic_share', 'timestamp'], extra: { display_positions: kind } });
 const PLANS = {
   domain_rank: { report: 'domain_rank', title: 'Domain overview and ranking distribution', rows: 1, past: 1, columns: ['domain', ...TOTALS, ...BANDS] },
   resource_rank_history: { report: 'resource_rank_history', title: 'Monthly history (13 months)', rows: 13, sort: 'date_desc', columns: ['date', ...TOTALS, ...BANDS] },
-  resource_organic: { report: 'resource_organic', title: 'Organic keywords (100 rows)', rows: 100, past: 5, sort: 'traffic_desc', columns: ['keyword', 'position', 'previous_position', 'position_difference', 'volume', 'cpc', 'url', 'traffic', 'traffic_share', 'traffic_cost_share', 'competitive_density', 'results'] },
+  resource_organic: { report: 'resource_organic', title: 'Organic keywords (100 rows)', rows: 100, past: 5, sort: 'traffic_desc', columns: ['keyword', 'position', 'previous_position', 'position_difference', 'volume', 'cpc', 'url', 'traffic', 'traffic_share', 'traffic_cost_share', 'competitive_density', 'results', 'timestamp'] },
   resource_organic_new: change('new', 'New keywords'), resource_organic_lost: change('lost', 'Lost keywords'), resource_organic_rise: change('rise', 'Improved keywords'), resource_organic_fall: change('fall', 'Declined keywords'),
   resource_organic_unique: { report: 'resource_organic_unique', title: 'Top organic pages (50 rows)', rows: 50, past: 5, sort: 'traffic_desc', columns: ['url', 'keywords_count', 'traffic', 'traffic_share'] },
   domain_organic_subdomains: { report: 'domain_organic_subdomains', title: 'Subdomains (10 rows)', rows: 10, past: 5, sort: 'traffic_desc', columns: ['url', 'keywords_count', 'traffic', 'traffic_share'] },
   domain_organic_organic: { report: 'domain_organic_organic', title: 'Organic competitors (10 rows)', rows: 10, past: 5, sort: 'common_keywords_desc', columns: ['domain', 'competition_level', 'common_keywords', 'organic_keywords', 'organic_traffic', 'organic_traffic_cost', 'paid_keywords'] },
-  domain_ranks: { report: 'domain_ranks', title: 'Countries (10 rows)', rows: 10, sort: 'organic_traffic_desc', columns: ['database', 'domain', ...TOTALS] },
+  domain_ranks: { report: 'domain_ranks', title: 'Countries (10 rows)', rows: 10, sort: 'organic_traffic_desc', columns: ['database', 'date', 'domain', ...TOTALS] },
   domain_domains: { report: 'domain_domains', title: 'Keywords of competitors only (15 rows)', rows: 15, sort: 'volume_desc', columns: ['keyword', 'position_domain_1', 'position_domain_2', 'position_domain_3', 'position_domain_4', 'position_domain_5', 'volume', 'cpc'] },
 } satisfies Record<string, Plan>;
 export type SemrushDataset = keyof typeof PLANS;

@@ -1,7 +1,7 @@
 ﻿'use client';
 import { countryName } from '@/lib/country-names';
 import { useEffect, useRef, useState } from 'react';
-import { searchMetrics, type Filters, type Report } from './reportData';
+import { longDate, searchMetrics, type Filters, type Metric, type Report } from './reportData';
 import { isHighImpressionLowCtr, lowCtrCriteria } from '@/lib/low-ctr';
 import type { DataStatus } from '@/lib/data-status';
 import type { SemrushRefreshStatus } from '@/lib/semrush-live-service';
@@ -235,7 +235,7 @@ export function useLiveReport(filters:Filters, enabled:boolean, mode: 'keywords'
   return {report,problem,missing,loading,loadedFilters,refresh:(fresh = false)=>{ invalidateCachedJson('/api/gsc?'); renew.current = fresh; setRevision(v=>v+1); }};
 }
 
-const semrushMetric = (id: string, label: string, color: string, lower = false, unit: 'count'|'percent'|'rank' = 'count', description?: string) => ({ ...searchMetrics[0], id, label, color, tint: '#f4f0ff', lower, unit, description });
+const semrushMetric = (id: string, label: string, color: string, lower = false, unit: Metric['unit'] = 'count', description?: string) => ({ ...searchMetrics[0], id, label, color, tint: '#f4f0ff', lower, unit, description });
 function semrushValue(row: Record<string, unknown> | undefined, key: string) {
   if (!row) return Number.NaN;
   const value = key === 'organic_cost' ? row.organic_cost ?? row.organic_traffic_cost : row[key];
@@ -271,6 +271,13 @@ type SemrushSnapshotResponse = {
 };
 /** A value the snapshot does not contain is not zero. */
 const figure = (row: Record<string, unknown>, ...names: string[]) => { const raw = names.map(name => row[name]).find(value => value !== undefined && value !== null && value !== ''); return raw === undefined ? Number.NaN : Number(raw); };
+/** The day Semrush gives for a row: "date" of a country or month, "timestamp" (seconds) of a keyword. Not every list has one. */
+export const semrushDay = (row: Record<string, unknown>) => { const digits = String(row.date ?? '').replace(/-/g, ''); const seconds = Number(row.timestamp); return /^\d{8}$/.test(digits) ? Date.parse(`${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`) : seconds > 1e9 ? Math.floor(seconds / 86_400) * 86_400_000 : Number.NaN; };
+/** What the dates of a list of the latest data are; without dates of its own, the day it was retrieved. */
+export function semrushDates(rows: Record<string, unknown>[], retrievedAt: string, keywords = false) {
+  const days = rows.map(semrushDay).filter(Number.isFinite); const day = (value: number) => longDate(new Date(value).toISOString().slice(0, 10)); const first = day(days.length ? Math.min(...days) : Date.parse(retrievedAt)); const last = days.length ? day(Math.max(...days)) : first;
+  return !days.length ? `Latest data available on ${first}.` : `${keywords ? 'Semrush last checked these keywords' : 'Semrush data'} ${first === last ? `${keywords ? 'on' : 'of'} ${first}` : `${keywords ? 'between' : 'from'} ${first} ${keywords ? 'and' : 'to'} ${last}`}.`;
+}
 const monthName = (value: string) => new Date(`${value}-01T00:00:00Z`).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
 /** Snapshots are saved copies. Only a snapshot retrieved by a confirmed request in this view counts as live. */
 export function semrushStatus(source: Pick<SemrushSnapshotResponse['periods'][number], 'snapshotType' | 'reportingPeriod' | 'retrievedAt' | 'oldestRetrievedAt'>[], liveAt: string | null): DataStatus {
@@ -328,7 +335,7 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
         return Number.isFinite(value);
       }));
       if (!supported.length) throw new ReportRequestError('No Semrush data is available for this selection.', 503);
-      const positionOneOf = (item: SemrushSnapshotResponse['periods'][number]) => semrushPositionOne(keywordsOf(item).map(row => ({ position: row.position === null || row.position === '' ? undefined : Number(row.position) })));
+      const positionOneOf = (item: SemrushSnapshotResponse['periods'][number]) => semrushPositionOne(keywordsOf(item).filter((row, index, all) => all.findIndex(other => other.keyword === row.keyword && Number(other.position) === Number(row.position)) === index).map(row => ({ position: row.position === null || row.position === '' ? undefined : Number(row.position) })));
       const positionOneSample = mode === 'keywords' ? positionOneOf(source.at(-1)!) : null;
       const isCurrentOnly = source.length === 1 && source[0].snapshotType === 'current';
       const entries = source.map(item => {
@@ -344,20 +351,21 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
         .map(([name, ranges, color]) => ({ name, color, value: ranges.reduce((sum, range) => sum + Number(source.at(-1)?.data?.[0]?.[`positions_${range}`] ?? 0), 0) }))
         .filter(item => item.value > 0);
       // A list that Semrush did not mark as complete: the table says how many records it shows.
-      const listNote = (coverage: string | undefined, rows: number, month?: string | null) => tableNote(coverage !== 'complete' && showing(rows), source.length > 1 && Boolean(month) && `Figures for ${monthName(month!)}.`);
+      const listNote = (coverage: string | undefined, rows: number, month?: string | null, dates?: string | false) => tableNote(coverage !== 'complete' && showing(rows), dates ?? false, source.length > 1 && Boolean(month) && `Figures for ${monthName(month!)}.`);
       const coverageDataset = newest.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'resource_organic_unique');
       const subdomainDataset = newest.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'domain_organic_subdomains');
       const competitorDataset = newest.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'domain_organic_organic');
       const dataset = (id: string) => newest.flatMap(item => item.datasets ?? []).find(item => item.report === id && item.rows.length);
+      const datesOf = (item: { rows: Record<string, unknown>[]; retrievedAt: string }, keywords = false) => isCurrentOnly && semrushDates(item.rows, item.retrievedAt, keywords); const checked = semrushMetric('last-checked', 'Last Checked', '#64748b', false, 'date', 'The day Semrush last checked this keyword.');
       const positionColumns = [semrushMetric('change-position', 'Position', '#7953bd', true), semrushMetric('change-previous', 'Previous Position', '#a0640b', true), semrushMetric('change-volume', 'Search Volume', '#17796a')];
-      const changeTables = ([['new', 'New keywords'], ['lost', 'Lost keywords'], ['rise', 'Improved keywords'], ['fall', 'Declined keywords']] as const).flatMap(([kind, title]) => { const found = dataset(`resource_organic_${kind}`); return found ? [{ title, note: listNote(found.coverage, found.rows.length, found.reportingPeriod), metrics: positionColumns, rows: found.rows.map(row => ({ name: String(row.keyword ?? ''), url: String(row.url ?? ''), values: [kind === 'lost' ? Number.NaN : figure(row, 'position') || Number.NaN, kind === 'new' ? Number.NaN : figure(row, 'previous_position') || Number.NaN, figure(row, 'search_volume', 'volume')] })) }] : []; });
+      const changeTables = ([['new', 'New keywords'], ['lost', 'Lost keywords'], ['rise', 'Improved keywords'], ['fall', 'Declined keywords']] as const).flatMap(([kind, title]) => { const found = dataset(`resource_organic_${kind}`); const dated = found?.rows.some(row => Number.isFinite(semrushDay(row))); return found ? [{ title, tab: title.replace(' keywords', ''), nameLabel: 'Keyword', showUrl: true, note: listNote(found.coverage, found.rows.length, found.reportingPeriod, datesOf(found, true)), metrics: dated ? [...positionColumns, checked] : positionColumns, rows: found.rows.map(row => ({ name: String(row.keyword ?? ''), url: String(row.url ?? ''), values: [kind === 'lost' ? Number.NaN : figure(row, 'position') || Number.NaN, kind === 'new' ? Number.NaN : figure(row, 'previous_position') || Number.NaN, figure(row, 'search_volume', 'volume'), ...(dated ? [semrushDay(row)] : [])] })) }] : []; });
       const history = dataset('resource_rank_history'); const countries = dataset('domain_ranks'); const gap = dataset('domain_domains'); const totalsColumns = [semrushMetric('table-keywords', 'Ranking Keywords', '#17796a'), semrushMetric('table-traffic', 'Estimated Traffic', '#078887'), semrushMetric('table-rank', 'Semrush Rank', '#7953bd', true)]; const totalsOf = (row: Record<string, unknown>) => [figure(row, 'organic_keywords'), figure(row, 'organic_traffic'), figure(row, 'rank')];
       const monthOf = (row: Record<string, unknown>) => { const digits = String(row.date ?? '').replace(/-/g, ''); return /^\d{8}$/.test(digits) ? `${digits.slice(0, 4)}-${digits.slice(4, 6)}` : ''; }; const months = (history?.rows ?? []).filter(row => monthOf(row) && monthOf(row) < history!.retrievedAt.slice(0, 7)).sort((a, b) => monthOf(b).localeCompare(monthOf(a)));
       const rivals = [...new Set((gap?.rows ?? []).flatMap(row => Object.keys(row).filter(key => key.startsWith('position:'))))];
       const widerTables = [
-        months.length ? { title: 'Estimates by month', nameLabel: 'Month', metrics: totalsColumns, rows: months.map(row => ({ name: monthName(monthOf(row)), url: '', values: totalsOf(row) })) } : null,
-        countries ? { title: 'Estimates by country', nameLabel: 'Country', note: listNote(countries.coverage, countries.rows.length), metrics: totalsColumns, rows: countries.rows.map(row => ({ name: semrushCountry(String(row.database ?? '')), url: '', values: totalsOf(row) })) } : null,
-        gap && mode === 'search' ? { title: 'Keywords only competitors rank for', note: listNote(gap.coverage, gap.rows.length), metrics: [...rivals.map((key, index) => semrushMetric(`gap-${index}`, `Position of ${key.slice('position:'.length)}`, '#7953bd', true)), semrushMetric('gap-volume', 'Search Volume', '#17796a')], rows: gap.rows.map(row => ({ name: String(row.keyword ?? ''), url: '', values: [...rivals.map(key => figure(row, key) || Number.NaN), figure(row, 'search_volume')] })) } : null,
+        months.length ? { title: 'Estimates by month', tab: 'Months', nameLabel: 'Month', metrics: totalsColumns, rows: months.map(row => ({ name: monthName(monthOf(row)), url: '', values: totalsOf(row) })) } : null,
+        countries ? { title: 'Estimates by country', tab: 'Countries', nameLabel: 'Country', note: listNote(countries.coverage, countries.rows.length, null, datesOf(countries)), metrics: totalsColumns, rows: countries.rows.map(row => ({ name: semrushCountry(String(row.database ?? '')), url: '', values: totalsOf(row) })) } : null,
+        gap && mode === 'search' ? { title: 'Keywords only competitors rank for', tab: 'Keyword gap', nameLabel: 'Keyword', note: listNote(gap.coverage, gap.rows.length), metrics: [...rivals.map((key, index) => semrushMetric(`gap-${index}`, `Position of ${key.slice('position:'.length)}`, '#7953bd', true)), semrushMetric('gap-volume', 'Search Volume', '#17796a')], rows: gap.rows.map(row => ({ name: String(row.keyword ?? ''), url: '', values: [...rivals.map(key => figure(row, key) || Number.NaN), figure(row, 'search_volume')] })) } : null,
       ].filter(item => item !== null);
       // Only columns the snapshot contains: a missing value is not zero.
       const keywordColumns = ([
@@ -369,7 +377,8 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
         [['traffic_cost'], semrushMetric('keyword-traffic-cost', 'Traffic Cost', '#d39a2c')],
         [['competition'], semrushMetric('keyword-competition', 'Competition', '#64748b', false, 'rank')],
         [['number_of_results', 'results'], semrushMetric('keyword-results', 'Number of Results', '#7953bd')],
-      ] as const).map(([keys, metric]) => ({ metric, value: (row: Record<string, unknown>) => { const raw = keys.map(key => row[key]).find(item => item !== undefined && item !== null && item !== ''); return raw === undefined ? Number.NaN : Number(raw); } })).filter(column => keywordRows.some(row => Number.isFinite(column.value(row))));
+        [['timestamp'], checked],
+      ] as const).map(([keys, metric]) => ({ metric, value: (row: Record<string, unknown>) => { if (metric === checked) return semrushDay(row); const raw = keys.map(key => row[key]).find(item => item !== undefined && item !== null && item !== ''); return raw === undefined ? Number.NaN : Number(raw); } })).filter(column => keywordRows.some(row => Number.isFinite(column.value(row))));
       const keywordTableMetrics = keywordRows.length ? keywordColumns.map(column => column.metric) : undefined;
       const trafficTableMetrics = coverageDataset?.rows.length ? [semrushMetric('page-keywords', 'Ranking Keywords', '#17796a'), semrushMetric('page-traffic', 'Estimated Traffic', '#078887'), semrushMetric('page-traffic-share', 'Traffic Share', '#a0640b', false, 'percent')] : undefined;
       const subdomainMetrics = subdomainDataset?.rows.length ? [semrushMetric('subdomain-keywords', 'Ranking Keywords', '#17796a'), semrushMetric('subdomain-traffic', 'Estimated Traffic', '#078887'), semrushMetric('subdomain-share', 'Traffic Share', '#a0640b', false, 'percent')] : undefined;
@@ -383,22 +392,22 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
           ? coverageDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown page'), url: String(row.url ?? ''), values: [figure(row, 'keywords_count', 'number_of_keywords'), figure(row, 'traffic', 'organic_traffic'), figure(row, 'traffic_share')] }))
           : entries.map(entry => ({ name: isCurrent ? 'Latest' : entry.date.slice(0, 7), url: '', values: entry.values }));
       const supplementalTables = mode !== 'keywords' ? [
-        coverageDataset?.rows.length && trafficTableMetrics ? { title: 'Top organic landing pages', note: listNote(coverageDataset.coverage, coverageDataset.rows.length, coverageDataset.reportingPeriod), metrics: trafficTableMetrics, rows: coverageDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown page'), url: String(row.url ?? ''), values: [figure(row, 'keywords_count', 'number_of_keywords'), figure(row, 'traffic', 'organic_traffic'), figure(row, 'traffic_share')] })) } : null,
-        subdomainDataset?.rows.length && subdomainMetrics ? { title: 'Top organic subdomains', note: listNote(subdomainDataset.coverage, subdomainDataset.rows.length, subdomainDataset.reportingPeriod), metrics: subdomainMetrics, rows: subdomainDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown subdomain'), url: String(row.url ?? ''), values: [figure(row, 'keywords_count', 'number_of_keywords'), figure(row, 'traffic', 'organic_traffic'), figure(row, 'traffic_share')] })) } : null,
-        competitorDataset?.rows.length && competitorMetrics ? { title: 'Organic competitors', note: listNote(competitorDataset.coverage, competitorDataset.rows.length, competitorDataset.reportingPeriod), metrics: competitorMetrics, rows: competitorDataset.rows.map(row => ({ name: String(row.domain ?? 'Unknown domain'), url: String(row.domain ?? ''), values: [figure(row, 'common_keywords'), figure(row, 'organic_keywords'), figure(row, 'organic_traffic')] })) } : null,
+        coverageDataset?.rows.length && trafficTableMetrics ? { title: 'Top organic landing pages', note: listNote(coverageDataset.coverage, coverageDataset.rows.length, coverageDataset.reportingPeriod, datesOf(coverageDataset)), metrics: trafficTableMetrics, rows: coverageDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown page'), url: String(row.url ?? ''), values: [figure(row, 'keywords_count', 'number_of_keywords'), figure(row, 'traffic', 'organic_traffic'), figure(row, 'traffic_share')] })) } : null,
+        subdomainDataset?.rows.length && subdomainMetrics ? { title: 'Top organic subdomains', note: listNote(subdomainDataset.coverage, subdomainDataset.rows.length, subdomainDataset.reportingPeriod, datesOf(subdomainDataset)), metrics: subdomainMetrics, rows: subdomainDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown subdomain'), url: String(row.url ?? ''), values: [figure(row, 'keywords_count', 'number_of_keywords'), figure(row, 'traffic', 'organic_traffic'), figure(row, 'traffic_share')] })) } : null,
+        competitorDataset?.rows.length && competitorMetrics ? { title: 'Organic competitors', note: listNote(competitorDataset.coverage, competitorDataset.rows.length, competitorDataset.reportingPeriod, datesOf(competitorDataset)), metrics: competitorMetrics, rows: competitorDataset.rows.map(row => ({ name: String(row.domain ?? 'Unknown domain'), url: String(row.domain ?? ''), values: [figure(row, 'common_keywords'), figure(row, 'organic_keywords'), figure(row, 'organic_traffic')] })) } : null,
         ...widerTables,
       ].filter(Boolean) as Array<{ title: string; nameLabel?: string; note?: string; rows: { name: string; url: string; values: number[] }[]; metrics: typeof metrics }> : changeTables.length ? changeTables : undefined;
       const newestRow = source.at(-1)!.data?.[0]; const ranked = Number(newestRow?.distribution_total); const estimated = semrushValue(newestRow, 'organic_keywords'); const visits = semrushValue(newestRow, 'organic_traffic');
       const estimates = [Number.isFinite(visits) && `${whole(visits)} organic visits`, Number.isFinite(estimated) && `${whole(estimated)} ranking keywords`].filter(Boolean).join(' and ');
       setReport({
         status: semrushStatus(source, liveAt), ...(mode === 'search' ? { subject: 'Search Visibility' } : {}),
-        kind: mode === 'keywords' ? 'Keywords' : 'Traffic', metrics, totals: latest, previous: mode === 'keywords' ? [null, ...supported.map(() => null)] : supported.map(() => null), now: entries, before: [],
+        kind: mode === 'keywords' ? 'Keywords' : 'Traffic', shareUnit: 'Keywords in the listed countries', metrics, totals: latest, previous: mode === 'keywords' ? [null, ...supported.map(() => null)] : supported.map(() => null), now: entries, before: [],
         rows: tableRows,
         keywordRows: mode === 'keywords' && keywordRows.length ? tableRows : undefined,
         supplementalTables,
         tableMetrics: mode === 'traffic' ? trafficTableMetrics : keywordTableMetrics,
         bands: bands.length ? bands : undefined, ...(bands.length ? { bandNote: ranked > 0 && ranked < estimated ? `Keywords by position. Semrush gives a position for ${whole(ranked)} of ${whole(estimated)} keywords.` : 'Keywords by position.' } : {}),
-        tableNote: mode === 'traffic' ? (coverageDataset ? listNote(coverageDataset.coverage, coverageDataset.rows.length, coverageDataset.reportingPeriod) : undefined) : listed ? listNote(listed.coverage, keywordRows.length, listed.reportingPeriod) : undefined,
+        tableNote: mode === 'traffic' ? (coverageDataset ? listNote(coverageDataset.coverage, coverageDataset.rows.length, coverageDataset.reportingPeriod, datesOf(coverageDataset)) : undefined) : listed ? listNote(listed.coverage, keywordRows.length, listed.reportingPeriod, datesOf({ rows: keywordRows, retrievedAt: String(keywordRows[0]._retrieved_at ?? listed.retrievedAt) }, true)) : undefined,
         notices: ['Semrush figures are third-party estimates for organic search. They are not measured clicks or sessions.', ...(source.some(item => item.coverage !== 'complete') ? ['The key metrics cover the whole website. The tables show the available records, not every keyword or page.'] : [])],
         insights: estimates ? [{ title: 'Semrush estimate', text: `Semrush estimates ${estimates}${isCurrent ? '' : ` for ${monthName(source.at(-1)!.reportingPeriod!)}`}.` }] : [],
         disclaimer: 'Semrush estimates · not measured clicks or sessions',

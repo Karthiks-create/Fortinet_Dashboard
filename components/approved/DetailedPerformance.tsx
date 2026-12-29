@@ -37,7 +37,7 @@ export function datasetSheet(dataset: ReportDataset, intro: string[] = []): Shee
   const withUrl = dataset.showUrl && dataset.rows.some(row => row.url)
   const noteLabel = dataset.byDate ? undefined : dataset.noteLabel
   const header = [dataset.nameLabel, ...(dataset.byDate ? ['Coverage'] : []), ...(noteLabel ? [noteLabel] : []), ...(dataset.showCategory ? ['Content type'] : []), ...dataset.metrics.map(metric => metric.unit === 'percent' && !/%/.test(metric.label) ? `${metric.label} (%)` : metric.label), ...(withUrl ? ['Page'] : [])]
-  const rows: SheetCell[][] = dataset.rows.map(row => [row.name, ...(dataset.byDate ? [row.note ?? 'Complete'] : []), ...(noteLabel ? [row.note ?? ''] : []), ...(dataset.showCategory ? [row.category ?? 'Other'] : []), ...row.values, ...(withUrl ? [(row.urls?.length ? row.urls : [row.url]).join('\n')] : [])])
+  const rows: SheetCell[][] = dataset.rows.map(row => [row.name, ...(dataset.byDate ? [row.note ?? 'Complete'] : []), ...(noteLabel ? [row.note ?? ''] : []), ...(dataset.showCategory ? [row.category ?? 'Other'] : []), ...row.values.map((value, index) => dataset.metrics[index]?.unit === 'date' && Number.isFinite(value) ? new Date(value).toISOString().slice(0, 10) : value), ...(withUrl ? [(row.urls?.length ? row.urls : [row.url]).join('\n')] : [])])
   return { name: dataset.tab, intro: [...intro, ...(dataset.note ? [`Note: ${dataset.note}`] : [])], rows: [header, ...rows] }
 }
 

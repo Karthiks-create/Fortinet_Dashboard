@@ -4,7 +4,8 @@
 
 - Reports and Ask AI read stored Semrush data only. Opening a page, changing a filter or date, exporting and asking a question never make a Semrush request.
 - New data is requested one dataset at a time, in the Refresh menu of a report. This needs the four `SEMRUSH_…` switches, administrator access (`ADMIN_REFRESH_PASSWORD`), an account balance confirmed less than 15 minutes ago, enough units under the limits, and a confirmation of the highest cost. A failed request is not repeated, and the stored data stays as it was.
-- Limits: 5,000 units a month (10,000 in December 2026 only), 2,500 a day, 1,200 per request. Units are reserved in the ledger before a request and settled with the actual cost afterwards.
+- Limits: 5,000 units a month (10,000 in December 2026 only), 2,500 a day, 1,200 per request. Units are reserved in the ledger before a request and settled with the actual cost afterwards. On December 29, 2026 only, 3,500 units a day were approved and 2,910 used.
+- Dates: Semrush gives a date for each country and the day it last checked each keyword, and the tables show them. Pages, subdomains, competitors and the domain overview have none; their tables name the day of retrieval.
 
 ## Retention
 
