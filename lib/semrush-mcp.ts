@@ -9,20 +9,11 @@ export type SemrushMcpErrorDetails = {
   apiUnitsLeft?: number;
   billingStatus?: 'reported' | 'unknown';
 };
-function findUsage(value: unknown): { api_units?: number; api_units_left?: number } {
-  if (!value || typeof value !== 'object') return {};
-  if (Array.isArray(value)) return value.reduce<{ api_units?: number; api_units_left?: number }>((found, item) => ({ ...found, ...findUsage(item) }), {});
-  const object = value as Json;
-  if (object.usage && typeof object.usage === 'object') return findUsage(object.usage);
-  if (object.metadata && typeof object.metadata === 'object') return findUsage(object.metadata);
-  if (typeof object.api_units === 'number' || typeof object.api_units_left === 'number') return { ...(Number.isInteger(object.api_units) ? { api_units: object.api_units as number } : {}), ...(Number.isInteger(object.api_units_left) ? { api_units_left: object.api_units_left as number } : {}) };
-  return Object.values(object).reduce<{ api_units?: number; api_units_left?: number }>((found, item) => ({ ...found, ...findUsage(item) }), {});
-}
-
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { dataPath } from './persistent-data';
-import { assertSemrushRequestAllowed, semrushBalance, semrushBalanceIsSeparate, SemrushBudgetError, semrushFingerprint, semrushLedger, semrushLimits } from './semrush-budget';
+import { answerUsage } from './semrush-balance';
+import { assertSemrushRequestAllowed, semrushExpectedBalance, SemrushBudgetError, semrushFingerprint, semrushLedger } from './semrush-budget';
 import { serverless } from './shared-store';
 import type { Outcome } from './unit-ledger';
 
@@ -113,20 +104,21 @@ export class SemrushMcpClient {
   /**
    * The only way to a paid Semrush request. The highest possible cost is reserved in the shared ledger
    * before it is sent, and corrected to the reported cost afterwards. It is never sent a second time.
+   * The reported balance is compared with the confirmed one in the same step.
    */
   async executeReport(report: string, arguments_: Json, options: { confirmedUnits: number; saveDiagnostic?: boolean; interactionId?: string }) {
     const maximum = assertSemrushRequestAllowed(report, arguments_);
     if (options.confirmedUnits !== maximum) throw new SemrushBudgetError('cost not confirmed', `This request uses up to ${maximum} Semrush units and needs a confirmation of that amount.`);
+    const providerReadAt = new Date().toISOString(); const providerRemaining = await semrushExpectedBalance();
     const tools = await this.listTools(); // free, and shows that the connection works before anything is reserved
     if (!tools.some(tool => tool.name === 'execute_report')) throw new SemrushMcpError('Semrush execute_report was not discovered.');
-    const providerReadAt = new Date().toISOString(); const providerRemaining = await semrushBalance();
     const entry = await semrushLedger.reserve({ fingerprint: semrushFingerprint(report, arguments_), endpoint: report, maximum, providerRemaining, providerReadAt, refresh: true, ...(options.interactionId ? { interactionId: options.interactionId } : {}) });
     const settle = (outcome: Outcome) => semrushLedger.settle(entry.id, outcome);
     let response: Json; this.lastPayload = null; this.lastUsage = {};
     try {
       response = await this.request('tools/call', { name: 'execute_report', arguments: { report, params: arguments_ } });
     } catch (error) {
-      const usage = findUsage(this.lastPayload ?? {}); this.lastUsage = usage;
+      const usage = answerUsage(this.lastPayload); this.lastUsage = usage;
       const status = error instanceof SemrushMcpError ? error.details.httpStatus : undefined;
       await settle(usage.api_units !== undefined ? { kind: 'settled', units: usage.api_units, balance: usage.api_units_left } : status === 401 || status === 403 || status === 404 ? { kind: 'released', note: `refused (${status})` } : { kind: 'uncertain', note: status ? `status ${status}` : 'no usable answer' });
       const enriched = error instanceof SemrushMcpError
@@ -136,11 +128,9 @@ export class SemrushMcpClient {
       throw enriched;
     }
     const body = (response.result ?? {}) as Json;
-    const usage = findUsage(response); this.lastUsage = usage;
+    const usage = answerUsage(response); this.lastUsage = usage;
     // Without a reported cost the full reservation stays booked.
     await settle(usage.api_units !== undefined ? { kind: 'settled', units: usage.api_units, balance: usage.api_units_left } : { kind: 'uncertain', note: 'cost not reported' });
-    // The balance was read with another key: it has to be the balance these requests are charged to.
-    if (semrushBalanceIsSeparate() && usage.api_units_left !== undefined && Math.abs(providerRemaining - (usage.api_units ?? maximum) - usage.api_units_left) > semrushLimits().perRequest) await semrushLedger.halt('the balance key and the request key do not belong to the same units');
     if (options.saveDiagnostic) await this.saveDiagnostic(report, arguments_, response, body);
     if (body.isError) {
       const provider = parseProviderError(body);

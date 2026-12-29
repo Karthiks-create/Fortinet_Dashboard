@@ -10,8 +10,7 @@ import { ga4Report } from './ga4/service';
 import { checkSearchConsole } from './live-reporting';
 import { ahrefsDisplayAuthorized, ahrefsFreeRequestsEnabled, ahrefsPaidRequestsEnabled, ahrefsSynthetic, ga4ReportsEnabled } from './provider-access';
 import { previousCompleteMonth } from './reporting-periods';
-import { semrushPaidRequestsEnabled } from './semrush-budget';
-import { retrieveSemrush, semrushCost, semrushPeriods, type SemrushDataset } from './semrush-live-service';
+import { semrushCost, semrushPeriods, type SemrushDataset } from './semrush-live-service';
 
 /** The datasets that can be requested for a past month. */
 const SEMRUSH_MONTHLY: SemrushDataset[] = ['domain_rank', 'resource_organic', 'resource_organic_unique', 'domain_organic_subdomains', 'domain_organic_organic'];
@@ -57,8 +56,8 @@ const JOBS: Record<string, JobType> = {
     run: async reports => { let units = 0; for (const id of reports) units += (await refreshDataset(id, ahrefsUnits(id))).units ?? ahrefsUnits(id); return { result: `${reports.length} datasets`, units }; },
   },
   'semrush-snapshot': {
-    title: 'Semrush snapshot of the last complete month (paid)', reports: SEMRUSH_MONTHLY, allowed: () => semrushPaidRequestsEnabled() && sharedStoreEnabled(), units: report => semrushCost(report as SemrushDataset, semrushPeriods()[0]),
-    run: async reports => { const period = semrushPeriods()[0]; let units = 0; for (const report of reports as SemrushDataset[]) { const maximum = semrushCost(report, period); units += (await retrieveSemrush({ report, period, confirmedUnits: maximum })).units ?? maximum; } return { result: `${reports.length} reports for ${period}`, units }; },
+    title: 'Semrush snapshot of the last complete month (paid)', reports: SEMRUSH_MONTHLY, /** Every Semrush request needs a balance an administrator has just confirmed, so none can be scheduled. */ allowed: () => false, units: report => semrushCost(report as SemrushDataset, semrushPeriods()[0]),
+    run: async () => { throw new Error('Semrush data is only requested by an administrator.'); },
   },
 };
 

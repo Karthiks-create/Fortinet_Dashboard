@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { redisRead, sharedStoreEnabled, SharedStoreError } from './shared-store';
 import { updateSharedJson } from './shared-json';
+import type { BalanceCheck } from './semrush-balance';
 
 /**
  * Unit budget of a paid data provider, kept in the shared store. Used for Ahrefs and Semrush.
@@ -15,8 +16,8 @@ import { updateSharedJson } from './shared-json';
  * - A cost above the reservation stops all paid requests until an administrator looks at it.
  */
 export type EntryStatus = 'reserved' | 'settled' | 'released' | 'uncertain';
-export type LedgerEntry = { id: string; fingerprint: string; endpoint: string; month: string; reserved: number; actual: number | null; status: EntryStatus; createdAt: string; settledAt?: string; interactionId?: string; note?: string; /** Units left at the provider after the request, as it reported them. */ balance?: number };
-export type UnitLedger = { version: 1; halted: string | null; entries: LedgerEntry[]; /** Administrator actions. */ audit?: { at: string; action: string; detail: string }[] };
+export type LedgerEntry = { id: string; fingerprint: string; endpoint: string; month: string; reserved: number; actual: number | null; status: EntryStatus; createdAt: string; settledAt?: string; interactionId?: string; note?: string; /** Units left at the provider after the request, as it reported them. */ balance?: number; /** Units used elsewhere since the request before it. */ external?: number };
+export type UnitLedger = { version: 1; halted: string | null; entries: LedgerEntry[]; /** Administrator actions. */ audit?: { at: string; action: string; detail: string }[]; /** Semrush: the balance an administrator confirmed. */ balanceCheck?: BalanceCheck };
 export type Outcome = { kind: 'settled'; units: number; balance?: number } | { kind: 'released'; note: string } | { kind: 'uncertain'; note: string };
 
 export class UnitBudgetError extends Error {
@@ -32,7 +33,7 @@ export type ReserveInput = {
 /** Whole units from the environment. An unreadable value counts as zero, which blocks. */
 export const unitLimit = (name: string, fallback: number) => { const raw = process.env[name]?.trim(); if (!raw) return fallback; const value = Number(raw); return Number.isInteger(value) && value >= 0 ? value : 0; };
 export const unitMonth = (at = new Date()) => at.toISOString().slice(0, 7);
-const INTERRUPTED_AFTER = 15 * 60_000;
+export const INTERRUPTED_AFTER = 15 * 60_000;
 const isUnits = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value >= 0;
 /** What an entry counts for: the actual cost once it is known, otherwise the full reservation. */
 export const countedUnits = (entry: LedgerEntry) => entry.status === 'released' ? 0 : entry.status === 'settled' ? entry.actual! : entry.reserved;
@@ -40,7 +41,7 @@ const sum = (entries: LedgerEntry[]) => entries.reduce((total, item) => total + 
 export const unitsUsed = (ledger: UnitLedger, month = unitMonth()) => sum(ledger.entries.filter(item => item.month === month));
 export const unitsUsedOn = (ledger: UnitLedger, day = new Date().toISOString().slice(0, 10)) => sum(ledger.entries.filter(item => item.createdAt.startsWith(day)));
 
-export function createUnitLedger(config: { provider: 'Ahrefs' | 'Semrush'; key: () => string; initCommand: string; limits: () => UnitLimits; error: new (reason: string, message?: string) => UnitBudgetError }) {
+export function createUnitLedger(config: { provider: 'Ahrefs' | 'Semrush'; key: () => string; initCommand: string; limits: () => UnitLimits; error: new (reason: string, message?: string) => UnitBudgetError; /** Further rules, inside the same atomic step. */ guard?: { reserve(ledger: UnitLedger, entry: LedgerEntry): void; settle(ledger: UnitLedger, entry: LedgerEntry, outcome: Outcome): void } }) {
   const fail = (reason: string, message?: string) => new config.error(reason, message);
   const blocked = (error: unknown) => error instanceof SharedStoreError ? fail(`shared budget storage: ${error.reason}`) : error;
   const requireStore = () => { if (!sharedStoreEnabled()) throw fail('shared budget storage is not available'); };
@@ -88,6 +89,7 @@ export function createUnitLedger(config: { provider: 'Ahrefs' | 'Semrush'; key: 
         const interaction = sum(ledger.entries.filter(item => item.interactionId === input.interactionId));
         if (interaction + entry.reserved > limits.perInteraction) throw fail(`limit per question: ${interaction} + ${entry.reserved} > ${limits.perInteraction}`, `This question would need more ${config.provider} units than one question may use.`);
       }
+      config.guard?.reserve(ledger, entry);
       return { value: { ...ledger, entries: [...ledger.entries, entry] }, result: true };
     });
     return entry;
@@ -103,6 +105,7 @@ export function createUnitLedger(config: { provider: 'Ahrefs' | 'Semrush'; key: 
         entry.actual = outcome.units; if (outcome.balance !== undefined && isUnits(outcome.balance)) entry.balance = outcome.balance;
         if (outcome.units > entry.reserved) ledger.halted = `request ${entry.id} cost ${outcome.units} units, more than its maximum of ${entry.reserved}`;
       } else entry.note = outcome.note.slice(0, 200);
+      config.guard?.settle(ledger, entry, outcome);
       return { value: ledger, result: true };
     }, { repeatable: true });
   }
@@ -117,8 +120,5 @@ export function createUnitLedger(config: { provider: 'Ahrefs' | 'Semrush'; key: 
   /** After an administrator has checked an unexpected cost. The recorded units stay as they are. */
   const resume = (reason: string) => change(ledger => ledger.halted === null ? null : { value: { ...ledger, halted: null, audit: [...(ledger.audit ?? []), { at: new Date().toISOString(), action: 'resumed', detail: `${reason} (was: ${ledger.halted})`.slice(0, 300) }] }, result: true });
 
-  /** Stops all paid requests until an administrator has looked at the reason. */
-  const halt = (reason: string) => change(ledger => ledger.halted !== null ? null : { value: { ...ledger, halted: reason.slice(0, 300) }, result: true }, { repeatable: true });
-
-  return { parse, read, reserve, settle, init, resume, halt };
+  return { parse, read, reserve, settle, init, resume, change };
 }

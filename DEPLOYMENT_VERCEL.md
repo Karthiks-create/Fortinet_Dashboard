@@ -64,11 +64,11 @@ Optional, each after its own approval:
 | `AHREFS_PAID_REQUESTS_ENABLED`, `AHREFS_PAID_REQUESTS_AUTHORIZED` | Both `true` | Paid Ahrefs requests by an administrator, after a confirmation. Needs the unit ledger and `ADMIN_REFRESH_PASSWORD` |
 | `ADMIN_REFRESH_PASSWORD` | Secret, at least 16 characters, not the dashboard password | Administrator access for paid requests, 15 minutes at a time. Without it every paid request is refused |
 | `AHREFS_MONTHLY_UNIT_LIMIT`, `AHREFS_MAX_UNITS_PER_REQUEST` | `10000`, `2400` | These are also the defaults |
-| `SEMRUSH_API_KEY` | Secret | Paid Semrush requests |
-| `SEMRUSH_LIVE_RETRIEVAL_ENABLED`, `SEMRUSH_LIVE_RETRIEVAL_AUTHORIZED`, `SEMRUSH_METERED_REQUESTS_ENABLED`, `SEMRUSH_METERED_REQUESTS_AUTHORIZED` | All `true` | Paid Semrush requests by an administrator, after a confirmation. Needs the unit ledger, `ADMIN_REFRESH_PASSWORD` and a readable balance |
-| `SEMRUSH_BALANCE_API_KEY` | Secret, version 3 key of the same Semrush user | Reads the balance. A key that starts with `semrtk` cannot |
+| `SEMRUSH_API_KEY` | Secret: the read-only key "Fortinet Dashboard" that ends in `gQw4` | Paid Semrush requests. Any other key is refused |
+| `SEMRUSH_LIVE_RETRIEVAL_ENABLED`, `SEMRUSH_LIVE_RETRIEVAL_AUTHORIZED`, `SEMRUSH_METERED_REQUESTS_ENABLED`, `SEMRUSH_METERED_REQUESTS_AUTHORIZED` | All `true` | Paid Semrush requests by an administrator, after a confirmation. Needs the unit ledger, `ADMIN_REFRESH_PASSWORD` and a balance the administrator has just confirmed |
+| `SEMRUSH_MINIMUM_RESERVE` | `20000` | Units that stay for other projects. This is the default, and only a higher value has an effect |
 | `SEMRUSH_EXTENDED_RETENTION_DAYS`, `SEMRUSH_AI_ACCESS_AUTHORIZED` | Leave empty | Only with Semrush's written consent, see `SEMRUSH_AND_AI.md` |
-| `SEMRUSH_MONTHLY_UNIT_LIMIT`, `SEMRUSH_DAILY_UNIT_LIMIT`, `SEMRUSH_MAX_UNITS_PER_REQUEST` | `5000`, `2500`, `1200` | These are also the defaults; `0` refuses every request |
+| `SEMRUSH_MONTHLY_UNIT_LIMIT`, `SEMRUSH_DAILY_UNIT_LIMIT`, `SEMRUSH_MAX_UNITS_PER_REQUEST` | `5000`, `2500`, `1200` | These are also the defaults and the highest values; `0` refuses every request |
 | `CRON_SECRET` | Random, at least 32 characters | Protects the scheduled updates |
 | `DATA_REFRESH_SCHEDULE_ENABLED` | `true` | Scheduled updates of free data |
 | `DATA_REFRESH_PAID_JOBS_AUTHORIZED` | `true` | Paid scheduled jobs. Also needs `approvedUnits` per job in `config/refresh-schedule.json` |

@@ -1,4 +1,5 @@
-import { assertSemrushRequestAllowed, SemrushBudgetError, semrushLedger, semrushLimits, semrushMaximum, semrushPaidRequestsEnabled, semrushBalanceReadable, unitsUsed, unitsUsedOn, type SemrushReport } from './semrush-budget';
+import { assertSemrushRequestAllowed, SemrushBudgetError, semrushLedger, semrushLimits, semrushMaximum, semrushPaidRequestsEnabled, unitsUsed, unitsUsedOn, type SemrushReport } from './semrush-budget';
+import { semrushKeyProblem } from './semrush-balance';
 import { SemrushMcpClient, SemrushMcpError, type SemrushMcpErrorDetails } from './semrush-mcp';
 import { readCurrentSnapshot, readSnapshot, semrushKeepUntil, semrushRetentionDays, semrushStock, writeSnapshot, type SemrushSnapshot } from './semrush-snapshots';
 import { loadClientConfig } from './client-config';
@@ -79,7 +80,7 @@ export type SemrushRefreshStatus = {
 export async function semrushRefreshStatus(): Promise<SemrushRefreshStatus> {
   const limits = semrushLimits(); const [{ current, months }, ledger] = await Promise.all([semrushStock(), sharedStoreEnabled() ? semrushLedger.read().catch((error: unknown) => error as Error) : null]);
   const readable = ledger && !(ledger instanceof Error) ? ledger : null;
-  const reason = !semrushPaidRequestsEnabled() ? 'Paid Semrush requests are switched off.' : !limits.monthly || !limits.daily ? 'No Semrush unit budget is authorized.' : !semrushBalanceReadable() ? 'The units left in the Semrush account cannot be checked with the current key, so nothing can be requested.' : !readable ? 'The unit budget cannot be read, so nothing can be requested.' : readable.halted ? 'Paid Semrush requests are stopped until an administrator has checked an unexpected cost.' : null;
+  const reason = !semrushPaidRequestsEnabled() ? 'Paid Semrush requests are switched off.' : !limits.monthly || !limits.daily ? 'No Semrush unit budget is authorized.' : semrushKeyProblem() ? `${semrushKeyProblem()} Nothing can be requested.` : !readable ? 'The unit budget cannot be read, so nothing can be requested.' : readable.halted ? 'Paid Semrush requests are stopped until an administrator has checked an unexpected cost.' : null;
   return {
     enabled: reason === null, reason, monthlyLimit: limits.monthly, dailyLimit: limits.daily, perRequest: limits.perRequest, used: readable ? unitsUsed(readable) : null, usedToday: readable ? unitsUsedOn(readable) : null, lastRetrievedAt: current?.retrievedAt ?? null, periods: semrushPeriods(), retentionDays: semrushRetentionDays(),
     options: semrushDatasets().map(report => { const at = storedAt(current, report); return { report, title: planOf(report).title, latest: { maximumUnits: semrushCost(report, null), retrievedAt: at, keepUntil: at && new Date(semrushKeepUntil(at)).toISOString() }, past: { maximumUnits: planOf(report).past ? semrushCost(report, semrushPeriods()[0]) : null, stored: months.filter(item => storedAt(item, report)).map(item => item.reportingPeriod!) } }; }),
@@ -141,7 +142,7 @@ function canonicalizeRow(row: Record<string, unknown>) { return Object.fromEntri
 
 function classify(error: unknown): SemrushLiveError {
   if (error instanceof SemrushLiveError) return error;
-  if (error instanceof SemrushBudgetError) return new SemrushLiveError(error.message, /not confirmed/.test(error.reason) ? 'confirmation' : /switched off/.test(error.reason) ? 'disabled' : 'budget');
+  if (error instanceof SemrushBudgetError) return new SemrushLiveError(error.message, /cost not confirmed/.test(error.reason) ? 'confirmation' : /switched off/.test(error.reason) ? 'disabled' : 'budget');
   const details = error instanceof SemrushMcpError ? error.details : {}; const text = `${details.providerMessage ?? ''} ${error instanceof Error ? error.message : ''}`;
   return details.httpStatus === 401 || details.httpStatus === 403 || /forbidden|permission|unauthor/i.test(text)
     ? new SemrushLiveError('Semrush does not allow this report with the current subscription.', 'permission', details)

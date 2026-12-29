@@ -1,6 +1,7 @@
 /** Semrush prices, switches and the local usage history. Offline; no request is made. */
 import assert from 'node:assert/strict';
 import { assertSemrushRequestAllowed, SemrushBudgetError, semrushFingerprint, semrushMaximum } from '../lib/semrush-budget';
+import { setSemrushKeyForTests } from '../lib/semrush-balance';
 import { semrushParams, semrushPeriods } from '../lib/semrush-live-service';
 import { historyEntries } from './semrush-budget';
 
@@ -12,7 +13,8 @@ assert.equal(semrushMaximum('domain_organic_organic', { display_limit: 20, displ
 assert.throws(() => semrushMaximum('resource_organic', {}), refused(/no row limit/)); assert.throws(() => semrushMaximum('resource_organic', { display_limit: 1000 }), refused(/no row limit/)); assert.throws(() => semrushMaximum('backlinks_overview', { display_limit: 1 }), refused(/no verified price/));
 // Every switch is needed, then a budget, then the shared store.
 const switches = ['SEMRUSH_LIVE_RETRIEVAL_ENABLED', 'SEMRUSH_LIVE_RETRIEVAL_AUTHORIZED', 'SEMRUSH_METERED_REQUESTS_ENABLED', 'SEMRUSH_METERED_REQUESTS_AUTHORIZED']; const ask = () => assertSemrushRequestAllowed('domain_rank', {});
-environment.SEMRUSH_API_KEY = 'invented'; for (const name of switches) { assert.throws(ask, refused(/switched off/)); environment[name] = 'true'; } assert.throws(ask, refused(/not available/), 'limits have defaults, the store does not');
+setSemrushKeyForTests('semrtk-invented-rpdr'); environment.SEMRUSH_API_KEY = 'semrtk-invented-rpdr'; for (const name of switches) { assert.throws(ask, refused(/switched off/)); environment[name] = 'true'; } assert.throws(ask, refused(/not available/), 'limits have defaults, the store does not');
+environment.SEMRUSH_API_KEY = 'semrtk-invented-UDW8'; assert.throws(ask, refused(/not the approved key/)); environment.SEMRUSH_API_KEY = 'semrtk-invented-rpdr';
 environment.SEMRUSH_MONTHLY_UNIT_LIMIT = '0'; assert.throws(ask, refused(/no unit limit/), 'zero blocks'); environment.SEMRUSH_MONTHLY_UNIT_LIMIT = '1000'; environment.SEMRUSH_DAILY_UNIT_LIMIT = 'many'; assert.throws(ask, refused(/no unit limit/), 'an unreadable limit blocks'); environment.SEMRUSH_DAILY_UNIT_LIMIT = '1000'; assert.throws(ask, refused(/not available/));
 assert.throws(() => assertSemrushRequestAllowed('domain_organic_organic', { display_limit: 31 }), refused(/limit per request: 1240 > 1200/)); assert.throws(() => semrushMaximum('resource_rank_history', { display_limit: 1, display_date: '2026-10-15' }), refused(/no past price/));
 // Parameters: no date for the latest data; the order of parameters does not make a request new.

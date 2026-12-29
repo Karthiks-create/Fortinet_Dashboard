@@ -28,6 +28,7 @@ const ROUTES: Record<string, () => Promise<unknown>> = {
   '/api/ga4/report': () => import('../app/api/ga4/report/route'),
   '/api/gsc': () => import('../app/api/gsc/route'),
   '/api/health': () => import('../app/api/health/route'),
+  '/api/semrush/balance': () => import('../app/api/semrush/balance/route'),
   '/api/semrush/live': () => import('../app/api/semrush/live/route'),
   '/api/semrush/snapshot': () => import('../app/api/semrush/snapshot/route'),
 };

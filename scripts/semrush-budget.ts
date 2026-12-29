@@ -2,21 +2,27 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import dotenv from 'dotenv';
-import { semrushBalance, semrushLedger, semrushLimits, unitsUsed, unitsUsedOn, type LedgerEntry } from '../lib/semrush-budget';
+import { keySuffix, SEMRUSH_KEY, semrushKeyProblem } from '../lib/semrush-balance';
+import { semrushBalanceStatus, semrushLedger, semrushLimits, unitsUsed, unitsUsedOn, type LedgerEntry } from '../lib/semrush-budget';
 import { resetSharedSnapshots, semrushKeepUntil, semrushRetentionDays, semrushStock, snapshotDirectory, snapshotPath, splitSnapshot, storeParts, validateSnapshot } from '../lib/semrush-snapshots';
 import { sharedStoreEnabled } from '../lib/shared-store';
+import { reconcileQueryLog } from './semrush-query-log';
 
 const HELP = `npm run semrush:budget -- <command>
   plan               show what "init" would book, from the local history (changes nothing)
   init               create the unit ledger in shared storage and book the earlier requests; safe to repeat
   status             show the units used, the limits and the state
   resume <reason>    allow paid requests again after an unexpected cost was checked
-  balance            ask Semrush for the units left in the account (free of charge)
+  key                show the last four characters of the configured key and whether it is the approved one
+  balance            show the balance an administrator confirmed in the dashboard; asks Semrush nothing
+  reconcile <file.csv> <zone>
+                     compare an export of the Semrush query log with the ledger. <zone> is the time zone of the
+                     log, such as +05:30. The file is only read here, and only totals are shown
   snapshots upload   copy the local data to shared storage, each part until its month is over
   snapshots expire   list local copies of Semrush data and until when they may be kept; "expire delete" removes those that are over
   snapshots repair   restore the traffic column of the stored page and subdomain tables from the saved answers
 
-"init", "status" and "resume" use the shared storage named in .env.shared.local or .env.local.`;
+"init", "status", "resume", "balance" and "reconcile" use the shared storage named in .env.shared.local or .env.local.`;
 
 type History = { records: { capturedAt: string; report: string; requestedMaxUnits: number; actualUnits: number | null; remainingBalance: number | null; status: string }[]; confirmedConsumedUnits: number };
 export const historyFile = path.join('data', 'fortinet', 'semrush', 'usage-ledger.json');
@@ -78,12 +84,21 @@ async function main() {
   if (command === 'snapshots' && extra === 'expire') return expire(process.argv[4] === 'delete');
   dotenv.config({ path: ['.env.shared.local', '.env.local'], quiet: true } as dotenv.DotenvConfigOptions); delete process.env.VERCEL;
   if (command === 'snapshots' && extra === 'upload') { delete process.env.SHARED_STORAGE; return upload(); }
-  if (command === 'balance') { console.log(`Units left in the Semrush account: ${await semrushBalance()}`); return; }
-  if (!['plan', 'init', 'status', 'resume'].includes(command)) { console.log(HELP); return; }
+  if (command === 'key') { const problem = semrushKeyProblem(); console.log(`Configured key: ${keySuffix() ? `…${keySuffix()}` : 'none'}. Approved key: …${SEMRUSH_KEY.suffix}, compared by its fingerprint. ${problem ?? 'The approved key is configured.'}`); if (problem) process.exitCode = 1; return; }
+  if (!['plan', 'init', 'status', 'resume', 'balance', 'reconcile'].includes(command)) { console.log(HELP); return; }
   if (command === 'plan') { const entries = historyEntries(JSON.parse(await fs.readFile(historyFile, 'utf8'))); for (const item of entries) console.log(`${item.createdAt}  ${item.endpoint.padEnd(28)} ${item.status.padEnd(9)} ${item.actual ?? `up to ${item.reserved}`}`); console.log(`${entries.length} requests, ${entries.reduce((sum, item) => sum + (item.actual ?? item.reserved), 0)} units. Nothing was changed.`); return; }
   process.env.SHARED_STORAGE = 'redis'; if (!sharedStoreEnabled()) throw new Error('Shared storage is not connected.');
   if (command === 'init') { const result = await semrushLedger.init(historyEntries(JSON.parse(await fs.readFile(historyFile, 'utf8')))); console.log(`${result!.added} earlier requests booked. Used this month: ${result!.used} units.`); return; }
   if (command === 'resume') { const reason = process.argv.slice(3).join(' ').trim(); if (reason.length < 5) throw new Error('Give the reason: npm run semrush:budget -- resume "<reason>"'); console.log(await semrushLedger.resume(reason) ? 'Paid requests are allowed again. The recorded units are unchanged.' : 'The ledger was not stopped.'); return; }
+  if (command === 'balance') { const state = await semrushBalanceStatus(); console.log(`${state.message}${state.confirmedUnits === null ? '' : ` Confirmed: ${state.confirmedUnits}, until ${state.confirmedUntil}; expected now: ${state.expected}; used elsewhere since: ${state.external}.`} Reserve: ${state.reserve}.`); return; }
+  if (command === 'reconcile') {
+    const [file, zone] = [extra, process.argv[4]]; if (!file || !zone) throw new Error('Give the file and the time zone of the log: npm run semrush:budget -- reconcile <file.csv> +05:30');
+    const result = reconcileQueryLog(await fs.readFile(file, 'utf8'), zone, (await semrushLedger.read()).entries);
+    console.log(`Log: ${result.from} to ${result.to}, ${result.requests} requests, ${result.units} units.\nThis dashboard: ${result.matched.requests} requests found, ${result.matched.units} units.\nOther use of the same units: ${result.others.requests} requests, ${result.others.units} units.`);
+    for (const item of result.missing) console.log(`Not in the log: ${item.createdAt}  ${item.endpoint}  ${item.status}  ${item.units} units`);
+    for (const item of result.different) console.log(`Uncertain in the ledger, found in the log: ${item.createdAt}  ${item.endpoint}  ${item.units} units instead of up to ${item.reserved}`);
+    console.log(result.missing.length ? 'The ledger and the log do not agree. The ledger was not changed.' : 'Every request of the ledger in this period is in the log. The ledger was not changed.'); return;
+  }
   const ledger = await semrushLedger.read(); const limits = semrushLimits();
   console.log(`Used this month: ${unitsUsed(ledger)} of ${limits.monthly} units; today: ${unitsUsedOn(ledger)} of ${limits.daily}. Requests: ${ledger.entries.length}. ${ledger.halted ? `Stopped: ${ledger.halted}` : limits.monthly && limits.daily ? 'State: ready' : 'State: no limit is configured, so nothing paid is sent'}`);
 }

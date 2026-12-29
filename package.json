@@ -62,6 +62,7 @@
     "test:semrush-retention": "tsx scripts/test-semrush-retention.ts",
     "test:admin-access": "tsx scripts/test-admin-access.ts",
     "test:semrush-budget": "tsx scripts/test-semrush-budget.ts",
+    "test:semrush-balance": "tsx scripts/test-semrush-balance.ts",
     "test:refresh-schedule": "tsx scripts/test-refresh-schedule.ts",
     "test:semrush-live": "tsx scripts/test-semrush-live-service.ts",
     "test:ai-fallback": "tsx scripts/test-ai-fallback.ts",
