@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { renderToStaticMarkup } from 'react-dom/server'
 import React from 'react'
 import { DataStatusControl, SyntheticBanner } from '../components/approved/DataStatusControl'
-import { datasetSheet, fileIntro, reportDatasets } from '../components/approved/DetailedPerformance'
+import { datasetSheet, fileIntro, filePeriod, reportDatasets } from '../components/approved/DetailedPerformance'
 import { answerUpdated, sourceNotes } from '../lib/provider-deck'
 import { buildKeywordsReport, buildSearchMetricsReport, buildTrafficReport, comparablePeriod, firstDayNote, gscStatus, isEmptyPeriod, semrushDates, semrushDay, semrushStatus } from '../components/approved/liveBindings'
 import { shareViews } from '../components/approved/PerformanceOverview'
@@ -84,6 +84,7 @@ async function main() {
   await test('Semrush dates: the ones it gives, by country or keyword; without one, the day of retrieval; files keep them as dates', () => {
     const seconds = (day: string) => Date.parse(`${day}T21:30:00Z`) / 1000; const at = '2026-12-29T10:58:00Z'; assert.equal(semrushDay({ date: '20261228' }), Date.parse('2026-12-28')); assert.equal(semrushDay({ timestamp: String(seconds('2026-10-15')) }), Date.parse('2026-10-15')); assert(Number.isNaN(semrushDay({ url: 'x' })) && Number.isNaN(semrushDay({ timestamp: '' })))
     assert.equal(semrushDates([{ date: '20261228' }, { date: '20261228' }], at), 'Semrush data of Dec 28, 2026.'); assert.equal(semrushDates([{ timestamp: seconds('2026-12-29') }, { timestamp: seconds('2026-10-15') }], at, true), 'Semrush last checked these keywords between Oct 15, 2026 and Dec 29, 2026.'); assert.equal(semrushDates([{ url: 'x' }], at), 'Latest data available on Dec 29, 2026.')
+    const named = (date: string) => filePeriod({ now: [{ date, values: [] }], status: { retrievedAt: at } } as never, filters); assert.deepEqual([named('latest'), named('2026-11-01')], ['latest-2026-12-29', '2026-11-01-to-2026-11-30'], 'the latest data is not named after a month')
     const checked = { ...searchMetrics[0], id: 'last-checked', label: 'Last Checked', unit: 'date' as const }; assert.equal(display(Date.parse('2026-12-05'), checked), 'Dec 5, 2026'); assert.equal(display(Number.NaN, checked), '—'); assert.deepEqual(datasetSheet({ tab: 'Lost', title: 'Lost keywords', nameLabel: 'Keyword', metrics: [checked], rows: [{ name: 'a', url: '', values: [Date.parse('2026-12-05')] }] }).rows, [['Keyword', 'Last Checked'], ['a', '2026-12-05']])
   })
   await test('Semrush: stored unless it was retrieved in this view after a confirmation', () => {

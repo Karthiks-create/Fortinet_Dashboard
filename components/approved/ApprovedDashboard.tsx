@@ -26,7 +26,7 @@ import type { ProviderAvailability } from '@/lib/provider-access'
 import { SECTION } from '@/lib/visibility'
 import { createCsv, createWorkbook, saveFile, XLSX_TYPE } from '@/lib/xlsx'
 import { PerformanceOverview } from './PerformanceOverview'
-import { DetailedPerformance, datasetSheet, fileIntro, reportDatasets } from './DetailedPerformance'
+import { DetailedPerformance, datasetSheet, fileIntro, filePeriod, reportDatasets } from './DetailedPerformance'
 import { Select } from './controls'
 import { LeadWalnutLogo } from '../BrandLogo'
 const AskAiPage = dynamic(() => import('./AskAiPage').then(module => module.AskAiPage), { ssr: false, loading: () => <AssistantLoading /> })
@@ -234,7 +234,7 @@ function DownloadMenu({ report, fileName, filters, title }: { report: Report; fi
     const intro = fileIntro(report, filters, title)
     const metrics = { name: SECTION.metrics, intro, rows: [['Metric', 'Selected period', report.previousLabel ?? 'Previous period'], ...report.metrics.map((metric, index) => [`${metric.label}${metric.unit === 'percent' ? ' (%)' : ''}`, report.totals[index], report.previous[index]])] }
     const tables = reportDatasets(report, filters)
-    const name = `${fileName}-${filters.start}-to-${filters.end}`
+    const name = `${fileName}-${filePeriod(report, filters)}`
     if (kind === 'xlsx') saveFile(createWorkbook([metrics, ...tables.map(table => datasetSheet(table, report.status?.origin === 'synthetic' ? statusLines(report.status).slice(0, 1) : []))]), XLSX_TYPE, `${name}.xlsx`)
     else saveFile(createCsv([...intro.map(text => [text]), [], [SECTION.metrics], ...metrics.rows, ...tables.flatMap(table => [[], [table.title], ...(table.note ? [[`Note: ${table.note}`]] : []), ...datasetSheet(table).rows])]), 'text/csv;charset=utf-8', `${name}.csv`)
     setNotice(`${kind === 'xlsx' ? 'Excel' : 'CSV'} file downloaded.`)

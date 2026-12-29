@@ -45,6 +45,9 @@ export function fileIntro(report: Report, filters: Filters, title: string) {
   return [title, ...(report.status ? statusLines(report.status) : []), `Reporting period: ${report.now[0]?.date === 'latest' ? 'latest available data' : rangeLabel(filters)}`, ...(report.asOf ? [`Figures for: ${report.asOf}`] : []), report.disclaimer, ...(report.notices ?? []).map(text => `Note: ${text}`)]
 }
 
+/** The period in a file name. The latest data is not of the selected month. */
+export const filePeriod = (report: Report, filters: Filters) => report.now[0]?.date === 'latest' ? ['latest', report.status?.retrievedAt?.slice(0, 10)].filter(Boolean).join('-') : `${filters.start}-to-${filters.end}`
+
 const PAGE_SIZES = ['10', '25', '50', '100'] as const
 const action = 'inline-flex min-h-9 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-muted hover:bg-[#f2f6f3] hover:text-ink'
 
@@ -54,7 +57,7 @@ export function DetailedPerformance({ report, filters, fileName }: { report: Rep
   const active = datasets.find(dataset => dataset.tab === tab) ?? datasets.find(dataset => !dataset.byDate) ?? datasets[0]
   if (!active) return <p className="py-6 text-muted">There are no rows for this period.</p>
   const save = (kind: 'csv' | 'xlsx') => {
-    const name = `${fileName}-${active.tab.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${filters.start}-to-${filters.end}`
+    const name = `${fileName}-${active.tab.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${filePeriod(report, filters)}`
     const sheet = datasetSheet(active, fileIntro(report, filters, active.title))
     if (kind === 'csv') saveFile(createCsv([...sheet.intro!.map(text => [text]), [], ...sheet.rows]), 'text/csv;charset=utf-8', `${name}.csv`)
     else saveFile(createWorkbook([sheet]), XLSX_TYPE, `${name}.xlsx`)
