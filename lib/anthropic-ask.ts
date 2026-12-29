@@ -92,12 +92,13 @@ export type ClaudeTelemetry = {
   ai: 'used' | 'not_needed' | AiGap;
 };
 /** Why written insights are missing from an answer whose data is complete. */
-export type AiGap = 'not_configured' | 'budget' | 'input_limit' | 'credit' | 'failed' | 'semrush';
+export type AiGap = 'not_configured' | 'budget' | 'daily' | 'input_limit' | 'credit' | 'failed' | 'semrush';
 
 /** The reason is in the telemetry and the server log; a reader only needs to know that the figures stand on their own. */
 const WITHOUT_INSIGHTS = 'This answer shows the calculated figures without written insights.';
 const AI_GAP_NOTICE: Record<AiGap, string> = {
   not_configured: WITHOUT_INSIGHTS, budget: WITHOUT_INSIGHTS, credit: WITHOUT_INSIGHTS, failed: WITHOUT_INSIGHTS,
+  daily: 'This answer shows the calculated figures. The daily limit for written insights is reached; they are available again after midnight UTC.',
   semrush: 'This answer was calculated without AI, because Semrush data is not shared with AI providers.',
   input_limit: 'Written insights are not available for this much data at once. Choose a shorter period to get them.',
 };
@@ -545,7 +546,7 @@ export function withoutMisattribution(text: string, outcomes: readonly Pick<Tool
   return text.split('\n').map(line => line.split(/(?<=[.!?…])\s+(?=[A-Z"“{])/).filter(sentence => !wrong(sentence)).join(' ')).join('\n');
 }
 /** Remarks of the model about its own writing are not part of an answer, and a percentage already has its sign. */
-export const cleanNarrative = (text: string) => text.split('\n').map(line => line.replace(/(\{\{[^}]*(?:rate|ctr|pct|share)[^}]*\}\})\s?%/g, '$1').split(/(?<=[.!?…])\s+(?=[A-Z"“{])/).filter(sentence => !/\bwait,|\b(?:I must|I should|I need to|I have to|let me) (?:cite|use|correct|re\w+|check|fix|write)\b|\bcite (?:properly|correctly|key)/i.test(sentence)).join(' ')).join('\n');
+export const cleanNarrative = (text: string) => text.split('\n').map(line => line.replace(/(\{\{[^}]*(?:rate|ctr|pct|share)[^}]*\}\})\s?%/g, '$1').split(/(?<=[.!?…])\s+(?=[A-Z"“{])/).filter(sentence => !/\bwait,|\b(?:I must|I should|I need to|I have to|let me) (?:cite|use|correct|re\w+|check|fix|write)\b|\bcite (?:properly|correctly|key)|\bI (?:can(?:no|')t|can not|am unable to|am not able to) (?:draw|create|show|produce|make|generate|display|render|export|provide|build|attach)\b[^.]*\b(?:charts?|graphs?|plots?|files?|images?|spreadsheets?|slides?)\b/i.test(sentence.replace(/’/g, "'"))).join(' ')).join('\n');
 const brief = (text: string, max: number) => { const flat = text.replace(/\s+/g, ' ').trim(); return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`; };
 
 // ---------------------------------------------------------------- topics and plans
@@ -660,7 +661,7 @@ function dropSecondary(summaries: Record<string, unknown>[]): boolean {
 }
 
 function gapFor(error: unknown): AiGap {
-  if (error instanceof BudgetBlockedError) return 'budget';
+  if (error instanceof BudgetBlockedError) return error.reason === 'daily request limit' ? 'daily' : 'budget';
   if (error instanceof OversizedInputError) return 'input_limit';
   return isAnthropicCreditError(error) ? 'credit' : 'failed';
 }

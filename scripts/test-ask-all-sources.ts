@@ -110,6 +110,7 @@ async function main() {
     await test('remarks of the model about its own writing never reach the reader', () => {
       assert.equal(cleanNarrative("India saw the larger fall. India's sessions were 65,837... wait, I must cite properly."), 'India saw the larger fall.'); assert.equal(cleanNarrative('The rate was {{ga4_engagement_rate:organic}}%, up.\n\nKey findings:\n- One. Two.'), 'The rate was {{ga4_engagement_rate:organic}}, up.\n\nKey findings:\n- One. Two.');
       const rows = [{ summary: { list: { rows: [['organic:r1', 'India', 1], ['organic:r2', 'Germany', 2]] } } }]; const right = 'India had {{ga4_sessions:organic:r1}} sessions of {{ga4_sessions:organic}} in total.'; assert.equal(withoutMisattribution(`India recorded {{ga4_sessions:organic}} sessions. ${right}`, rows as never), right, 'a total is never given as the figure of one row');
+      assert.equal(cleanNarrative('I can’t draw a chart here, but the figures are below. Direct sessions rose.'), 'Direct sessions rose.', 'the dashboard draws the chart');
       const kept = 'Fortinet should check these pages. Users wait longer on mobile.'; assert.equal(cleanNarrative(kept), kept);
     });
     await test('two countries, and the change between two months: both countries and both months, never only the first', async () => {

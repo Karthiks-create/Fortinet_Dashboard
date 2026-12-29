@@ -169,6 +169,10 @@ async function main() {
       assert(client.calls.create === 1, 'only the first round was sent');
       const ledger = await readLedger();
       assert(ledger.calls.length === 1 && near(ledger.spentUsd, firstActual) && ledger.reservedUsd === 0, 'first round reconciled to actual usage');
+      const dailyBefore = process.env.ANTHROPIC_DAILY_REQUEST_LIMIT; process.env.ANTHROPIC_DAILY_REQUEST_LIMIT = '1';
+      const limited = await answerWithClaude({ owner: 'owner-a', prompt: 'Summarize performance', timeline: RANGE }, { alwaysAskClaude: true, client });
+      assert(limited.telemetry.ai === 'daily' && /daily limit for written insights/.test(limited.deck.notice ?? '') && limited.deck.slides.length > 0 && client.calls.create === 1, 'daily limit: data shown, the notice says when insights return, nothing sent');
+      if (dailyBefore === undefined) delete process.env.ANTHROPIC_DAILY_REQUEST_LIMIT; else process.env.ANTHROPIC_DAILY_REQUEST_LIMIT = dailyBefore;
       process.env.ANTHROPIC_MAX_COST_PER_INTERACTION_USD = '0.02';
     });
 
