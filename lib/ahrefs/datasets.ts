@@ -44,6 +44,9 @@ export function parseInventory(text: string): Inventory {
   if (!valid || new Set(value.files.map(item => item.file)).size !== value.files.length) throw new AhrefsDataError('inventory is incomplete');
   return value;
 }
+const FILES_PER_REQUEST = 8;
+/** Reading is free and changes nothing, so a failed request is repeated once. */
+const readTexts = (names: string[]) => { const commands = names.map(name => ['GET', name]); return redisBatch(commands).catch(() => redisBatch(commands)); };
 /** All files with their contents. One missing or changed file stops the import: half a dataset would give wrong reports. */
 export async function readDatasets(includeFile: (file: string) => boolean = () => true): Promise<{ inventory: Inventory; files: Map<string, unknown>; bodies: Map<string, Buffer>; from: 'files' | 'shared storage' }> {
   const directory = datasetDirectory(); const local = await fs.readFile(path.join(directory, 'inventory.json'), 'utf8').catch(() => null);
@@ -51,8 +54,10 @@ export async function readDatasets(includeFile: (file: string) => boolean = () =
   if (local === null && shared === null) throw new AhrefsDataError('no datasets found');
   const inventory = parseInventory((local ?? shared)!); const bodies = new Map<string, Buffer>();
   const selected = inventory.files.filter(item => includeFile(item.file));
-  await Promise.all(selected.map(async item => {
-    const body = local !== null ? await fs.readFile(path.join(directory, item.file)).catch(() => null) : await redisRead(['GET', fileKey(item.sha256)]).then(text => (text ? unpack(text as string) : null));
+  // Several files per request: Cloudflare allows 50 requests for one answer, and there are about as many files.
+  const copies = local !== null ? null : (await Promise.all(Array.from({ length: Math.ceil(selected.length / FILES_PER_REQUEST) }, (_, part) => readTexts(selected.slice(part * FILES_PER_REQUEST, (part + 1) * FILES_PER_REQUEST).map(item => fileKey(item.sha256)))))).flat();
+  await Promise.all(selected.map(async (item, index) => {
+    const body = copies === null ? await fs.readFile(path.join(directory, item.file)).catch(() => null) : typeof copies[index] === 'string' ? await unpack(copies[index] as string) : null;
     if (!body) throw new AhrefsDataError(`${item.file} is missing`);
     if (body.length !== item.bytes || sha(body) !== item.sha256) throw new AhrefsDataError(`${item.file} differs from its checksum`);
     bodies.set(item.file, body);
@@ -150,6 +155,8 @@ async function keep(kind: Kept, { live: _live, reused: _reused, ...item }: Snaps
 export const keepSnapshot = (item: Snapshot) => keep('positions', item); export const keepCompetition = (item: Competition) => keep('competition', item);
 const kept = <T>(kind: Kept) => readIndexed<T>(keptIndex(kind), id => keptKey(kind, id));
 
+/** What was requested for units: the only part a refresh has to look at. */
+export const purchasedData = async (): Promise<Purchased[]> => (await ahrefsData({ report: 'backlinks', device: 'desktop' })).purchased;
 let cached: { key: string; expires: number; data: Promise<AhrefsData> } | null = null;
 export function resetAhrefsData() { cached = null; }
 /** The data for the reports, kept in memory for ten minutes. */

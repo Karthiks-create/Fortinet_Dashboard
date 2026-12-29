@@ -4,7 +4,7 @@ import { sharedStoreEnabled } from '../shared-store';
 import { AhrefsBudgetError, monthlyCeiling, readAhrefsLedger, requestCeiling, unitsUsed } from './budget';
 import { maximumUnits, REFRESHABLE_ENDPOINTS, type Params } from './catalog';
 import { ahrefsPaid, AhrefsError } from './client';
-import { ahrefsData, storeRefreshed, type Purchased } from './datasets';
+import { purchasedData, storeRefreshed, type Purchased } from './datasets';
 
 /** Paid data that can be renewed by hand, one kind at a time. Nothing here runs on its own. */
 const TITLES: Record<string, string> = {
@@ -53,8 +53,8 @@ const isCurrent = (stored: Purchased | null, params: Params) => Boolean(stored &
 export type RefreshOption = { id: string; title: string; maximumUnits: number; /** When the stored copy was retrieved, and the day its figures are for. */ retrievedAt: string | null; dataDate: string | null; /** The period a new request would cover. */ period: string; /** The stored copy already is what a request would bring. */ current: boolean };
 export type RefreshStatus = { enabled: boolean; monthlyLimit: number; perRequest: number; used: number | null; options: RefreshOption[] };
 export async function refreshStatus(): Promise<RefreshStatus> {
-  const data = await ahrefsData(); const used = sharedStoreEnabled() ? await readAhrefsLedger().then(ledger => (ledger.halted ? null : unitsUsed(ledger)), () => null) : null;
-  return { enabled: ahrefsPaidRequestsEnabled() && used !== null, monthlyLimit: monthlyCeiling(), perRequest: requestCeiling(), used, options: refreshIds().map(id => { const { endpoint, name, month } = parse(id); const params = refreshParams(id); const stored = storedFor(data.purchased, endpoint, params, month); return { id, title: month ? `${TITLES[name]}, ${formatRange({ start: String(params.date), end: String(params.date) })}` : TITLES[name], maximumUnits: maximumUnits(endpoint, params), retrievedAt: stored?.retrievedAt ?? null, dataDate: stored?.date ?? null, period: covers(params), current: isCurrent(stored, params) }; }) };
+  const purchased = await purchasedData(); const used = sharedStoreEnabled() ? await readAhrefsLedger().then(ledger => (ledger.halted ? null : unitsUsed(ledger)), () => null) : null;
+  return { enabled: ahrefsPaidRequestsEnabled() && used !== null, monthlyLimit: monthlyCeiling(), perRequest: requestCeiling(), used, options: refreshIds().map(id => { const { endpoint, name, month } = parse(id); const params = refreshParams(id); const stored = storedFor(purchased, endpoint, params, month); return { id, title: month ? `${TITLES[name]}, ${formatRange({ start: String(params.date), end: String(params.date) })}` : TITLES[name], maximumUnits: maximumUnits(endpoint, params), retrievedAt: stored?.retrievedAt ?? null, dataDate: stored?.date ?? null, period: covers(params), current: isCurrent(stored, params) }; }) };
 }
 /**
  * One confirmed paid request. What is stored already is not bought again. When the request fails, nothing that
@@ -64,7 +64,7 @@ export async function refreshDataset(id: string, confirmedUnits: number): Promis
   if (!ahrefsPaidRequestsEnabled()) throw new AhrefsError('disabled', 'Paid Ahrefs requests are switched off.');
   if (!sharedStoreEnabled()) throw new AhrefsBudgetError('shared budget storage is not available');
   const { endpoint, month } = parse(id); const params = refreshParams(id);
-  if (isCurrent(storedFor((await ahrefsData()).purchased, endpoint, params, month), params)) return { reused: true, units: 0 };
+  if (isCurrent(storedFor(await purchasedData(), endpoint, params, month), params)) return { reused: true, units: 0 };
   const result = await ahrefsPaid(endpoint, params, { confirmedUnits, refresh: true });
   await storeRefreshed({ endpoint, params, country: params.country === 'us' ? 'United States' : 'Worldwide', date: params.date ? String(params.date) : null, dateCompared: params.date_compared ? String(params.date_compared) : null, retrievedAt: new Date().toISOString(), data: result.data as Record<string, unknown> });
   return { reused: false, units: result.units };
