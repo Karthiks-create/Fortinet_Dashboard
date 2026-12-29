@@ -117,7 +117,7 @@ function pagesShown(deck: ResolvedDeck | undefined, prompt: string): string[] {
 const withPreviousPages = (input: Record<string, unknown>, pages: string[]) => (Array.isArray(input.pages) && input.pages.includes('previous') && pages.length ? { ...input, pages } : input);
 
 /** Words that ask for interpretation, which is what Claude is for. */
-const ASKS_FOR_ANALYSIS = /\b(why|explain\w*|analy[sz]\w*|insights?|interpret\w*|recommend\w*|suggest\w*|advi[cs]e|should|improv\w*|opportunit\w*|summar\w*|reasons?|caus\w*|because|strateg\w*|stands? out|notable|patterns?|takeaways?|findings?|mean(?:s|ing)?|driv(?:e|en|ers?|ing)|report|review|assess\w*|evaluat\w*|tell me about|focus|prioriti[sz]\w*|next steps?|action\w*|how (?:can|could|do|did|is|are|has|have|well))\b/;
+const ASKS_FOR_ANALYSIS = /\b(why|explain\w*|analy[sz]\w*|insights?|interpret\w*|recommend\w*|suggest\w*|advi[cs]e|should|improv\w*|opportunit\w*|summar\w*|reasons?|caus\w*|because|strateg\w*|stands? out|notable|patterns?|takeaways?|findings?|mean(?:s|ing)?|driv(?:e|en|ers?|ing)|report|review|assess\w*|evaluat\w*|tell me about|focus|prioriti[sz]\w*|next steps?|action\w*|how (?:can|could|do|did|is|are|has|have|well)|how \w+ (?:are|is) (?:we|our)|(?:biggest|main|key|top|any|the) (?:risks?|concerns?|problems?|issues?|weakness(?:es)?|strengths?)|contribut\w*|losing to|what (?:do|does) [\w ]{2,40} (?:say|tell|show))\b/;
 const ASKS_FOR_DATA = /\b(data|table|list|numbers|figures|stats|statistics|csv|export|download)\b/;
 /**
  * Retrieval, ranking and filtering are calculated exactly by code, so a question that asks only for that
@@ -128,6 +128,8 @@ export function needsClaude(prompt: string, intent: QueryIntent): boolean {
   if (intent.sources.selected.length > 1 || intent.answerKind === 'report') return true;
   if (intent.answerKind === 'metric') return /\b(why|explain\w*|reasons?|caus\w*|recommend\w*|improv\w*|should)\b/.test(text);
   if (ASKS_FOR_ANALYSIS.test(text)) return true;
+  // "Did it fall more in Germany or in India?" asks for a conclusion from the rows.
+  if (intent.filters.countries?.length && intent.comparison.requested) return true;
   if (intent.answerKind === 'comparison') return !((intent.entity === 'keywords' || intent.entity === 'pages') && !intent.compareTopics.length && (intent.sort.metric === 'click_change' || intent.sort.metric === 'position_change'));
   if (intent.answerKind === 'summary') return !ASKS_FOR_DATA.test(text);
   return false;
@@ -516,7 +518,7 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
     const answeredFromContext = reuse && !session.outcomes.length;
     const outcomes = reuse ? [...prior!.outcomes, ...session.outcomes] : session.outcomes;
     const search = [...outcomes].reverse().find(outcome => outcome.tool === 'gsc_search_performance');
-    const rendered = renderNarrative(text, session.evidence, (search ?? outcomes[0]).range, { allowedNumbers: input.prompt.match(/(?<![\d.,])\d+(?![\d.,%])/g) ?? [] });
+    const rendered = renderNarrative(withoutMisattribution(cleanNarrative(text), outcomes), session.evidence, (search ?? outcomes[0]).range, { allowedNumbers: input.prompt.match(/(?<![\d.,])\d+(?![\d.,%])/g) ?? [] });
     const ungrounded = [...new Set([...rendered.issues.uncitedNumbers, ...rendered.issues.unknownCitations])];
     const snapshot = await budgetSnapshot().catch(() => ({ remainingUsd: 0, spentUsd: 0, uncertainUsd: 0, capUsd: 0 }));
     Object.assign(telemetry, {
@@ -535,6 +537,15 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   }
 }
 
+/** "India recorded {{total}}": a sentence that opens with one row of a list and first cites the figure of the whole is wrong. */
+export function withoutMisattribution(text: string, outcomes: readonly Pick<ToolOutcome, 'summary'>[]): string {
+  const lists = outcomes.map(outcome => (outcome.summary as { list?: { rows?: unknown[][] } }).list?.rows ?? []).filter(rows => rows.length); if (!lists.length) return text;
+  const names = lists.flatMap(rows => rows.map(row => String(row[1] ?? '').toLowerCase())).filter(name => name.length > 2); const scopes = new Set(lists.flatMap(rows => rows.map(row => String(row[0]).replace(/:r\d+$/, ''))));
+  const wrong = (sentence: string) => { const plain = sentence.replace(/^[\s\-*•\d.]*(?:the |in |from |for )?["“]?/i, '').toLowerCase(); if (!names.some(name => plain.startsWith(name) && !/[a-z]/.test(plain[name.length] ?? ''))) return false; const cite = sentence.match(/\{\{[^}:]+:([^}|]+)/)?.[1]; return cite !== undefined && scopes.has(cite.replace(/:previous$/, '')); };
+  return text.split('\n').map(line => line.split(/(?<=[.!?…])\s+(?=[A-Z"“{])/).filter(sentence => !wrong(sentence)).join(' ')).join('\n');
+}
+/** Remarks of the model about its own writing are not part of an answer, and a percentage already has its sign. */
+export const cleanNarrative = (text: string) => text.split('\n').map(line => line.replace(/(\{\{[^}]*(?:rate|ctr|pct|share)[^}]*\}\})\s?%/g, '$1').split(/(?<=[.!?…])\s+(?=[A-Z"“{])/).filter(sentence => !/\bwait,|\b(?:I must|I should|I need to|I have to|let me) (?:cite|use|correct|re\w+|check|fix|write)\b|\bcite (?:properly|correctly|key)/i.test(sentence)).join(' ')).join('\n');
 const brief = (text: string, max: number) => { const flat = text.replace(/\s+/g, ' ').trim(); return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`; };
 
 // ---------------------------------------------------------------- topics and plans
@@ -1092,7 +1103,7 @@ export function buildDeck(outcomes: readonly ToolOutcome[], narrative: Narrative
   }
 
   // Answer text: Claude's interpretation with failed statements omitted; a deterministic sentence if nothing remains.
-  const main = presented.answer ? missingFigures(outcomes, [presented.answer, ...presented.findings].join(' '), intent?.providers?.lead) : [];
+  const main = presented.answer && !intent?.filters.countries?.length ? missingFigures(outcomes, [presented.answer, ...presented.findings].join(' '), intent?.providers?.lead) : [];
   const answer = [...main, presented.answer].filter(Boolean).join(' ') || fallbackAnswer(kind, outcomes, intent);
   if (options.cutOff) notices.push('The written analysis is shortened. The tables hold all results.');
   const details = reportDetails(outcomes, intent, presented, options, range, comparison?.label ?? null);
@@ -1137,7 +1148,11 @@ function longPeriods(data: SearchPerformanceDeckData, unit: 'quarter' | 'year'):
 }
 
 function fallbackAnswer(kind: string, outcomes: readonly ToolOutcome[], intent: QueryIntent | null): string {
-  if (outcomes.some(isProvider) || outcomes.some(outcome => outcome.deckData?.kind === 'provider_report')) return [...new Set(outcomes.map(outcome => providerSentence(outcome, intent?.providers?.lead)).filter(Boolean))].join(' ') || 'Here are the results for your question.';
+  if (outcomes.some(isProvider) || outcomes.some(outcome => outcome.deckData?.kind === 'provider_report')) {
+    // Several lists of one report share its key figures, which are said once.
+    const said = new Set<string>(); const fresh = outcomes.filter(({ deckData: data }) => { if (data?.kind !== 'provider_report' || data.provider === 'combined' || !data.figures.length) return true; const key = `${data.provider} ${data.report} ${data.covers} ${data.periodLabel}`; if (said.has(key)) return false; said.add(key); return true; });
+    return [...new Set(fresh.map(outcome => providerSentence(outcome, intent?.providers?.lead)).filter(Boolean))].join(' ') || 'Here are the results for your question.';
+  }
   const topics = outcomes.find(outcome => outcome.deckData?.kind === 'topic_comparison');
   if (topics) {
     const data = topics.deckData as TopicComparisonDeckData; const rows = [...data.rows].sort((a, b) => b.metrics.clicks - a.metrics.clicks);

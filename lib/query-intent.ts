@@ -75,6 +75,8 @@ export type QueryIntent = {
   keywordPages: boolean;
   /** Totals together with the page list ("SASE page performance"). */
   withPages: boolean;
+  /** "Why did our clicks fall, and which pages lost the most?": the list needs the change of the whole as well. */
+  withTotals?: boolean;
   /** Words the code could not place. `term` is the one that reads like a subject, `asCategory` when it was called a category. */
   unresolved: { words: string[]; term: string | null; asCategory: boolean };
   /** Gainers and losers both requested ("top 20 that gained and top 20 that lost clicks"). */
@@ -734,7 +736,7 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
     client: { id: client.id, name: client.name, explicit: explicitClient }, sources,
     period: { range, label: describePeriod(range), basis, reason, partial, ...(found?.requested ? { requested: found.requested } : {}) },
     comparison, entity, metrics, sort, limit: answerKind === 'ranking' || answerKind === 'comparison' ? limit ?? (entity === 'country' ? 20 : entity === 'keywords' || entity === 'pages' ? ((followUp || continues) && previousIntent?.limit ? previousIntent.limit : 10) : limit) : limit,
-    filters, granularity, answerKind, wantsDistribution, clarification, issue, assumption: null, description: '', ...(providers ? { providers } : {}), compareTopics, withPages, keywordPages: (entity === 'keywords' || entity === 'pages') && !compareTopics.length && KEYWORD_PAGES.test(core), unresolved: { words: [], term: null, asCategory: false },
+    filters, granularity, answerKind, wantsDistribution, clarification, issue, assumption: null, description: '', ...(providers ? { providers } : {}), compareTopics, withPages, ...(changeQuestion && (entity === 'keywords' || entity === 'pages') && /\b(?:why|overall|in total)\b/.test(text) ? { withTotals: true } : {}), keywordPages: (entity === 'keywords' || entity === 'pages') && !compareTopics.length && KEYWORD_PAGES.test(core), unresolved: { words: [], term: null, asCategory: false },
     bothDirections: sort.metric === 'position_change' ? RANK_UP.test(core) === RANK_DOWN.test(core) : sort.metric === 'click_change' && /\b(gain\w*|grew|increas\w*|rose|won)\b/.test(text) && /\b(lost|los(?:e|ing|ers?)|declin\w*|drop\w*|decreas\w*|fell)\b/.test(text),
   };
   // A follow-up keeps the previous question's filters unless it states new ones ("now only mobile").

@@ -923,7 +923,7 @@ export class GscToolSession {
     const top = rows.slice(0, input.limit).map(row => [`${input.dimension}:${row.code}`, row.value, ...summaryCells(current.rows.find(item => item.key === row.code)!), r2(row.click_share_pct), r2(row.impression_share_pct), ...(previous ? [row.prev_clicks ?? null, rounded1(row.click_change_pct)] : [])]);
     const summary: Record<string, unknown> = {
       tool: source, period: { ...range, label: describePeriod(range) }, citation_guide: `${CITATION_GUIDE} Shares: {{click_share:<cite>}}, {{impression_share:<cite>}}. Rank by clicks: {{clicks_rank:<cite>}} (renders e.g. "19th"); for other metrics use rankings_within_list. Never type an ordinal yourself.`, dimension: input.dimension,
-      data_scope: `GSC rows grouped by ${input.dimension}. Shares are relative to the sum of the returned ${input.dimension} rows.`,
+      data_scope: `GSC rows grouped by ${input.dimension}. ${input.countries?.length ? 'Shares are of ALL countries, not of the countries listed here.' : `Shares are relative to the sum of the returned ${input.dimension} rows.`}`,
       rows_returned: rows.length, breakdown: { showing: `${top.length} of ${rows.length}`, columns, rows: top },
       rankings_within_list: listRankings(rows.slice(0, input.limit).map(row => ({ cite: `${input.dimension}:${row.code}`, row: current.rows.find(item => item.key === row.code)! }))),
       coverage: { truncated, note: coverageNote(truncated, rows.length, `${input.dimension} rows`) },
@@ -1226,6 +1226,7 @@ export function primaryToolCalls(intent: QueryIntent): { name: ToolName; input: 
     else if (intent.entity === 'pages') calls.push({ name: 'gsc_page_performance', input: { ...base, ...comparison, sort_by: intent.sort.explicit ? (intent.sort.metric === 'position_change' ? 'position' : intent.sort.metric) : 'clicks', limit: intent.limit ?? 10 } });
     else if (intent.entity === 'device' || intent.entity === 'country' || intent.entity === 'searchAppearance') calls.push({ name: 'gsc_breakdown', input: { ...base, ...comparison, dimension: intent.entity, limit: Math.min(intent.limit ?? (intent.entity === 'country' ? 20 : 15), 100), ...(intent.entity === 'country' && intent.filters.countries?.length ? { countries: intent.filters.countries.map(item => item.code.toLowerCase()) } : {}) } });
     else calls.push({ name: 'gsc_search_performance', input: { ...base, ...comparison } });
+    if (intent.withTotals && intent.comparison.requested) calls.push({ name: 'gsc_search_performance', input: { ...base, ...comparison } });
     if (intent.withPages) calls.push({ name: 'gsc_page_performance', input: { ...base, ...comparison, sort_by: 'clicks', limit: 10 } });
     if (intent.answerKind === 'report' && intent.entity !== 'overview' && intent.entity !== 'trend') calls.push({ name: 'gsc_search_performance', input: { ...base } });
   }

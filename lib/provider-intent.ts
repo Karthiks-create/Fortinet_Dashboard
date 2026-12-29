@@ -306,7 +306,7 @@ export function carryPlan(text: string, ctx: PlanContext): { plan: ProviderPlan 
   const partial = ctx.previous !== null && reportsOf(previous, 'ahrefs_report').every(report => ['backlinks', 'ai_answers', 'ai_overviews', 'ai_overview_competitors', 'search_share_of_voice'].includes(report));
   const sources = previousSources.filter(id => id !== 'bing' && covers(id, previous, facets) && !(id === 'ahrefs' && general && partial));
   if (!sources.length || sources.join() === 'gsc') return null;
-  const moving = asksForChange(text); const changed = moving ? { sort_by: 'change', sort_direction: down(text) ? 'asc' : 'desc' } : {};
+  const moving = asksForChange(text); const changed = moving ? { sort_by: 'change', ...(DOWN.test(text) || UP.test(text) ? { sort_direction: down(text) ? 'asc' : 'desc' } : {}) } : {};
   // Another period, comparison or number of rows: the same reports.
   if (!facets.size) return { plan: previous && { ...previous, calls: previous.calls.map(call => (call.input.list && ctx.limit !== null ? { ...call, input: { ...call.input, limit: ctx.limit } } : call)), notes: [] }, sources };
   const has = (id: SourceId) => sources.includes(id);
