@@ -5,6 +5,7 @@
  * several. Only the interpretation by code is tested here: no network, no Claude, no stored client data.
  * Complete answers with the same switches are in scripts/test-provider-agent.ts.
  */
+import './no-local-data';
 import assert from 'node:assert/strict';
 import { interpretQuestion, type QueryIntent, type SourceId } from '../lib/query-intent';
 import { primaryToolCalls } from '../lib/gsc-ai-tools';

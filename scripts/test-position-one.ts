@@ -1,3 +1,4 @@
+import './no-local-data';
 import assert from 'node:assert/strict';
 import { countExactPositionOne, semrushPositionOne } from '../lib/ranking-metrics';
 

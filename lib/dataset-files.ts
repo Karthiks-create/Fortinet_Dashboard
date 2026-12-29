@@ -10,7 +10,8 @@ export const tableOf = (dataset: Omit<FileTable, 'cell' | 'totalRows'>, rows: re
 export const XLSX_MAX_ROWS = 10_000;
 export const XLSX_TOO_LARGE = `This table has more than ${XLSX_MAX_ROWS.toLocaleString('en-US')} rows. Please download it as CSV, which opens in Excel.`;
 
-export const fileName = ({ title, range }: Pick<FileTable, 'title' | 'range'>, format: 'csv' | 'xlsx') => `${title}-${range.start}-to-${range.end}`.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 120) + `.${format}`;
+/** Data of one day is named after that day, once. */
+export const fileName = ({ title, range }: Pick<FileTable, 'title' | 'range'>, format: 'csv' | 'xlsx') => `${range.start === range.end ? `${title.replace(/,? ?\b[A-Z][a-z]{2} \d{1,2}, \d{4}\b/g, '')}-${range.start}` : `${title}-${range.start}-to-${range.end}`}`.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 120) + `.${format}`;
 
 function csvCell(value: DatasetCell) {
   if (value === null) return '';

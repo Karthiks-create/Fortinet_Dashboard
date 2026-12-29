@@ -1,4 +1,5 @@
 /** GA4 and Ahrefs data reach Ask AI only with permission, and credentials stay on the server. Reads source files and calls the guards; offline. */
+import './no-local-data';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';

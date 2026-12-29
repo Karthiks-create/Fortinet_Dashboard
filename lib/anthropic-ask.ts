@@ -971,8 +971,11 @@ function resultTable(dataset: StoredDataset, sortBy: string | null, note?: strin
 export function buildDeck(outcomes: readonly ToolOutcome[], narrative: NarrativeInput, prompt: string, grain: Grain, ungrounded: string[] = [], options: DeckOptions = {}): ResolvedDeck {
   // Answered with the latest data of one source: the answer shows its own date, not the period searches would be shown for.
   const given = options.intent ?? null; const newest = Boolean(given) && outcomes.length > 0 && allSources(outcomes).length === 1 && outcomes.every(outcome => (outcome.tool === 'semrush_snapshot' && (outcome.input as { snapshot?: string }).snapshot === 'latest') || (outcome.tool === 'ahrefs_report' && (outcome.input as { latest?: boolean }).latest === true));
-  const span = newest ? { start: outcomes.map(outcome => outcome.range.start).sort()[0], end: outcomes.map(outcome => outcome.range.end).sort().at(-1)! } : null;
-  const intent = given && span ? { ...given, period: { ...given.period, range: span, label: describePeriod(span), reason: 'latest available data', partial: false } } : given;
+  // Ahrefs alone: always the dates it was measured on, and for a list the day of that list.
+  const ahrefsOnly = Boolean(given) && outcomes.length > 0 && allSources(outcomes).join() === 'ahrefs' && outcomes.every(outcome => outcome.tool === 'ahrefs_report');
+  const measuredOn = (outcome: ToolOutcome) => (ahrefsOnly && given!.answerKind === 'ranking' && outcome.deckData?.kind === 'provider_report' ? outcome.deckData.list?.range : undefined) ?? outcome.range;
+  const spans = outcomes.map(measuredOn); const span = newest || ahrefsOnly ? { start: spans.map(item => item.start).sort()[0], end: spans.map(item => item.end).sort().at(-1)! } : null;
+  const intent = given && span ? { ...given, period: { ...given.period, range: span, label: describePeriod(span), reason: newest ? 'latest available data' : 'dates of the Ahrefs data', partial: false } } : given;
   const search = [...outcomes].reverse().find(outcome => outcome.deckData?.kind === 'search_performance');
   const primaryOutcome = search ?? outcomes[0];
   const range = intent?.period.range ?? primaryOutcome.range;
@@ -1101,8 +1104,9 @@ export function buildDeck(outcomes: readonly ToolOutcome[], narrative: Narrative
   notices.push(...outcomes.map(outcome => outcome.comparisonNote ?? '').filter(note => note.startsWith(NO_COMPARISON)));
   const fullIds = outcomes.flatMap(outcome => outcome.datasets.filter(dataset => dataset.role === 'full').map(dataset => dataset.id));
   const resultIds = outcomes.flatMap(outcome => outcome.datasets.filter(dataset => dataset.role === 'result').map(dataset => dataset.id));
+  const asked = given?.period.range ?? range;
   // Sources measured on other days than the period asked for are named, because nothing else would show it.
-  for (const outcome of outcomes) { const data = outcome.deckData; if (data?.kind === 'provider_report' && data.provider === 'ahrefs' && (outcome.range.end < range.start || outcome.range.start > range.end) && !(outcome.input as { latest?: boolean }).latest) notices.push(`Ahrefs figures are from ${data.periodLabel}, not from ${businessPeriod(range)}.`); }
+  for (const outcome of outcomes) { const data = outcome.deckData; if (data?.kind === 'provider_report' && data.provider === 'ahrefs' && (outcome.range.end < asked.start || outcome.range.start > asked.end) && !(outcome.input as { latest?: boolean }).latest) notices.push(`Ahrefs figures are from ${data.periodLabel}, not from ${businessPeriod(asked)}.`); }
   const sources = allSources(outcomes);
   return {
     title: deckTitle(prompt), subtitle: intent?.description ?? undefined, range: { from: range.start, to: range.end },

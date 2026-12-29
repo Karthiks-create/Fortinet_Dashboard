@@ -1,6 +1,6 @@
 import { changeWords } from './ai-evidence';
 import { METRIC_BY_KEY } from './metrics';
-import { businessPeriod, describePeriod } from './reporting-periods';
+import { businessPeriod, describePeriod, formatRange } from './reporting-periods';
 import type { SemrushDeckData, SearchPerformanceDeckData, ToolOutcome } from './gsc-ai-tools';
 import type { ProviderDeckData, ProviderFigure } from './provider-ai-tools';
 import type { SourceId } from './query-intent';
@@ -27,6 +27,8 @@ const fetched = (data: ProviderDeckData): UpdatedAt | undefined => (data.fetched
 const joined = (first?: UpdatedAt, second?: UpdatedAt): UpdatedAt | undefined => { if (!first || !second) return first ?? second; const times = [first.at, second.at, first.oldest ?? first.at, second.oldest ?? second.at].sort(); return { at: times.at(-1)!, ...(times[0] !== times.at(-1) ? { oldest: times[0] } : {}) }; };
 /** When Search Console or Semrush supplied the figures; the oldest of the lists used. */
 export const answerUpdated = (outcomes: readonly ToolOutcome[]): UpdatedAt | undefined => { const oldest = outcomes.map(outcome => (outcome.deckData?.kind === 'semrush_snapshot' ? outcome.deckData.retrievedAt : sourcesOf(outcome).includes('gsc') ? outcome.updatedAt : undefined)).filter((at): at is string => Boolean(at)).sort()[0]; return oldest ? { at: oldest } : undefined; };
+/** The day an Ahrefs list was measured, when it is not the period of the key figures. */
+const listDay = (data: ProviderDeckData) => { if (data.provider !== 'ahrefs' || !data.list?.range) return null; const label = formatRange(data.list.range); return label === data.periodLabel ? null : label; };
 /** One short line per source: what it covers, for which period, and how recent it is. */
 export function sourceNotes(outcomes: readonly ToolOutcome[]): SourceNote[] {
   const notes: SourceNote[] = []; const add = (source: SourceId, covers: string, period: string, status: string, updated?: UpdatedAt) => { const same = notes.find(note => note.source === SOURCE_LABEL[source] && note.period === period.replace(/ \(.*\)$/, '') && note.status === status); if (same) { if (!same.covers.includes(covers)) same.covers += `; ${covers}`; const span = joined(same.updated, updated); if (span) same.updated = span; } else notes.push({ source: SOURCE_LABEL[source], covers, period: period.replace(/ \(.*\)$/, ''), status, ...(updated ? { updated } : {}) }); };
@@ -34,7 +36,7 @@ export function sourceNotes(outcomes: readonly ToolOutcome[]): SourceNote[] {
     const data = outcome.deckData; const at = answerUpdated([outcome]); const final = at ? '' : 'Final data';
     if (data?.kind === 'provider_report') {
       if (data.provider === 'combined') { add('gsc', `Clicks and positions, ${data.covers}`, data.periodLabel, final, at); add('ga4', `Organic sessions, ${data.covers}`, data.periodLabel, fetched(data) ? '' : final, fetched(data)); if (sourcesOf(outcome).includes('ahrefs')) add('ahrefs', 'Tracked keywords per page, desktop, United States', data.notices.find(note => /^Ahrefs tracked keywords/.test(note))?.match(/measured ([^,]+(?:, \d{4})?)/)?.[1] ?? 'latest measurement', ''); }
-      else add(data.provider === 'semrush' ? 'semrush' : data.provider, capital(data.covers), data.periodLabel, [data.estimated && 'Estimates', invented(data) && 'Invented preview figures'].filter(Boolean).join('. '), fetched(data));
+      else add(data.provider === 'semrush' ? 'semrush' : data.provider, capital(data.covers), `${data.periodLabel}${listDay(data) ? `; list: ${listDay(data)}` : ''}`, [data.estimated && 'Estimates', invented(data) && 'Invented preview figures'].filter(Boolean).join('. '), fetched(data));
     } else if (data?.kind === 'semrush_snapshot') add('semrush', 'Whole website, United States', data.period ? businessPeriod({ start: `${data.period}-01`, end: lastDay(data.period) }) : 'latest data', 'Estimates', at);
     else add('gsc', capital(outcome.scope?.label ?? 'whole website, all countries'), describePeriod(outcome.range), final, at);
   }
@@ -82,7 +84,7 @@ export function providerSlides(data: ProviderDeckData, options: { cards: boolean
   const metrics = data.figures.map(item => item.key).filter(key => METRIC_BY_KEY[key] && data.series.filter(point => typeof point[key] === 'number').length > 1).slice(0, 4);
   if (metrics.length) slides.push({ group: 'charts', slide: { ...section, type: 'trend_chart', title: `${data.title} over time`, subtitle: `${source}${data.estimated ? ' estimates' : ''}, ${data.covers}. Each metric has its own axis.`, chart: 'line', indexed: false, metrics, series: data.series } });
   if (data.bands) slides.push({ group: 'charts', slide: { ...section, type: 'share_chart', title: data.bands.title, subtitle: `${source}, ${data.covers}, ${data.periodLabel}.`, chart: 'bar', valueLabel: data.bands.valueLabel, unit: 'count', rows: data.bands.rows, ...(data.bands.note ? { note: data.bands.note } : {}) } });
-  if (data.list?.chart) slides.push({ group: 'charts', slide: { ...section, type: 'share_chart', title: data.list.title, subtitle: `${data.periodLabel}. Same rows as the table.`, chart: 'bar', valueLabel: data.list.chart.valueLabel, unit: data.list.chart.unit, rows: data.list.chart.rows } });
+  if (data.list?.chart) slides.push({ group: 'charts', slide: { ...section, type: 'share_chart', title: data.list.title, subtitle: `${listDay(data) ?? data.periodLabel}. Same rows as the table.`, chart: 'bar', valueLabel: data.list.chart.valueLabel, unit: data.list.chart.unit, rows: data.list.chart.rows } });
   return slides;
 }
 
@@ -103,13 +105,14 @@ export function providerSentence(outcome: ToolOutcome, asked: readonly string[] 
   const period = data.periodLabel.replace(/ \(.*\)$/, ''); const before = data.previousLabel?.replace(/ \(.*\)$/, '') ?? null;
   if (data.provider === 'combined') { const what = data.title.replace(/^Pages/, 'pages'); return data.list?.total ? `${data.list.checked ? `Of the ${n0(data.list.checked)} pages compared, ${n0(data.list.total)} are ${what}` : `${n0(data.list.total)} ${what}`}, ${period} compared with ${before}.${data.list.leader ? ` ${data.list.leader} is first in the table.` : ''}` : `No ${what} were found for ${period} compared with ${before}.`; }
   if (data.provider === 'semrush') return data.list?.total ? `Semrush lists ${n0(data.list.total)} ${data.title.replace(/ \(Semrush estimates\)$/, '').replace(/^./, letter => letter.toLowerCase()).replace('estimates by country', 'countries and devices with estimates')} (${period}).${data.list.leader ? ` First in the list: ${data.list.leader}.` : ''}` : null;
-  const given = data.figures.filter(item => item.value !== null); const named = data.provider === 'ga4' ? asked.map(key => given.find(item => item.key === key)).filter((item): item is ProviderFigure => Boolean(item)) : []; const known = named.length > 1 ? named : named.length && named[0] !== given[0] ? [named[0], given[0]] : given.slice(0, data.provider === 'ga4' ? 1 : 4); const lead = data.list?.leader ? ` First in the list: ${data.list.leader}.` : '';
+  const given = data.figures.filter(item => item.value !== null); const named = data.provider === 'ga4' ? asked.map(key => given.find(item => item.key === key)).filter((item): item is ProviderFigure => Boolean(item)) : []; const known = named.length > 1 ? named : named.length && named[0] !== given[0] ? [named[0], given[0]] : given.slice(0, data.provider === 'ga4' ? 1 : 4); const lead = data.list?.leader ? ` First in the list${listDay(data) ? ` (${listDay(data)})` : ''}: ${data.list.leader}.` : '';
   if (data.empty) return `${SOURCE_LABEL[data.provider as 'ga4' | 'ahrefs']} has no data for this selection in ${period} (${data.covers}).`;
   if (!known.length) return data.list?.leader ? `${data.title}, ${period}.${lead}` : null;
   return data.provider === 'ga4' ? `Google Analytics recorded ${known.map(item => item.unit === 'percent' ? `an ${phrase(item, before, 'label').replace(': ', ' of ')}` : phrase(item, before)).join(' and ')} in ${period} (${data.covers}).${lead}` : `Ahrefs, ${data.covers}, ${period}. ${known.map(item => phrase(item, before, 'label')).join('; ').replace(/^[a-z]/, letter => letter.toUpperCase())}.${lead}`;
 }
 /** Sources whose main figure an answer does not give, because it was left out or its sentence did not pass the checks. */
 export function missingFigures(outcomes: readonly ToolOutcome[], text: string, asked: readonly string[] = []): string[] {
-  return outcomes.flatMap(outcome => { const data = outcome.deckData; if (data?.kind !== 'provider_report' || data.provider === 'combined') return []; const main = data.figures.find(item => item.key === asked[0] && item.value !== null) ?? data.figures.find(item => item.value !== null); if (data.empty) return [providerSentence(outcome)!]; const sentence = main && !text.includes(show(main.unit, main.value!)) ? providerSentence(outcome, asked) : null; return sentence ? [sentence] : []; });
+  const said = new Set<string>();
+  return outcomes.flatMap(outcome => { const data = outcome.deckData; if (data?.kind !== 'provider_report' || data.provider === 'combined') return []; const same = `${data.provider} ${data.report} ${data.covers} ${data.periodLabel}`; if (said.has(same)) return []; said.add(same); const main = data.figures.find(item => item.key === asked[0] && item.value !== null) ?? data.figures.find(item => item.value !== null); if (data.empty) return [providerSentence(outcome)!]; const sentence = main && !text.includes(show(main.unit, main.value!)) ? providerSentence(outcome, asked) : null; return sentence ? [sentence] : []; });
 }
 export function providerFigureLine(data: ProviderDeckData): string { return `${data.provider === 'combined' ? 'Search Console and Google Analytics' : SOURCE_LABEL[data.provider]}, ${data.title}, ${data.periodLabel}${data.previousLabel ? ` vs ${data.previousLabel}` : ''}: ${data.figures.filter(item => item.value !== null).map(item => `${item.label} ${show(item.unit, item.value)}${item.previous === null ? '' : ` (before ${show(item.unit, item.previous)})`}`).join(' · ') || `${n0(data.list?.total ?? 0)} rows`}.`; }

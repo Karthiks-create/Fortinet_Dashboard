@@ -1,4 +1,5 @@
 /** GA4 and Ahrefs reports in the dashboard components: sections, sources, notes and exported files. Offline, invented data. */
+import './no-local-data';
 import assert from 'node:assert/strict'
 import { renderToStaticMarkup } from 'react-dom/server'
 import React from 'react'

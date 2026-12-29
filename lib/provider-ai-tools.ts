@@ -40,7 +40,7 @@ const word = z.string().check(z.trim(), z.minLength(1), z.maxLength(120), z.rege
 const subject = { topics: z.optional(list(topicName, 1, 5)), sections: z.optional(list(topicName, 1, 5)), pages: z.optional(list(pageAddress, 1, 100)), path_contains: z.optional(word) };
 const limit = z._default(whole(1, 500), 10);
 export const providerSchemas = {
-  ga4_report: z.strictObject({ ...toolPeriod, ...subject, report: z._default(z.enum(['overall', 'organic', 'direct', 'ai_assistant', 'events']), 'overall'), list: z.optional(z.enum(Object.keys(GA4_LISTS) as [Ga4List, ...Ga4List[]])), channel: z.optional(word), source_medium: z.optional(word), country: z.optional(word), device: z.optional(z.enum(['desktop', 'mobile', 'tablet'])), event: z.optional(word), sort_by: z._default(z.enum(['sessions', 'users', 'engaged_sessions', 'engagement_rate', 'count', 'change']), 'sessions'), sort_direction: direction, limit, interval: z.optional(z.enum(['Daily', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'])) }),
+  ga4_report: z.strictObject({ ...toolPeriod, ...subject, report: z._default(z.enum(['overall', 'organic', 'direct', 'ai_assistant', 'events']), 'overall'), list: z.optional(z.enum(Object.keys(GA4_LISTS) as [Ga4List, ...Ga4List[]])), channel: z.optional(word), source_medium: z.optional(word), country: z.optional(word), /** Only these rows of the list of countries. */ countries: z.optional(z.array(word).check(z.maxLength(10))), device: z.optional(z.enum(['desktop', 'mobile', 'tablet'])), event: z.optional(word), sort_by: z._default(z.enum(['sessions', 'users', 'engaged_sessions', 'engagement_rate', 'count', 'change']), 'sessions'), sort_direction: direction, limit, interval: z.optional(z.enum(['Daily', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'])) }),
   ahrefs_report: z.strictObject({ ...toolPeriod, ...subject, report: z._default(z.enum(Object.keys(AHREFS_REPORT) as [string, ...string[]]), 'tracked_keywords'), list: z.optional(z.enum(Object.keys(AHREFS_LISTS) as [AhrefsList, ...AhrefsList[]])), match_topics_on: z.optional(z.enum(['keywords', 'pages'])), keyword_contains: z.optional(word), device: z._default(z.enum(['desktop', 'mobile']), 'desktop'), placement: z._default(z.enum(['any', 'organic', 'ai_overview']), 'any'), position_min: z.optional(number(1, 1000)), position_max: z.optional(number(1, 1000)), sort_by: z._default(z.enum(['estimated_visits', 'search_volume', 'position', 'position_change']), 'estimated_visits'), sort_direction: direction, limit, latest: z._default(z.boolean(), false) }),
   page_comparison: z.strictObject({ ...toolPeriod, ...subject, require: z._default(list(z.enum(['clicks_down', 'clicks_up', 'position_down', 'position_up', 'sessions_down', 'sessions_up', 'engagement_down', 'low_ctr']), 0, 5), []), sort_by: z._default(z.enum(['click_change', 'session_change', 'engagement_change', 'position_change', 'clicks', 'sessions', 'impressions']), 'click_change'), sort_direction: direction, tracked_keywords: z._default(z.boolean(), false), limit }),
 } as const;
@@ -59,7 +59,7 @@ export type ProviderFigure = { key: string; label: string; unit: 'count' | 'perc
 export type ProviderDeckData = {
   kind: 'provider_report'; provider: ProviderId; report: string; title: string; /** What the figures cover, e.g. "Organic Search, sessions that include Cyberglossary pages". */ covers: string; estimated: boolean;
   periodLabel: string; previousLabel: string | null; figures: ProviderFigure[]; series: SeriesPoint[]; bands: { title: string; note: string; valueLabel: string; rows: ShareRow[] } | null;
-  list: { title: string; datasetId: string; total: number; chart: { valueLabel: string; unit: 'count' | 'percent'; rows: ShareRow[] } | null; leader: string | null; /** Set when only the most important rows were checked against every condition. */ checked?: number } | null;
+  list: { title: string; datasetId: string; total: number; chart: { valueLabel: string; unit: 'count' | 'percent'; rows: ShareRow[] } | null; leader: string | null; /** The dates of the rows. */ range?: Range; /** Set when only the most important rows were checked against every condition. */ checked?: number } | null;
   notices: string[]; origin: DataOrigin; fetchedAt: string | null; oldestFetchedAt?: string; synthetic: boolean; empty: boolean;
 };
 export type ProviderEntity = { dimension: string; value: string; label: string };
@@ -113,7 +113,7 @@ function buildList(ctx: ProviderToolContext, options: { title: string; nameLabel
   const ranks = /_position$/.test(columns[0].key);
   const chart = !ranks && shown.length > 1 && shown.length <= 25 ? { valueLabel: columns[0].label, unit: columns[0].unit, rows: shown.filter(row => row.values[0] !== null).map(row => ({ label: row.name, value: row.values[0]!, ...(shares ? { share: row.values[0]! / shares * 100 } : {}) })) } : null;
   const first = shown[0]; const leader = first && first.values[0] !== null ? ranks ? `“${first.name}” (${columns[0].label.toLowerCase()} ${first.values[0]}${first.note && !options.kind.startsWith('semrush') ? `, ${first.note.replace(/^[A-Z](?=[a-z])/, letter => letter.toLowerCase())}` : ''})` : `${first.name} (${format(first.values[0], columns[0].unit)} ${columns[0].label.toLowerCase()})` : null;
-  return { datasets, summary, sent: listed.length, deck: { title: options.title, datasetId: result.id, total: rows.length, chart, leader } };
+  return { datasets, summary, sent: listed.length, deck: { title: options.title, datasetId: result.id, total: rows.length, chart, leader, range: options.range } };
 }
 const format = (value: number, unit: string) => (unit === 'percent' ? `${value.toFixed(1)}%` : Math.round(value).toLocaleString('en-US'));
 
@@ -173,6 +173,7 @@ async function ga4Tool(ctx: ProviderToolContext, input: Ga4Input): Promise<Provi
     const columns: Column[] = table.metrics.map(item => ({ key: keyOf(item)!, label: item.label, unit: unitOf(item) })); const sortKey = { sessions: 'ga4_sessions', users: 'ga4_users', engaged_sessions: 'ga4_engaged_sessions', engagement_rate: 'ga4_engagement_rate', count: 'ga4_event_count', change: '' }[input.sort_by]; const at = Math.max(columns.findIndex(item => item.key === sortKey), 0);
     const names = new Set<string>([...table.rows.map(row => row.name), ...(before && input.sort_by === 'change' ? before.keys() : [])]); const now = new Map(table.rows.map(row => [row.name, row])); const zero = columns.map((item): Value => (item.unit === 'percent' ? null : 0));
     let rows: ListRow[] = [...names].filter(item => !(paged && item === NO_PAGE)).map(item => { const row = now.get(item); return { name: item, note: row?.note, values: row?.values ?? zero, ...(before ? { previous: before.get(item)?.values[at] ?? (columns[at].unit === 'percent' ? null : 0) } : {}) }; });
+    if (wanted === 'countries' && input.countries?.length) { const named = new Set(input.countries.map(item => item.toLowerCase())); rows = rows.filter(row => named.has(row.name.toLowerCase())); }
     const change = (row: ListRow) => (row.values[at] !== null && row.previous != null ? row.values[at]! - row.previous : null); const down = input.sort_direction === 'asc';
     if (input.sort_by === 'change') { if (!before) throw new ToolInputError('A comparison period is needed to rank by change.'); rows = rows.filter(row => (change(row) ?? 0) !== 0 && (change(row)! < 0) === down).sort((a, b) => (down ? change(a)! - change(b)! : change(b)! - change(a)!)); }
     else rows.sort((a, b) => ((down ? 1 : -1) * ((a.values[at] ?? (down ? Infinity : -Infinity)) - (b.values[at] ?? (down ? Infinity : -Infinity)))));
@@ -253,8 +254,10 @@ function ahrefsList(ctx: ProviderToolContext, input: AhrefsInput, chosen: Ahrefs
     notes.push('A position counts within the kind of result named under Placement.');
   }
   if (sample) notes.push(table.note ?? `Showing ${table.rows.length} available records.`);
+  // A list is measured on its own day, named in its title, which can differ from the period of the key figures.
+  const dated = [...table.title.matchAll(/\b[A-Z][a-z]{2} \d{1,2}, \d{4}\b(?! ?[–-])/g)].at(-1)?.[0]; const day = dated && !/[–-] ?[A-Z]?[a-z]* ?\d{1,2}, \d{4}/.test(table.title) ? parseDay(dated) : null; const own: Range = day ? { start: day, end: day } : range;
   const pageLike = chosen === 'pages'; const dimension = chosen === 'competitors' ? 'competitor' : position >= 0 ? 'ahrefs_keyword' : `ahrefs_${chosen}`;
-  return buildList(ctx, { title: table.title, nameLabel: table.nameLabel, noteLabel: table.noteLabel, dimension, kind: `ahrefs_${chosen}`, columns, rows, limit: input.limit, range, scope, compared: null, complete: !sample && ['ai_platforms', 'competitors', 'categories'].includes(chosen), page: pageLike, note: notes.join(' ') });
+  return buildList(ctx, { title: table.title, nameLabel: table.nameLabel, noteLabel: table.noteLabel, dimension, kind: `ahrefs_${chosen}`, columns, rows, limit: input.limit, range: own, scope, compared: null, complete: !sample && ['ai_platforms', 'competitors', 'categories'].includes(chosen), page: pageLike, note: notes.join(' ') });
 }
 
 // ---------------------------------------------------------------- Semrush lists

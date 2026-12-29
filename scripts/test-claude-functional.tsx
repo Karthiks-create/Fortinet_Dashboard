@@ -8,6 +8,7 @@
  * ratio calibrated on the live run (5,084 counted tokens for the November
  * search-performance round) and must stay under the 8,000-token limit.
  */
+import './no-local-data';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

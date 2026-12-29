@@ -3,6 +3,7 @@
  * No network: Claude and GSC are replaced by deterministic fakes, and the
  * budget ledger lives in a temporary directory.
  */
+import './no-local-data';
 import { interpretQuestion } from '../lib/query-intent';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';

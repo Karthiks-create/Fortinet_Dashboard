@@ -1,3 +1,4 @@
+import './no-local-data';
 import { convertSemrushRows, parseSemrushDelimited } from '../lib/semrush-import';
 
 const csv = `Keyword,Position,Date,Domain,Database\nfirewall,2,2026-11-01,fortinet.com,us\nnetwork security,12,2026-11-01,fortinet.com,us`;

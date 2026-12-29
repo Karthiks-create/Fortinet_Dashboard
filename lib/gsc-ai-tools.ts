@@ -75,7 +75,7 @@ const schemas = {
   gsc_keyword_page_performance: z.strictObject({ start: z.optional(date), end: z.optional(date), comparison: z._default(z.literal('none'), 'none'), ...rowFilters, ...scope, sort_by: z._default(z.enum(SORTS), 'clicks'), sort_direction: direction, limit }),
   gsc_keyword_rankings: z.strictObject({ ...base, ...rowFilters, ...scope, sort_by: z._default(z.enum([...SORTS, 'position_change', 'click_change']), 'clicks'), sort_direction: direction, include_distribution: z._default(z.boolean(), false), limit }),
   gsc_page_performance: z.strictObject({ ...base, ...rowFilters, ...scope, sort_by: z._default(z.enum([...SORTS, 'click_change']), 'clicks'), sort_direction: direction, limit }),
-  gsc_breakdown: z.strictObject({ ...base, ...scope, dimension: z.enum(['device', 'country', 'searchAppearance']), limit }),
+  gsc_breakdown: z.strictObject({ ...base, ...scope, dimension: z.enum(['device', 'country', 'searchAppearance']), limit, /** Only these countries, by code. */ countries: z.optional(z.array(z.string()).check(z.maxLength(10))) }),
   semrush_snapshot: z.strictObject({ report: z._default(z.enum(['overview', 'keywords', 'competitors', 'pages', 'subdomains', 'countries', 'new', 'lost', 'improved', 'declined']), 'overview'), limit: z._default(whole(1, 100), 20), compare: z.optional(z.string().check(z.regex(/^\d{4}-\d{2}$/))), query_contains: z.optional(z.array(z.string())), topics: z.optional(z.array(z.string())), position_min: z.optional(z.number()), position_max: z.optional(z.number()), sort_by: z.optional(z.enum(['position'])), snapshot: z._default(z.enum(['period', 'latest']), 'period') }),
 } as const;
 
@@ -895,7 +895,7 @@ export class GscToolSession {
     };
   }
 
-  private async breakdown(range: Range, resolved: ResolvedComparison | null, input: ScopeInput & { dimension: 'device' | 'country' | 'searchAppearance'; limit: number }): Promise<ToolResult> {
+  private async breakdown(range: Range, resolved: ResolvedComparison | null, input: ScopeInput & { dimension: 'device' | 'country' | 'searchAppearance'; limit: number; countries?: string[] }): Promise<ToolResult> {
     const source = 'gsc_breakdown' as const;
     if (input.brand && input.brand !== 'all') throw new ToolInputError(`Branded and non-branded searches cannot be split by ${input.dimension}: Search Console has no brand filter. Leave the brand filter out, or ask for keywords in one ${input.dimension === 'searchAppearance' ? 'device or country' : input.dimension}.`);
     const filters = scopeFilters(input, 'pages', this.clientId); const part = scopeOf(input, source, this.clientId);
@@ -907,8 +907,9 @@ export class GscToolSession {
     const rows = current.rows.map(row => {
       const prior = previousMap.get(row.key);
       return { value: display(row.key), code: row.key, ...metricCells(row), click_share_pct: sum.clicks ? (row.clicks / sum.clicks) * 100 : 0, impression_share_pct: sum.impressions ? (row.impressions / sum.impressions) * 100 : 0, ...(previous ? { prev_clicks: prior?.clicks ?? 0, click_change_pct: prior?.clicks ? ((row.clicks - prior.clicks) / prior.clicks) * 100 : null } : {}) };
-    }).sort((a, b) => b.clicks - a.clicks);
-    for (const row of current.rows) {
+    }).filter(row => !input.countries || input.dimension !== 'country' || input.countries.includes(row.code.toLowerCase())).sort((a, b) => b.clicks - a.clicks);
+    const kept = new Set(rows.map(row => row.code));
+    for (const row of current.rows.filter(item => kept.has(item.key))) {
       const scope = `${input.dimension}:${row.key}`; const entity: Entity = { dimension: input.dimension, value: row.key, label: `${input.dimension} ${display(row.key)}` };
       this.registerMetrics(scope, row, range, entity, source);
       this.register(`clicks_rank:${scope}`, 'clicks_rank', rows.findIndex(item => item.code === row.key) + 1, 'rank', range, { ...entity, label: `${entity.label}, rank by clicks among ${rows.length} ${input.dimension} rows` }, source);
@@ -1223,7 +1224,7 @@ export function primaryToolCalls(intent: QueryIntent): { name: ToolName; input: 
     else if (intent.keywordPages) calls.push({ name: 'gsc_keyword_page_performance', input: { ...base, sort_by: 'clicks', limit: intent.limit ?? 10 } });
     else if (intent.entity === 'keywords') calls.push({ name: 'gsc_keyword_rankings', input: { ...base, ...comparison, sort_by: intent.sort.explicit ? intent.sort.metric : 'clicks', limit: intent.limit ?? (intent.answerKind === 'report' ? 20 : 10) } });
     else if (intent.entity === 'pages') calls.push({ name: 'gsc_page_performance', input: { ...base, ...comparison, sort_by: intent.sort.explicit ? (intent.sort.metric === 'position_change' ? 'position' : intent.sort.metric) : 'clicks', limit: intent.limit ?? 10 } });
-    else if (intent.entity === 'device' || intent.entity === 'country' || intent.entity === 'searchAppearance') calls.push({ name: 'gsc_breakdown', input: { ...base, ...comparison, dimension: intent.entity, limit: Math.min(intent.limit ?? (intent.entity === 'country' ? 20 : 15), 100) } });
+    else if (intent.entity === 'device' || intent.entity === 'country' || intent.entity === 'searchAppearance') calls.push({ name: 'gsc_breakdown', input: { ...base, ...comparison, dimension: intent.entity, limit: Math.min(intent.limit ?? (intent.entity === 'country' ? 20 : 15), 100), ...(intent.entity === 'country' && intent.filters.countries?.length ? { countries: intent.filters.countries.map(item => item.code.toLowerCase()) } : {}) } });
     else calls.push({ name: 'gsc_search_performance', input: { ...base, ...comparison } });
     if (intent.withPages) calls.push({ name: 'gsc_page_performance', input: { ...base, ...comparison, sort_by: 'clicks', limit: 10 } });
     if (intent.answerKind === 'report' && intent.entity !== 'overview' && intent.entity !== 'trend') calls.push({ name: 'gsc_search_performance', input: { ...base } });

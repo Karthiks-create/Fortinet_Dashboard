@@ -7,6 +7,7 @@
  * response.json) is present, its exact GSC values are replayed through the new
  * pipeline as well; otherwise those checks are skipped and reported as such.
  */
+import './no-local-data';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

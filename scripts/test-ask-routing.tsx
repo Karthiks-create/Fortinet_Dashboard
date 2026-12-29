@@ -1,4 +1,5 @@
 /** Ask AI: plain-language retrieval without AI, periods, clarifications and failures. No network and no paid request. */
+import './no-local-data';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

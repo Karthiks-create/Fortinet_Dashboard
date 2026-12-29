@@ -1,3 +1,4 @@
+import './no-local-data';
 import { reconcileMetricSelection } from '../lib/metric-selection';
 
 const fiveMetricReport = ['keywords', 'top3', 'top10', 'page1', 'page2'];

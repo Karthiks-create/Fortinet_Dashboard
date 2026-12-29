@@ -1,4 +1,5 @@
 /** Semrush prices, switches and the local usage history. Offline; no request is made. */
+import './no-local-data';
 import assert from 'node:assert/strict';
 import { assertSemrushRequestAllowed, SemrushBudgetError, semrushFingerprint, semrushMaximum } from '../lib/semrush-budget';
 import { setSemrushKeyForTests } from '../lib/semrush-balance';

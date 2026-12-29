@@ -7,6 +7,7 @@
  * Expected values are recomputed with patterns written in this file, not with the app's rules.
  * No network and no paid requests; Claude is scripted; the budget ledger is a temporary file.
  */
+import './no-local-data';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

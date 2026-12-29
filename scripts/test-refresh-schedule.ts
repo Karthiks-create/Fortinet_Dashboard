@@ -1,4 +1,5 @@
 /** Scheduled updates: times, approval of paid jobs, lock, records and the protected route. Local stand-ins; `--real` uses the real store under a test prefix. */
+import './no-local-data';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { connectTestStore } from './test-store';

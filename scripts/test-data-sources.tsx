@@ -1,4 +1,5 @@
 /** The Data source menu: sources per page, filters on switching, data status, permissions and exports. Offline, invented data. */
+import './no-local-data';
 import assert from 'node:assert/strict'
 import { renderToStaticMarkup } from 'react-dom/server'
 import React from 'react'

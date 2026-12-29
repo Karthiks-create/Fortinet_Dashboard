@@ -1,4 +1,5 @@
 /** Administrator access for paid data: the pass, its limits, and that every paid route asks for it. Offline. */
+import './no-local-data';
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 

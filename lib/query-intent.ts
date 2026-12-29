@@ -25,6 +25,8 @@ export type IntentFilters = {
   queryContains: string[]; queryExcludes: string[]; pageContains: string | null;
   positionMin: number | null; positionMax: number | null;
   device: 'mobile' | 'desktop' | 'tablet' | null; country: { code: string; name: string } | null;
+  /** Two or more countries to put side by side; `country` is empty then. */
+  countries?: { code: string; name: string }[];
   minClicks: number | null; maxClicks: number | null; minImpressions: number | null; maxImpressions: number | null; minCtr: number | null; maxCtr: number | null;
   /** "High impressions but low CTR": thresholds are calculated from the retrieved rows (lib/low-ctr.ts). */
   highImpressionsLowCtr: boolean;
@@ -486,6 +488,12 @@ function detectFilters(prompt: string, text: string, entity: Entity, clientId: s
       const re = new RegExp(`\\b(?:in|from|for)\\s+(?:the\\s+)?${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z])`);
       if (re.test(text)) { const code = index.get(name)!; filters.country = { code, name: countryName(code) }; break; }
     }
+    // "in Germany or in India": every country that is named, not only the first one.
+    if (filters.country) {
+      const escaped = names.map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'); const group = text.match(new RegExp(`\\b(?:in|from|for|between|of)\\s+(?:the\\s+)?(?:${escaped})(?![a-z])(?:\\s*(?:,|and|or|vs\\.?|versus|with|than|to)(?:\\s+(?:and|or))?\\s+(?:(?:in|from|for)\\s+)?(?:the\\s+)?(?:${escaped})(?![a-z]))+`));
+      const codes = group ? [...new Set([...group[0].matchAll(new RegExp(`(?<![a-z])(?:${escaped})(?![a-z])`, 'g'))].map(match => index.get(match[0])!))] : [];
+      if (codes.length > 1) { filters.countries = codes.slice(0, 10).map(code => ({ code, name: countryName(code) })); filters.country = null; }
+    }
   }
   const threshold = /\b(at least|more than|over|above|greater than|min(?:imum)?(?: of)?|fewer than|less than|under|below|at most|max(?:imum)?(?: of)?)\s+([\d,.]+[km]?)\s*(%?)\s*(clicks?|impressions?|ctr|click[- ]through rate)?/g;
   for (const match of text.matchAll(threshold)) {
@@ -566,6 +574,10 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
     const [first, second] = [previousIntent.earlierRange, prior].sort((a, b) => a.start.localeCompare(b.start));
     found = { range: second, comparison: first, reason: 'the two periods just discussed', consumed: [], clipped: previousIntent.period.partial && second === prior } as PeriodResult;
   }
+  // "Did it fall between October and November?": the later month against the earlier one, not both as one period.
+  if (found && !found.comparison && wholeMonths(found.range) === 2 && new RegExp(`\\b(?:between|from)\\s+${MONTH_RE}(?:\\s+\\d{4})?\\s+(?:and|to)\\s+${MONTH_RE}\\b`).test(text) && /\b(?:f[ae]ll\w*|dr[o]p\w*|declin\w*|decreas\w*|los[et]\w*|lost|gr[eo]w\w*|ris\w+|rose|increas\w*|gain\w*|improv\w*|chang\w*|differ\w*)\b/.test(text)) {
+    const last = `${found.range.end.slice(0, 7)}-01`; found = { ...found, range: { start: last, end: found.range.end }, comparison: { start: found.range.start, end: addDays(last, -1) } };
+  }
   // "Compare that with October": the only month named is the comparison; the report period is the one under discussion.
   if (found && !found.comparison && (wholeMonth(found.range) ? COMPARED_WITH_MONTH.test(text) : wholeMonths(found.range) > 1 && COMPARED_WITH_RANGE.test(text))) {
     const base = prior ?? previousCompleteMonth(options.finalizedThrough);
@@ -633,6 +645,12 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   // The same list keeps its ranking unless the question names another one.
   if ((followUp || continues) && previousIntent && entity === previousIntent.entity && !sort.explicit && previousIntent.sort.explicit && previousIntent.sort.metric !== 'click_change' && previousIntent.sort.metric !== 'position_change') sort = previousIntent.sort;
   const filters = detectFilters(prompt, text, entity, client.id);
+  if (filters.countries && (entity === 'overview' || entity === 'trend')) entity = 'country';
+  else if (filters.countries) {
+    // A list of keywords or pages is for one country at a time.
+    const [first, ...others] = filters.countries; filters.country = first; delete filters.countries;
+    sources = { ...sources, periodGaps: [...sources.periodGaps, `This list is for ${first.name} only. Ask the same question for ${joinNames(others.map(item => item.name))} to compare them.`] };
+  }
   const limit = detectLimit(core);
   // "Top 10 for last week" names no subject: keywords are the usual list, and the answer says so.
   const assumedKeywords = entity === 'overview' && limit !== null && /\b(?:top|best|worst|leading|bottom)\b/.test(text);
@@ -729,6 +747,7 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
     intent.filters = { ...filters, device: filters.device ?? (entity === 'device' ? null : previous.device), country: filters.country ?? (entity === 'country' ? null : previous.country), brand: filters.brand ?? (entity === 'keywords' || entity === 'overview' || entity === 'trend' ? previous.brand : null) };
   }
   intent.filters = { ...intent.filters, ...subjectFilters, matchOn, excludeCategories: subjectFilters.excludeCategories.length ? subjectFilters.excludeCategories : continues || followUp ? previousIntent?.filters.excludeCategories ?? [] : [] };
+  if (filters.country || entity !== 'country') delete intent.filters.countries;
   if (thosePages.length) intent.filters.pages = thosePages; else if (names.length || wholeSite) delete intent.filters.pages;
   if (thosePages.length && providers) intent.filters.pages = thosePages.slice(0, 100);
   if (providers) { sources = { ...sources, periodGaps: [...sources.periodGaps, ...providers.notes, ...providerLimits(providers, intent)] }; intent.sources = sources; }
@@ -909,6 +928,7 @@ export function describeFilters(filters: IntentFilters): string[] {
   if (filters.positionMin !== null || filters.positionMax !== null) parts.push(`Average position ${filters.positionMin ?? 1}–${filters.positionMax ?? '∞'}`);
   if (filters.device) parts.push(`${filters.device[0].toUpperCase()}${filters.device.slice(1)} searches`);
   if (filters.country) parts.push(`Searches from ${filters.country.name}`);
+  if (filters.countries?.length) parts.push(`Countries: ${filters.countries.map(item => item.name).join(', ')}`);
   if (filters.minClicks !== null) parts.push(`At least ${filters.minClicks.toLocaleString('en-US')} clicks`);
   if (filters.maxClicks !== null) parts.push(`At most ${filters.maxClicks.toLocaleString('en-US')} clicks`);
   if (filters.minImpressions !== null) parts.push(`At least ${filters.minImpressions.toLocaleString('en-US')} impressions`);

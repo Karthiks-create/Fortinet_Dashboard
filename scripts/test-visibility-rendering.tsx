@@ -1,3 +1,4 @@
+import './no-local-data';
 import assert from 'node:assert/strict'
 import { renderToStaticMarkup } from 'react-dom/server'
 import React from 'react'

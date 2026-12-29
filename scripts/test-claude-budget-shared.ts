@@ -1,4 +1,5 @@
 /** Claude budget, answers and provider separation in shared storage. Local stand-in; `--real` uses the real store under a test prefix. No AI request. */
+import './no-local-data';
 import assert from 'node:assert/strict';
 import { connectTestStore } from './test-store';
 

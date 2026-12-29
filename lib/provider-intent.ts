@@ -360,7 +360,7 @@ export function providerCallInput(name: ProviderToolName, raw: Record<string, un
     if (ahrefs && filters.queryContains.length) set('keyword_contains', filters.queryContains[0]);
     if (ahrefs && filters.positionMin !== null) set('position_min', filters.positionMin); if (ahrefs && filters.positionMax !== null) set('position_max', filters.positionMax);
   }
-  if (name === 'ga4_report') { if (filters.country) set('country', filters.country.name); if (filters.device && input.list !== 'devices') set('device', filters.device); }
+  if (name === 'ga4_report') { if (filters.country) set('country', filters.country.name); if (filters.countries?.length && input.country === undefined) { if (!planned || !input.list) input.list = 'countries'; if (input.list === 'countries') set('countries', filters.countries.map(item => item.name)); } if (filters.device && input.list !== 'devices') set('device', filters.device); }
   if (ahrefs) {
     if (input.device === undefined && filters.device && filters.device !== 'tablet') input.device = filters.device;
     // Positions and links "now": without a named period, a question about Ahrefs alone gets the newest measurement.
