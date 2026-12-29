@@ -50,7 +50,7 @@ export const reportNavigation: readonly ReportGroup[] = [
       { id: 'llm-traffic', title: 'LLM Traffic', ga4: 'llm', sources: ['GA4'], defaultSource: 'GA4', view: 'llm', report: 'LLM Traffic' },
       { id: 'mentions-visibility', title: 'Mentions / Visibility', view: 'coming-soon' },
       { id: 'citation', title: 'Citation', ahrefs: 'citation', sources: ['Ahrefs'], defaultSource: 'Ahrefs', view: 'coming-soon' },
-      { id: 'share-of-voice', title: 'Share of Voice', view: 'coming-soon' },
+      { id: 'share-of-voice', title: 'Share of Voice', ahrefs: 'share-of-voice', sources: ['Ahrefs'], defaultSource: 'Ahrefs', view: 'coming-soon' },
     ],
   },
   {
@@ -60,7 +60,7 @@ export const reportNavigation: readonly ReportGroup[] = [
   {
     id: 'operational-metrics', label: 'Operational Metrics', icon: ClipboardList,
     pages: [
-      { id: 'new-content', title: 'New Content', view: 'coming-soon' },
+      { id: 'new-content', title: 'New Content', ahrefs: 'new-content', sources: ['Ahrefs'], defaultSource: 'Ahrefs', view: 'coming-soon' },
       { id: 'content-refresh', title: 'Content Refresh', view: 'coming-soon' },
       { id: 'internal-linking', title: 'Internal Linking', view: 'coming-soon' },
       { id: 'infographics', title: 'Infographics', view: 'coming-soon' },

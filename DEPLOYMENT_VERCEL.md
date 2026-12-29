@@ -61,11 +61,14 @@ Optional, each after its own approval:
 
 | Variable | Value | Effect |
 | --- | --- | --- |
-| `AHREFS_PAID_REQUESTS_ENABLED`, `AHREFS_PAID_REQUESTS_AUTHORIZED` | Both `true` | Paid Ahrefs requests after a confirmation. Needs the unit ledger |
-| `AHREFS_MONTHLY_UNIT_LIMIT`, `AHREFS_MAX_UNITS_PER_INTERACTION` | `25000`, `300` | These are also the defaults |
+| `AHREFS_PAID_REQUESTS_ENABLED`, `AHREFS_PAID_REQUESTS_AUTHORIZED` | Both `true` | Paid Ahrefs requests by an administrator, after a confirmation. Needs the unit ledger and `ADMIN_REFRESH_PASSWORD` |
+| `ADMIN_REFRESH_PASSWORD` | Secret, at least 16 characters, not the dashboard password | Administrator access for paid requests, 15 minutes at a time. Without it every paid request is refused |
+| `AHREFS_MONTHLY_UNIT_LIMIT`, `AHREFS_MAX_UNITS_PER_REQUEST` | `10000`, `2400` | These are also the defaults |
 | `SEMRUSH_API_KEY` | Secret | Paid Semrush requests |
-| `SEMRUSH_LIVE_RETRIEVAL_ENABLED`, `SEMRUSH_LIVE_RETRIEVAL_AUTHORIZED`, `SEMRUSH_METERED_REQUESTS_ENABLED`, `SEMRUSH_METERED_REQUESTS_AUTHORIZED` | All `true` | Paid Semrush requests after a confirmation. Needs the unit ledger |
-| `SEMRUSH_MONTHLY_UNIT_LIMIT`, `SEMRUSH_DAILY_UNIT_LIMIT`, `SEMRUSH_MAX_UNITS_PER_REQUEST` | Approved numbers | Without the monthly and daily limits no request is possible. The limit per request is 100 when it is not set; `0` refuses every request |
+| `SEMRUSH_LIVE_RETRIEVAL_ENABLED`, `SEMRUSH_LIVE_RETRIEVAL_AUTHORIZED`, `SEMRUSH_METERED_REQUESTS_ENABLED`, `SEMRUSH_METERED_REQUESTS_AUTHORIZED` | All `true` | Paid Semrush requests by an administrator, after a confirmation. Needs the unit ledger, `ADMIN_REFRESH_PASSWORD` and a readable balance |
+| `SEMRUSH_BALANCE_API_KEY` | Secret, version 3 key of the same Semrush user | Reads the balance. A key that starts with `semrtk` cannot |
+| `SEMRUSH_EXTENDED_RETENTION_DAYS`, `SEMRUSH_AI_ACCESS_AUTHORIZED` | Leave empty | Only with Semrush's written consent, see `SEMRUSH_AND_AI.md` |
+| `SEMRUSH_MONTHLY_UNIT_LIMIT`, `SEMRUSH_DAILY_UNIT_LIMIT`, `SEMRUSH_MAX_UNITS_PER_REQUEST` | `5000`, `2500`, `1200` | These are also the defaults; `0` refuses every request |
 | `CRON_SECRET` | Random, at least 32 characters | Protects the scheduled updates |
 | `DATA_REFRESH_SCHEDULE_ENABLED` | `true` | Scheduled updates of free data |
 | `DATA_REFRESH_PAID_JOBS_AUTHORIZED` | `true` | Paid scheduled jobs. Also needs `approvedUnits` per job in `config/refresh-schedule.json` |
@@ -125,17 +128,17 @@ Every report has one Data source menu. Selecting a source never makes a paid req
 | Search Console | Live, reused for up to 30 minutes | “Reload report” or “Get latest data” (free) |
 | GA4 | Live, reused for six hours (recent days: ten minutes) | “Reload report” or “Get latest data” (free) |
 | Ahrefs positions | Stored, or free live positions, reused for twelve hours | “Reload report” or “Get latest data” (free) |
-| Ahrefs estimates and backlinks | Stored | “Reload report”, or request new data with units: the highest cost, the units left and a confirmation come first |
-| Semrush | Stored snapshot | “Reload report”, or request new data with units: the highest cost, the units left and a confirmation come first |
+| Ahrefs estimates and backlinks | Stored | “Reload report”, or request new data with units: administrator access, the highest cost, the units left and a confirmation come first |
+| Semrush | Stored snapshot | “Reload report”, or request new data with units: administrator access, the highest cost, the units left and a confirmation come first |
 
-Ask AI chooses the sources itself, uses free and stored data, and shows the price when a question needs new paid data.
+Ask AI chooses the sources itself, uses free and stored data, and names the price when a question needs new paid data. A question never requests it: only an administrator can, in the Refresh menu of the report. Semrush figures are shown but never sent to Claude.
 
 ## Store size
 
 | Data | Size in the store | Kept for |
 | --- | --- | --- |
 | Ahrefs datasets (38 files, 7.9 MB) | About 0.7 MB | Until replaced |
-| Semrush tables of one month | Below 0.1 MB | Until replaced |
+| Semrush tables of one month | Below 0.1 MB | 30 days after their own retrieval |
 | Claude, Ahrefs and Semrush ledgers | Below 0.1 MB each | Permanently |
 | Ask AI tables, the largest with 65,687 rows | About 1.3 MB each | 60 minutes |
 | Ask AI follow-up context | Small | 30 minutes |

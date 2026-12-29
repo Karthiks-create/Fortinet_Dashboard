@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import { semrushBalance, semrushLedger, semrushLimits, unitsUsed, unitsUsedOn, type LedgerEntry } from '../lib/semrush-budget';
-import { snapshotDirectory, snapshotPath, validateSnapshot } from '../lib/semrush-snapshots';
+import { resetSharedSnapshots, semrushKeepUntil, semrushRetentionDays, semrushStock, snapshotDirectory, snapshotPath, splitSnapshot, storeParts, validateSnapshot } from '../lib/semrush-snapshots';
 import { sharedStoreEnabled } from '../lib/shared-store';
 
 const HELP = `npm run semrush:budget -- <command>
@@ -12,6 +12,8 @@ const HELP = `npm run semrush:budget -- <command>
   status             show the units used, the limits and the state
   resume <reason>    allow paid requests again after an unexpected cost was checked
   balance            ask Semrush for the units left in the account (free of charge)
+  snapshots upload   copy the local data to shared storage, each part until its month is over
+  snapshots expire   list local copies of Semrush data and until when they may be kept; "expire delete" removes those that are over
   snapshots repair   restore the traffic column of the stored page and subdomain tables from the saved answers
 
 "init", "status" and "resume" use the shared storage named in .env.shared.local or .env.local.`;
@@ -47,10 +49,35 @@ async function repair() {
   console.log(`${changed} rows repaired. The previous file is kept as 2026-11.before-traffic-repair.json.`);
 }
 
+type LocalCopy = { file: string; until: number };
+/** Every local file with Semrush data: snapshots, saved answers, and the files made for a server. */
+async function localCopies(): Promise<LocalCopy[]> {
+  const found: LocalCopy[] = []; const folders = [snapshotDirectory, path.join(snapshotDirectory, 'diagnostics'), path.join('data', 'imports', 'semrush')];
+  for (const folder of folders) for (const name of await fs.readdir(folder).catch(() => [] as string[])) {
+    const file = path.join(folder, name); if (!(await fs.stat(file)).isFile() || name === '.gitkeep' || name === 'usage-ledger.json' || /account-discovery/.test(name)) continue;
+    const text = await fs.readFile(file, 'utf8'); const dates = [...text.matchAll(/"(?:retrievedAt|_retrieved_at|capturedAt)":\s*"([^"]+)"/g)].map(match => match[1]).sort();
+    // The oldest part decides. A file without a date counts from the day it was written.
+    found.push({ file, until: semrushKeepUntil(dates[0] ?? (await fs.stat(file)).mtime.toISOString()) });
+  }
+  return found;
+}
+async function expire(remove: boolean) {
+  const copies = await localCopies(); const over = copies.filter(item => item.until <= Date.now());
+  for (const item of copies) console.log(`${item.until <= Date.now() ? 'over ' : 'until'} ${new Date(item.until).toISOString().slice(0, 10)}  ${item.file}`);
+  if (remove) for (const item of over) await fs.unlink(item.file);
+  console.log(`${copies.length} files, kept for ${semrushRetentionDays()} days. ${over.length} are over${remove ? ' and were deleted' : ''}.`);
+}
+async function upload() {
+  const local = await semrushStock(); const snapshots = [...local.months, ...(local.current ? [local.current] : [])]; process.env.SHARED_STORAGE = 'redis'; if (!sharedStoreEnabled()) throw new Error('Shared storage is not connected.');
+  const count = await storeParts(snapshots.flatMap(splitSnapshot)); resetSharedSnapshots(); console.log(`${count} parts copied (${snapshots.map(item => item.reportingPeriod ?? 'latest').join(', ')}).`);
+}
+
 async function main() {
   const [command, extra] = process.argv.slice(2);
   if (command === 'snapshots' && extra === 'repair') return repair();
+  if (command === 'snapshots' && extra === 'expire') return expire(process.argv[4] === 'delete');
   dotenv.config({ path: ['.env.shared.local', '.env.local'], quiet: true } as dotenv.DotenvConfigOptions); delete process.env.VERCEL;
+  if (command === 'snapshots' && extra === 'upload') { delete process.env.SHARED_STORAGE; return upload(); }
   if (command === 'balance') { console.log(`Units left in the Semrush account: ${await semrushBalance()}`); return; }
   if (!['plan', 'init', 'status', 'resume'].includes(command)) { console.log(HELP); return; }
   if (command === 'plan') { const entries = historyEntries(JSON.parse(await fs.readFile(historyFile, 'utf8'))); for (const item of entries) console.log(`${item.createdAt}  ${item.endpoint.padEnd(28)} ${item.status.padEnd(9)} ${item.actual ?? `up to ${item.reserved}`}`); console.log(`${entries.length} requests, ${entries.reduce((sum, item) => sum + (item.actual ?? item.reserved), 0)} units. Nothing was changed.`); return; }

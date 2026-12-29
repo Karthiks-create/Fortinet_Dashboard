@@ -16,8 +16,10 @@ export type SourceStatus = 'connected' | 'stored_snapshots' | 'not_connected';
 export type Category = { id: string; name: string; kind: 'topic' | 'section'; aliases: string[]; keywords: string[]; excludeKeywords: string[]; related: string[]; urls: string[]; excludeUrls: string[]; paths: string[]; note: string };
 /** The keywords the client has approved as primary. Counts only with who approved it and when. */
 export type PrimaryKeywords = { approvedBy: string; approvedOn: string; keywords: string[] };
+/** Competitors the client has approved for the keyword gap. Counts only with who approved them and when. */
+export type ApprovedCompetitors = { approvedBy: string; approvedOn: string; domains: string[] };
 export type ClientConfig = {
-  id: string; name: string; domain: string; aliases: string[]; brand: BrandRules; categories: Category[]; primaryKeywords: PrimaryKeywords | null;
+  id: string; name: string; domain: string; aliases: string[]; brand: BrandRules; categories: Category[]; primaryKeywords: PrimaryKeywords | null; competitors: ApprovedCompetitors | null;
   sources: Record<string, { status: SourceStatus; label: string; note?: string; property?: string }>;
 };
 
@@ -42,6 +44,7 @@ export function parseClientConfig(raw: unknown): ClientConfig {
     brand: { version: typeof brand.version === 'string' ? brand.version : 'unversioned', note: typeof brand.note === 'string' ? brand.note : '', brandNames: list(brand.brandNames), productNames: list(brand.productNames), aliases: list(brand.aliases), misspellings: list(brand.misspellings), inferredPatterns: patterns, exclusions: list(brand.exclusions) },
     categories: parseCategories((value.categories as { items?: unknown } | undefined)?.items),
     primaryKeywords: parsePrimaryKeywords(value.primaryKeywords),
+    competitors: parseCompetitors(value.competitors),
     sources: (value.sources && typeof value.sources === 'object' ? value.sources : {}) as ClientConfig['sources'],
   };
 }
@@ -52,6 +55,12 @@ function parsePrimaryKeywords(raw: unknown): PrimaryKeywords | null {
   if (!keywords.length) return null;
   if (typeof value.approvedBy !== 'string' || !value.approvedBy.trim() || typeof value.approvedOn !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value.approvedOn)) { console.error('[client profile] the primary keyword list is not used: it needs approvedBy and approvedOn (YYYY-MM-DD)'); return null; }
   return { approvedBy: value.approvedBy.trim(), approvedOn: value.approvedOn, keywords };
+}
+
+/** Up to four domains: a keyword gap compares five at most. */
+function parseCompetitors(raw: unknown): ApprovedCompetitors | null {
+  const value = (raw ?? {}) as Record<string, unknown>; const domains = list(value.domains).filter(item => /^(?:[a-z0-9-]+\.)+[a-z]{2,}$/.test(item)).slice(0, 4);
+  return domains.length && typeof value.approvedBy === 'string' && value.approvedBy.trim() && typeof value.approvedOn === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.approvedOn) ? { approvedBy: value.approvedBy.trim(), approvedOn: value.approvedOn, domains } : null;
 }
 
 function parseCategories(raw: unknown): Category[] {

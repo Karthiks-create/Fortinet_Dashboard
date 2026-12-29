@@ -44,12 +44,12 @@ async function main() {
   const afterKeywords = await evaluate(`(() => ({ title: document.querySelector('h1')?.textContent?.trim() ?? '', subnav: [...document.querySelectorAll('nav[aria-label$="reports"] button')].map(item => item.textContent.trim()) }))()`);
   const clickedOverall = true;
   await sleep(1800);
-  const historicalValues = await evaluate(`(() => ({ keywords: document.body.innerText.includes('219.45K'), traffic: document.body.innerText.includes('941.65K'), rank: document.body.innerText.includes('2521.0') }))()`);
+  const historicalValues = await evaluate(`(() => ({ shown: /Semrush/.test(document.body.innerText) }))()`);
   await clickText('Traffic');
   await sleep(250);
   await clickText('Organic Traffic');
   await sleep(2200);
-  const trafficHistorical = await evaluate(`(() => ({ title: document.querySelector('h1')?.textContent?.trim() ?? '', landingPages: document.body.innerText.includes('Top organic landing pages'), subdomains: document.body.innerText.includes('Top organic subdomains'), competitors: document.body.innerText.includes('Organic competitors'), organicTraffic: document.body.innerText.includes('941.65K') }))()`);
+  const trafficHistorical = await evaluate(`(() => ({ title: document.querySelector('h1')?.textContent?.trim() ?? '', landingPages: document.body.innerText.includes('Top organic landing pages'), subdomains: document.body.innerText.includes('Top organic subdomains'), competitors: document.body.innerText.includes('Organic competitors') }))()`);
   await clickText('Keywords');
   await sleep(250);
   await clickText('Overall Keywords');

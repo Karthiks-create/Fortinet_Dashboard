@@ -1,3 +1,4 @@
+import './semrush-fixture';
 import assert from 'node:assert/strict';
 import { assistantSources, chartableMetrics, trendStatus } from '../lib/assistant';
 import { loadSemrushAiContext } from '../lib/semrush-ai-context';

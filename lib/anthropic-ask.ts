@@ -3,6 +3,7 @@ import { BudgetBlockedError, InteractionBudget, assertRealLedgerIsForRealRequest
 import { logDataQuality } from './data-quality';
 import { allSources, answerUpdated, hasFigures, isProvider, missingFigures, providerFigureLine, providerSentence, providerSlides, sourceNotes, sourcesOf, sourceTable } from './provider-deck';
 import { AHREFS_AI_TOOL, GA4_AI_TOOL, PAGE_COMPARISON_TOOL, type ProviderDeckData, type ProviderToolName } from './provider-ai-tools';
+import { assertNoSemrushData, conversationForAi, SemrushAiError, semrushAiAuthorized } from './provider-access';
 import { callTitle, connectedSources, sourceLabel, type ProviderPlan } from './provider-intent';
 import { asksForPaidData, paidRequestFor } from './paid-request';
 import { GSC_AI_TOOLS, GscToolSession, SEMRUSH_AI_TOOL, ToolInputError, completeToolInput, constrainToolInput, literalNames, aggregateRows, scopeOf, DataSourceError, cutoffDate, retainedSince, primaryToolCalls, semrushPeriodGap, storedSemrushMonth, TOOL_GUIDE, NO_COMPARISON, type BreakdownDeckData, type KeywordDeckData, type KeywordPageDeckData, type Metrics, type MonthRow, type TopicComparisonDeckData, type PageDeckData, type Range, type ResultRow, type SearchPerformanceDeckData, type SemrushDeckData, type ToolOutcome, type WeekRow } from './gsc-ai-tools';
@@ -89,12 +90,13 @@ export type ClaudeTelemetry = {
   ai: 'used' | 'not_needed' | AiGap;
 };
 /** Why written insights are missing from an answer whose data is complete. */
-export type AiGap = 'not_configured' | 'budget' | 'input_limit' | 'credit' | 'failed';
+export type AiGap = 'not_configured' | 'budget' | 'input_limit' | 'credit' | 'failed' | 'semrush';
 
 /** The reason is in the telemetry and the server log; a reader only needs to know that the figures stand on their own. */
 const WITHOUT_INSIGHTS = 'This answer shows the calculated figures without written insights.';
 const AI_GAP_NOTICE: Record<AiGap, string> = {
   not_configured: WITHOUT_INSIGHTS, budget: WITHOUT_INSIGHTS, credit: WITHOUT_INSIGHTS, failed: WITHOUT_INSIGHTS,
+  semrush: 'This answer was calculated without AI, because Semrush data is not shared with AI providers.',
   input_limit: 'Written insights are not available for this much data at once. Choose a shorter period to get them.',
 };
 
@@ -176,6 +178,8 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   // The SDK is loaded only for a question that goes to Claude: starting it takes longer than answering a simple one.
   const connect = async (): Promise<AnthropicClientLike> => { if (deps.client) return deps.client; const { default: Sdk } = await import('@anthropic-ai/sdk'); return new Sdk({ apiKey: process.env.ANTHROPIC_API_KEY, maxRetries: 0, timeout: timeoutMs, fetch: (url, init) => fetch(url, init) }); };
   const interaction = new InteractionBudget();
+  // Semrush figures stay on this server: code shows them, and Claude writes only about the other sources.
+  const semrushToClaude = semrushAiAuthorized(); const mayBeSent = (item: { tool: string }) => semrushToClaude || item.tool !== 'semrush_snapshot';
   // Follow-ups reuse the data and interpretation of the previous answer (same owner only).
   const prior = input.contextId ? loadContext(input.contextId, input.owner) : null;
 
@@ -211,7 +215,7 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   const refresh = asksForPaidData(input.prompt, intent);
   if (refresh) {
     const paid = await paidRequestFor(refresh, intent);
-    if (paid) return directAnswer(input, { ...intent, clarification: `New ${refresh === 'semrush' ? 'Semrush' : 'Ahrefs'} data costs provider units, so it is only requested after you confirm it. The data already available can be used at no cost.`, issue: { kind: 'paid_confirmation', suggestions: [] } }, telemetry, prior?.id ?? '', started, now, paid);
+    if (paid) return directAnswer(input, { ...intent, clarification: `New ${refresh === 'semrush' ? 'Semrush' : 'Ahrefs'} data costs provider units, so a question never requests it. An administrator can request it in the report, under “${refresh === 'semrush' ? 'Semrush' : 'Ahrefs'} data refresh”. The data already available can be used at no cost.`, issue: { kind: 'paid_confirmation', suggestions: [] } }, telemetry, prior?.id ?? '', started, now, paid);
   }
   if (intent.sources.selected.includes('semrush')) {
     // Asked about Semrush alone without a period: a period carried over from another source does not apply to it.
@@ -240,7 +244,8 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   // The question contains something code did not understand: Claude plans the retrieval.
   let planGap: AiGap | null = null;
   const openEnded = OPEN_ENDED.test(input.prompt.toLowerCase()) && intent.answerKind !== 'ranking' && intent.answerKind !== 'report' && intent.sources.selected.join() === 'gsc' && !intent.providers;
-  if (intent.unresolved.words.length || openEnded || deps.planWithClaude) {
+  if (!semrushToClaude && intent.sources.selected.includes('semrush')) { if (intent.unresolved.words.length) { intent = readLiterally(intent); recordIntent(); } }
+  else if (intent.unresolved.words.length || openEnded || deps.planWithClaude) {
     if (!aiConfigured) planGap = 'not_configured';
     else try {
       await assertLedgerReady(); planned = true; telemetry.ai = 'used';
@@ -291,6 +296,8 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
 
   // 4. Questions answered completely by the calculated data need no paid request.
   if (!deps.alwaysAskClaude && !needsClaude(input.prompt, intent)) return finish('', false);
+  // Only Semrush figures, or pages chosen from them: there is nothing Claude may read.
+  if (![...(reuse ? prior!.outcomes : []), ...session.outcomes].some(mayBeSent) || (!semrushToClaude && intent.filters.pages?.length && prior?.outcomes.some(item => !mayBeSent(item)))) return withoutClaude('semrush');
   if (!aiConfigured) return withoutClaude('not_configured');
   // Without a working spend record nothing is sent to the AI provider.
   try { await assertLedgerReady(); } catch (error) { return withoutClaude(gapFor(error), error); }
@@ -307,18 +314,20 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
     return finish('', false);
   }
 
-  async function askClaude(client: AnthropicClientLike): Promise<ClaudeAnswer> {
+  async function askClaude(connection: AnthropicClientLike): Promise<ClaudeAnswer> {
+  const client: AnthropicClientLike = { messages: { create: (body, options) => { assertNoSemrushData(body.messages); return connection.messages.create(body, options); }, countTokens: async (body, options) => { assertNoSemrushData(body.messages); return connection.messages.countTokens(body, options); } } };
   // Only what a follow-up needs: the last two exchanges, in brief. The data itself is never repeated from history.
-  const conversation = (input.conversation ?? []).slice(-4).filter(item => item.content?.trim()).map(item => ({ role: item.role, content: brief(item.content, item.role === 'user' ? 300 : 400) }));
+  const conversation = (prior && !prior.outcomes.every(mayBeSent) ? [] : conversationForAi(input.conversation ?? [])).slice(-4).filter(item => item.content?.trim()).map(item => ({ role: item.role, content: brief(item.content, item.role === 'user' ? 300 : 400) }));
   // Copies, so shortening them to fit the input limit never changes the stored context.
-  const summaries = () => (reuse ? prior!.summaries : session.outcomes.map(outcome => ({ tool: outcome.tool, summary: outcome.summary }))).map(item => JSON.parse(JSON.stringify(item)) as { tool: string; summary: Record<string, unknown> });
+  const summaries = () => (reuse ? prior!.summaries : session.outcomes.map(outcome => ({ tool: outcome.tool, summary: outcome.summary }))).filter(mayBeSent).map(item => JSON.parse(JSON.stringify(item)) as { tool: string; summary: Record<string, unknown> });
   const retrieved = summaries();
   // The previous answer's data is included only when the question continues it.
-  const earlier = !reuse && prior && intent.period.basis === 'conversation' ? prior.summaries.map(item => JSON.parse(JSON.stringify(item)) as { tool: string; summary: Record<string, unknown> }) : [];
+  const earlier = !reuse && prior && intent.period.basis === 'conversation' ? prior.summaries.filter(mayBeSent).map(item => JSON.parse(JSON.stringify(item)) as { tool: string; summary: Record<string, unknown> }) : [];
   // After Claude's plan has been retrieved, the answer is written from the data alone: the planning
   // instructions and tool definitions would otherwise use most of the input limit a second time.
   // Data of GA4, Ahrefs or several sources is complete as retrieved, so it is answered without tools as well.
   let answering = !planned && (reuse ? prior!.outcomes : session.outcomes).some(isProvider);
+  const shownApart = () => !(reuse ? prior!.outcomes : session.outcomes).every(mayBeSent);
   const firstMessage = () => planned && !answering ? [
     `Question: ${input.prompt}`,
     '',
@@ -335,7 +344,8 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
     'How code interpreted the question (follow it):',
     ...interpretationLines(intent).map(line => `- ${line}`),
     `- ${ANSWER_GUIDE[intent.answerKind] ?? ANSWER_GUIDE.summary}`,
-    ...(allSources(reuse ? prior!.outcomes : session.outcomes).length > 1 ? ['- Several sources: start with what they show together in two or three sentences, then one or two findings per source, each naming its source.'] : []),
+    ...(shownApart() ? ['- Semrush estimates are part of the answer, but they are not included here: the user sees them in their own table. Write only about the data below, and do not say that Semrush data is missing.'] : []),
+    ...(allSources((reuse ? prior!.outcomes : session.outcomes).filter(mayBeSent)).length > 1 ? ['- Several sources: start with what they show together in two or three sentences, then one or two findings per source, each naming its source.'] : []),
     ...(!openEnded && ASKS_FOR_ADVICE.test(input.prompt.toLowerCase()) ? ['- The user asks for advice: after the findings, always add "Recommendations:" with two or three specific actions, each based on a cited finding from the data.'] : []),
     ...(openEnded ? ['- The user asks for advice: start with the change in the totals against the comparison period. After the findings, add "Recommendations:" with two or three specific actions, each naming a keyword from the data.'] : []),
     '',
@@ -350,7 +360,7 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   const connected = connectedSources(loadClientConfig(clientId)); const settled = planned && Boolean(intent.sources.decided) && intent.sources.selected.length > 0; const offered = (id: SourceId) => !settled || intent.sources.selected.includes(id);
   // A question that settles its source is planned with that source only, whatever the previous answer used.
   const others = planned ? connected.filter(id => (id === 'ga4' || id === 'ahrefs') && offered(id)) : [];
-  let tools = [...(offered('gsc') && (intent.sources.selected.includes('gsc') || !intent.sources.selected.includes('semrush')) ? GSC_AI_TOOLS : []), ...(others.includes('ga4') ? [GA4_AI_TOOL, ...(offered('gsc') ? [PAGE_COMPARISON_TOOL] : [])] : []), ...(others.includes('ahrefs') ? [AHREFS_AI_TOOL] : []), ...(intent.sources.selected.includes('semrush') ? [SEMRUSH_AI_TOOL] : [])] as unknown as Anthropic.Tool[];
+  let tools = [...(offered('gsc') && (intent.sources.selected.includes('gsc') || !intent.sources.selected.includes('semrush')) ? GSC_AI_TOOLS : []), ...(others.includes('ga4') ? [GA4_AI_TOOL, ...(offered('gsc') ? [PAGE_COMPARISON_TOOL] : [])] : []), ...(others.includes('ahrefs') ? [AHREFS_AI_TOOL] : []), ...(semrushToClaude && intent.sources.selected.includes('semrush') ? [SEMRUSH_AI_TOOL] : [])] as unknown as Anthropic.Tool[];
   // Tool results added in the latest round, which may be shortened to fit the input limit.
   let pending: { block: Anthropic.ToolResultBlockParam; summary: Record<string, unknown> }[] = [];
 
@@ -440,9 +450,10 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
     for (const call of toolUses) {
       // Claude's tool input is constrained to the interpreted question (count, sort, filters, period).
       // A plan made by Claude is kept as it is; code only fills in what it left out.
-      const { input: constrained, adjusted } = planned ? { input: withPreviousPages(completeToolInput(call.name, call.input, intent), previousPages), adjusted: [] as string[] } : constrainToolInput(call.name, call.input, intent);
+      const { input: constrained, adjusted } = planned ? { input: withPreviousPages(completeToolInput(call.name, call.input, intent), prior?.outcomes.every(mayBeSent) ? previousPages : []), adjusted: [] as string[] } : constrainToolInput(call.name, call.input, intent);
       telemetry.toolInputAdjustments.push(...adjusted);
       try {
+        if (!mayBeSent({ tool: call.name })) throw new ToolInputError('This source is shown to the user separately. Answer from the other data.');
         const outcome = await session.execute(call.name, constrained);
         if (outcome.duplicate) {
           telemetry.toolCalls.push({ name: call.name, input: outcome.input, ok: true, gscRequests: 0, cacheHits: 1, recordsRetrieved: 0, recordsSentToClaude: 0, summaryChars: 0, duplicate: true });
@@ -469,7 +480,7 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
       if (!nothingMatched(session.outcomes) && !deps.alwaysAskClaude && !needsClaude(input.prompt, plan)) { intent = plan; recordIntent(); return finish('', false); }
       if (!nothingMatched(session.outcomes)) {
         intent = plan; recordIntent(); answering = true; pending = [];
-        retrieved.splice(0, retrieved.length, ...session.outcomes.map(outcome => JSON.parse(JSON.stringify({ tool: outcome.tool, summary: outcome.summary })) as { tool: string; summary: Record<string, unknown> }));
+        retrieved.splice(0, retrieved.length, ...session.outcomes.filter(mayBeSent).map(outcome => JSON.parse(JSON.stringify({ tool: outcome.tool, summary: outcome.summary })) as { tool: string; summary: Record<string, unknown> }));
         shareCommonParts(retrieved.map(item => item.summary));
         earlier.splice(0); messages.splice(0, messages.length, { role: 'user', content: firstMessage() }); firstIndex = 0;
       }
@@ -671,7 +682,7 @@ function orderedDatasets(outcomes: readonly ToolOutcome[]): StoredDataset[] {
   return [...all.values()].sort((a, b) => rank(a) - rank(b));
 }
 
-export const ISSUE_TITLE: Record<AskIssue['kind'], string> = { no_match: 'No matching data', ambiguous: 'A little more detail', unsupported: 'Outside this data', invalid_period: 'Check the dates', period_unavailable: 'Period not available', source_unavailable: 'Source not connected', paid_confirmation: 'Confirm the cost' };
+export const ISSUE_TITLE: Record<AskIssue['kind'], string> = { no_match: 'No matching data', ambiguous: 'A little more detail', unsupported: 'Outside this data', invalid_period: 'Check the dates', period_unavailable: 'Period not available', source_unavailable: 'Source not connected', paid_confirmation: 'New data costs units' };
 
 /** Answers that need no AI request: a source that is not connected, or a question that needs clarifying. */
 function directAnswer(input: ClaudeRequest, intent: QueryIntent, telemetry: ClaudeTelemetry, contextId: string, started: number, now: () => number, paidRequest?: PaidRequest | null): ClaudeAnswer {

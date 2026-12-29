@@ -9,12 +9,12 @@ import type { ReportPage, Source } from './reportNavigation'
  */
 export type RefreshChoice = { id: 'stored' | 'fresh' | 'paid'; title: string; text: string; /** Shown next to a choice that can lead to a cost. */ cost?: 'Uses units' }
 /** Reports made of tracked keywords, and reports that contain estimates bought with units. */
-const POSITIONS = ['overall', 'primary', 'cyber', 'cyber-primary', 'cyber-category', 'insights', 'aio']
-const ESTIMATES = ['overall', 'organic-estimate', 'search', 'citation', 'backlinks']
+const POSITIONS = ['overall', 'primary', 'cyber', 'cyber-primary', 'cyber-category', 'insights', 'aio', 'aio-competitions', 'share-of-voice']
+const ESTIMATES = ['overall', 'organic-estimate', 'search', 'citation', 'backlinks', 'new-content']
 
 const RELOAD: RefreshChoice = { id: 'stored', title: 'Reload report', text: 'Loads this report again.' }
 const latest = (text: string): RefreshChoice => ({ id: 'fresh', title: 'Get latest data', text })
-const request = (provider: string, what: string): RefreshChoice => ({ id: 'paid', title: `Request new ${provider} ${what}`, text: 'Shows the cost first. Nothing is requested until you confirm it.', cost: 'Uses units' })
+const request = (provider: string, what: string): RefreshChoice => ({ id: 'paid', title: `Request new ${provider} ${what}`, text: 'Shows the cost first. Nothing is requested until an administrator confirms it.', cost: 'Uses units' })
 
 export function refreshChoices(source: Source, page: ReportPage, server: { ahrefsLive?: boolean; preview?: boolean }): RefreshChoice[] {
   if (source === 'GSC') return [RELOAD, latest('Asks Search Console for the newest figures. Its data is final about three days after the day.')]

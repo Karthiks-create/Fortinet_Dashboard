@@ -13,7 +13,7 @@ import { deckWorkbook, workbookName } from '@/lib/deck-workbook';
 import { XLSX_TYPE } from '@/lib/xlsx';
 import { SECTION } from '@/lib/visibility';
 import type { DatasetDescriptor } from '@/lib/ai-dataset-store';
-import type { PaidRequest, ResolvedDeck, ResolvedSlide } from '@/lib/report-types';
+import type { ResolvedDeck, ResolvedSlide } from '@/lib/report-types';
 
 const ACTION = 'inline-flex min-h-9 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-muted transition hover:bg-[#eef3ef] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#176655] disabled:opacity-50';
 const FULL_NOUN: Record<string, string> = { keywords: 'keywords', pages: 'pages', breakdown_country: 'countries', breakdown_device: 'devices', breakdown_searchAppearance: 'search appearance types' };
@@ -40,8 +40,6 @@ function SlideBlock({ slide, deck, heading = true }: { slide: ResolvedSlide; dec
  * table are visible; metrics, charts, findings, recommendations, supporting data and
  * report details are collapsed (chevron on the right) and only present when they have content.
  */
-/** "Refresh the …" would ask for a purchase again, so the stored data is asked for instead. */
-export const questionAfterPurchase = (question: string, request: PaidRequest) => /\b(?:refresh|update|renew|buy|new|fresh|live)\b/i.test(question) ? `Show ${request.title.replace(/^[A-Z](?=[a-z])/, letter => letter.toLowerCase())} from ${request.provider === 'semrush' ? 'Semrush' : 'Ahrefs'}` : question;
 
 export function AskAiAnswer({ deck, datasets, contextId, onAsk }: { deck: ResolvedDeck; datasets: DatasetDescriptor[]; contextId: string | null; onAsk?: (question: string) => void }) {
   const [busy, setBusy] = useState(false);
@@ -93,7 +91,7 @@ export function AskAiAnswer({ deck, datasets, contextId, onAsk }: { deck: Resolv
   if (unavailable) return <div data-answer data-answer-kind={deck.answerKind} className="max-w-[760px] rounded-xl bg-[#f6f8f6] px-4 py-3.5">
     {deck.subtitle && <p className="text-[15px] font-semibold text-ink">{deck.subtitle}</p>}
     <div className="mt-0.5 text-[14.5px] leading-6 text-[#3c5048]" data-answer-text><RichText text={deck.answer ?? ''} /></div>
-    {deck.paidRequest && <PaidRequestCard request={deck.paidRequest} onShow={onAsk ? () => onAsk(questionAfterPurchase(deck.title, deck.paidRequest!)) : undefined} />}
+    {deck.paidRequest && <PaidRequestCard request={deck.paidRequest} />}
     {(deck.issue?.suggestions.length ?? 0) > 0 && <div className="mt-3 grid gap-2" data-suggestions><p className="text-[13px] text-muted">Try asking:</p><div className="flex flex-wrap gap-2">{deck.issue!.suggestions.map(question => <button key={question} type="button" disabled={!onAsk} onClick={() => onAsk?.(question)} className="min-h-9 rounded-md border border-[#d5ddd7] bg-white px-3 py-1.5 text-left text-[13px] font-medium text-ink hover:border-[#9eb9ad] disabled:opacity-50">{question}</button>)}</div></div>}
   </div>;
 

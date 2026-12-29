@@ -34,10 +34,12 @@ const RETENTION: [string, string][] = [
   ['Google Analytics access token', 'Up to 1 hour, in server memory only'],
   ['Google Analytics refresh token', 'Until access is withdrawn or the connection is removed'],
   ['Latest keyword positions from Ahrefs', 'Up to 12 hours in Upstash Redis and server memory'],
-  ['Stored Ahrefs and Semrush reports', 'Until they are replaced or removed. They contain no Google data'],
+  ['Stored Ahrefs reports', 'Until they are replaced or removed. They contain no Google data'],
+  ['Stored Semrush reports', 'Up to 30 days after each report was retrieved from Semrush. They contain no Google data'],
   ['Ask AI questions, answers and conversation context', 'Up to 30 minutes in Upstash Redis and server memory'],
   ['Data tables behind an Ask AI answer', 'Up to 60 minutes in Upstash Redis and server memory; the period restarts when a later answer uses the same data'],
   ['Index of the temporary items above (identifiers only)', 'Up to 24 hours'],
+  ['Administrator cookie, for requesting new market data', 'Up to 15 minutes, or until administrator access is ended'],
   ['Sign-in cookie', 'Up to 8 hours, or until you sign out'],
   ['Record that a session was signed out (random identifier)', 'Until that session would have expired'],
   ['Failed sign-in counter (coded form of the IP address)', '15 minutes'],
@@ -96,7 +98,7 @@ const SECTIONS: { id: string; title: string; status?: boolean; body: ReactNode }
       <li>short extracts of up to the two previous exchanges in the conversation;</li>
       <li>a summary of the relevant Google Search Console data, which can include search queries, page addresses and their figures;</li>
       <li>a summary of the relevant Google Analytics 4 data, which can include totals of sessions, users, engagement and events, and the channels, sources, page addresses, devices and countries they belong to;</li>
-      <li>a summary of the relevant Ahrefs or Semrush data, such as keyword positions, estimated visits, competitors and backlinks;</li>
+      <li>a summary of the relevant Ahrefs data, such as keyword positions, estimated visits, competitors and backlinks. Semrush data is not sent to Anthropic;</li>
       <li>for follow-up questions, the summary behind the previous answer.</li>
     </List>
     <p>This means that <strong>Google Search Console and Google Analytics 4 data is shared with Anthropic</strong> for this feature. We do this only to answer the question a user asked, and only for sources whose use for this purpose the client has authorized. Before a summary is sent, the application removes email addresses, telephone numbers and personal parameters of page addresses that it recognizes. Full datasets, credentials and the sign-in password are not sent.</p>

@@ -1,25 +1,35 @@
-# Semrush snapshots and AI routing
+# Semrush data: requests, retention and AI
 
-The dashboard reads live GSC data from `/api/gsc`. Semrush is manual and snapshot based; the dashboard never calls Semrush during startup, filtering, chart changes, or exports. Valid snapshots belong in `data/fortinet/semrush/` and are server-only.
+## How it is used
 
-Run `npm run semrush:plan` to inspect the configured domain, database, requested months, cached periods and estimated units. `npm run semrush:status` lists validated local snapshots. `npm run semrush:prepare-env` regenerates the ignored Vercel snapshot bundle. The coverage retrieval command is metered and must not be rerun without explicit review.
+- Reports and Ask AI read stored Semrush data only. Opening a page, changing a filter or date, exporting and asking a question never make a Semrush request.
+- New data is requested one dataset at a time, in the Refresh menu of a report. This needs the four `SEMRUSH_…` switches, administrator access (`ADMIN_REFRESH_PASSWORD`), a readable account balance, enough units under the limits, and a confirmation of the highest cost. A failed request is not repeated, and the stored data stays as it was.
+- Limits: 5,000 units a month, 2,500 a day, 1,200 per request. Units are reserved in the ledger before a request and settled with the actual cost afterwards.
 
-AI uses `AI_PRIMARY_PROVIDER=gemini` and `AI_FALLBACK_PROVIDER=groq`. Gemini is attempted first. Quota, timeout, temporary HTTP failures and invalid structured output can invoke Groq. Safety refusals do not trigger fallback. Groq uses the OpenAI-compatible API and `GROQ_MODEL`; no provider selection is exposed in the browser.
+## Retention
 
-Local commands:
+The [terms](https://www.semrush.com/company/legal/terms-of-service/) do not allow keeping data for more than one month without written consent. Every part of the stored data therefore ends 30 days after **its own** retrieval. Refreshing one dataset does not extend another one. In Redis the entries expire by themselves; local copies are ignored after their end but stay on the disk until they are deleted:
 
-```powershell
-npm run dev
-npm run semrush:plan
-npm run semrush:status
-npx tsc --noEmit --incremental false --pretty false
-npm run build
+```
+npm run semrush:budget -- snapshots upload          # local copies to shared storage, with their end dates
+npm run semrush:budget -- snapshots expire          # lists local copies and their end dates
+npm run semrush:budget -- snapshots expire delete   # deletes local copies that have ended
 ```
 
-Authenticated MCP discovery is verified. The account exposes organic research, domain overview, competitor, backlink, projects and Site Audit catalogs. AI Visibility/AIO-specific reports were not exposed by the authenticated account, and Position Tracking requires a configured campaign. Traffic Trends reports are unavailable for this account. The November snapshot contains the genuine aggregate and limited keyword data plus recovered aggregate coverage datasets for competitors, subdomains and organic landing pages.
+`SEMRUSH_EXTENDED_RETENTION_DAYS` sets a longer period. Use it only with Semrush's written consent.
 
-The previous authorized request used `display_limit: 2`, `display_offset: 1`, `display_sort: date_desc` and returned no locally parseable rows. It was not repeated. The corrected request is a one-line November-oriented page using `display_limit: 1`, `display_offset: 1`, `display_sort: date_desc`, the same `target`/`database`, and export columns `rank`, `organic_keywords`, `organic_traffic`, `organic_traffic_cost`, and `date`; expected cost is 10 units if one line is returned. Retrieval now writes a sanitized diagnostic exchange under `data/fortinet/semrush/diagnostics/` and records request parameters, response shape, returned dates, row count and errors without credentials. No snapshot is written unless the returned date validates against the requested month.
+## AI
 
-Coverage retrieval was attempted once after schema discovery. Three reports returned valid data and were recovered from sanitized diagnostics: `domain_organic_organic` (20 rows, 4000 units), `domain_organic_subdomains` (20 rows, 1000 units), and `resource_organic_unique` (20 rows, 1000 units). The subsequent `domain_domains` request failed with an internal parameter error and no usage field; it was not retried. Starting confirmed balance was 14910; confirmed remaining balance after successful requests is 8910. The failed request's consumption is unknown.
+The terms exclude using the data as input for AI systems, except through Semrush's own integrations. Semrush figures are therefore never sent to Claude. Code writes the answer about them, and in a mixed question Claude receives the other sources only. Every request is checked again just before it is sent. `SEMRUSH_AI_ACCESS_AUTHORIZED=true` removes this block; set it only with written consent.
 
-The current demonstration supports live GSC, the AI fallback, November Semrush Keywords, Keyword Ranking Insights and Semrush Organic Traffic with aggregate KPI cards and recovered landing-page/subdomain/competitor tables. Snapshot files must be bundled through `SEMRUSH_SNAPSHOT_JSON` or loaded from durable server-side storage before a Vercel deployment; Vercel writable storage is not persistent.
+## API key and balance
+
+Keys that start with `semrtk` belong to version 4 of the API. The free balance request belongs to version 3 and refuses them, and version 4 documents no balance request. Units belong to a user, so the balance shown on the website counts only if the key belongs to the same user. Until `SEMRUSH_BALANCE_API_KEY` holds the version 3 key of that user, no paid request is possible. If a response reports a balance that does not match, all further requests stop.
+
+## Questions for Semrush support
+
+1. Does the version 4 API key belong to the same user and unit balance as the version 3 key on our Subscription info page? How can we read the balance for a version 4 key without using units?
+2. May we send results from the API or MCP server to a third-party AI model (Anthropic's Claude API) to write summaries for our reports? If so, under which plan or agreement, and does using your MCP server count as an official integration?
+3. May we show API data in a password-protected dashboard to one client whose website we report on? Is attribution required, and may the client export it as CSV, Excel, PDF or PowerPoint?
+4. May we keep monthly figures for longer than one month, for example 24 months, to show trends? If so, please confirm this in writing. Does it also cover figures we calculate from the data?
+5. If we request the same month again, does the one-month period start again for that data?

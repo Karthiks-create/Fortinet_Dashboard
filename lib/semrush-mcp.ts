@@ -22,7 +22,7 @@ function findUsage(value: unknown): { api_units?: number; api_units_left?: numbe
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { dataPath } from './persistent-data';
-import { assertSemrushRequestAllowed, semrushBalance, SemrushBudgetError, semrushFingerprint, semrushLedger } from './semrush-budget';
+import { assertSemrushRequestAllowed, semrushBalance, semrushBalanceIsSeparate, SemrushBudgetError, semrushFingerprint, semrushLedger, semrushLimits } from './semrush-budget';
 import { serverless } from './shared-store';
 import type { Outcome } from './unit-ledger';
 
@@ -139,6 +139,8 @@ export class SemrushMcpClient {
     const usage = findUsage(response); this.lastUsage = usage;
     // Without a reported cost the full reservation stays booked.
     await settle(usage.api_units !== undefined ? { kind: 'settled', units: usage.api_units, balance: usage.api_units_left } : { kind: 'uncertain', note: 'cost not reported' });
+    // The balance was read with another key: it has to be the balance these requests are charged to.
+    if (semrushBalanceIsSeparate() && usage.api_units_left !== undefined && Math.abs(providerRemaining - (usage.api_units ?? maximum) - usage.api_units_left) > semrushLimits().perRequest) await semrushLedger.halt('the balance key and the request key do not belong to the same units');
     if (options.saveDiagnostic) await this.saveDiagnostic(report, arguments_, response, body);
     if (body.isError) {
       const provider = parseProviderError(body);

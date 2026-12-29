@@ -117,5 +117,8 @@ export function createUnitLedger(config: { provider: 'Ahrefs' | 'Semrush'; key: 
   /** After an administrator has checked an unexpected cost. The recorded units stay as they are. */
   const resume = (reason: string) => change(ledger => ledger.halted === null ? null : { value: { ...ledger, halted: null, audit: [...(ledger.audit ?? []), { at: new Date().toISOString(), action: 'resumed', detail: `${reason} (was: ${ledger.halted})`.slice(0, 300) }] }, result: true });
 
-  return { parse, read, reserve, settle, init, resume };
+  /** Stops all paid requests until an administrator has looked at the reason. */
+  const halt = (reason: string) => change(ledger => ledger.halted !== null ? null : { value: { ...ledger, halted: reason.slice(0, 300) }, result: true }, { repeatable: true });
+
+  return { parse, read, reserve, settle, init, resume, halt };
 }

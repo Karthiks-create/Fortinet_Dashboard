@@ -1,14 +1,15 @@
+import './semrush-fixture';
 import { loadSemrushAiContext } from '../lib/semrush-ai-context';
 import { buildSemrushDeck } from '../lib/source-aware-deck';
 
 async function main() {
-const context = await loadSemrushAiContext('historical');
+const context = await loadSemrushAiContext('historical', '2026-11');
 if (!context) throw new Error('Historical Semrush snapshot was not loaded.');
 const deck = await buildSemrushDeck('Show November organic keyword performance and individual keyword rankings', context, false, undefined, false);
 const kpis = deck.slides.find(slide => slide.type === 'kpi_tiles');
 if (!kpis || kpis.type !== 'kpi_tiles') throw new Error('Semrush KPI slide was not created.');
 const values = Object.fromEntries(kpis.totals.map(total => [total.key, total.current]));
-if (values.overall_keywords_semrush !== 219447 || values.semrush_organic_traffic !== 941650 || values.semrush_rank !== 2521) throw new Error('Semrush aggregate values were not preserved.');
+if (values.overall_keywords_semrush !== 7001 || values.semrush_organic_traffic !== 3002 || values.semrush_rank !== 94) throw new Error('Semrush aggregate values were not preserved.');
 const table = deck.slides.find(slide => slide.type === 'page_table');
 if (!table || table.type !== 'page_table' || table.rows.length !== 20) throw new Error('Limited keyword dataset was not exposed as 20 rows.');
 for (const [prompt, title] of [['Show top competitors', 'Organic competitors'], ['Show top landing pages', 'Organic landing pages'], ['Show subdomain performance', 'Organic subdomains']] as const) {

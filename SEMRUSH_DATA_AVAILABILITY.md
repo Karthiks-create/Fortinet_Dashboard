@@ -1,6 +1,6 @@
 # Semrush data availability
 
-This dashboard uses stored, validated Semrush snapshots only. Normal dashboard use never makes a Semrush API request. Semrush estimated traffic is not equivalent to GSC clicks or GA4 sessions.
+This dashboard uses stored, validated Semrush snapshots only. Stored data ends 30 days after its retrieval, see `SEMRUSH_AND_AI.md`. Normal dashboard use never makes a Semrush API request. Semrush estimated traffic is not equivalent to GSC clicks or GA4 sessions.
 
 ## Availability classification
 

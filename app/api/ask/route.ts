@@ -7,6 +7,7 @@ import { semrushPeriodGap } from '@/lib/gsc-ai-tools';
 import { buildSemrushDeck } from '@/lib/source-aware-deck';
 import { getLiveGscReport } from '@/lib/live-reporting';
 import { internalErrorResponse } from '@/lib/api-errors';
+import { conversationForAi } from '@/lib/provider-access';
 import { requireAuth } from '@/lib/require-auth';
 import { assistantSources } from '@/lib/assistant';
 
@@ -34,7 +35,7 @@ export async function POST(req: Request) {
     const selectedSources = assistantSources(sources, prompt);
     if (!selectedSources.length) return NextResponse.json({ error: 'Select GSC, Semrush, or both before asking for a report.' }, { status: 400 });
     if (client && client !== 'Fortinet') return NextResponse.json({ error: `No live connector is configured for ${client}.` }, { status: 422 });
-    const history = (conversation ?? [])
+    const history = conversationForAi(conversation ?? [])
       .filter(item => (item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string')
       .slice(-8)
       .map(item => `${item.role === 'user' ? 'User' : 'Assistant'}: ${item.content!.slice(0, 600)}`)

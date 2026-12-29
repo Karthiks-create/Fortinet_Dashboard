@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
  * `select`, `where` and `order_by`, each counted once. A field that is not listed here has no known
  * price, so a request that uses it is refused.
  */
-export const FREE_ENDPOINTS = ['/subscription-info/limits-and-usage', '/management/projects', '/management/project-keywords', '/management/project-competitors', '/rank-tracker/overview', '/rank-tracker/competitors-stats', '/site-audit/projects'] as const;
+export const FREE_ENDPOINTS = ['/subscription-info/limits-and-usage', '/management/projects', '/management/project-keywords', '/management/project-competitors', '/rank-tracker/overview', '/rank-tracker/competitors-stats', '/rank-tracker/competitors-domains', '/rank-tracker/competitors-overview', '/site-audit/projects'] as const;
 export type FreeEndpoint = typeof FREE_ENDPOINTS[number];
 export type Params = Record<string, string | number>;
 
@@ -30,6 +30,7 @@ const PRICES: Record<string, Price> = {
   '/site-explorer/refdomains': { fields: one('domain domain_rating links_to_target dofollow_links first_seen last_seen') },
   '/site-explorer/all-backlinks': { fields: one('url_from url_to anchor domain_rating_source is_dofollow is_new is_lost first_seen_link lost_reason') },
   '/site-explorer/broken-backlinks': { fields: one('url_from url_to domain_rating_source http_code_target') },
+  '/site-explorer/crawled-pages': { fields: one('url title first_seen publish_date page_type http_code') },
   '/site-explorer/anchors': { fields: { ...one('anchor links_to_target'), refdomains: 5 } },
   '/site-explorer/ai-responses-count': { fields: Object.fromEntries('chatgpt copilot gemini google_ai_mode google_ai_overviews grok perplexity'.split(' ').map(name => [name, 15])) },
   '/keywords-explorer/overview': { fields: { ...one('keyword cpc parent_topic'), volume: 10, difficulty: 10, traffic_potential: 10, intents: 10 } },
@@ -39,10 +40,18 @@ export const REFRESHABLE_ENDPOINTS = Object.keys(PRICES).filter(endpoint => endp
 
 export class AhrefsCostError extends Error { constructor(detail: string) { super(`The cost of this Ahrefs request cannot be determined, so it was not sent (${detail}).`); this.name = 'AhrefsCostError'; } }
 
+/** The fields a filter names; they are charged like selected ones. A filter in any other form has no known price. */
+function filterFields(where: string | number): string[] {
+  try {
+    const rules = (JSON.parse(String(where)) as { and?: { field?: unknown; is?: unknown }[] }).and;
+    if (Array.isArray(rules) && rules.length && rules.every(rule => typeof rule.field === 'string' && Array.isArray(rule.is) && Object.keys(rule).length === 2)) return rules.map(rule => rule.field as string);
+  } catch { /* refused below */ }
+  throw new AhrefsCostError('filters are not priced');
+}
 /** The most units a request can cost. Throws when that is not certain. */
 export function maximumUnits(endpoint: string, params: Params): number {
   const price = PRICES[endpoint]; if (!price) throw new AhrefsCostError('unknown endpoint');
-  if (params.where !== undefined) throw new AhrefsCostError('filters are not priced');
+  const filtered = params.where === undefined ? [] : filterFields(params.where);
   const months = () => {
     const [from, to] = [String(params.date_from ?? ''), String(params.date_to ?? '')];
     if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || params.history_grouping !== 'monthly') throw new AhrefsCostError('history needs monthly grouping with a start and an end');
@@ -51,10 +60,10 @@ export function maximumUnits(endpoint: string, params: Params): number {
     return count + 1; // one spare month, because the limits may both fall inside an interval
   };
   let perRow: number; let rows: number;
-  if ('perRow' in price) { perRow = price.perRow; rows = price.rows === 'one' ? 1 : months(); }
+  if ('perRow' in price) { if (filtered.length) throw new AhrefsCostError('filters are not priced'); perRow = price.perRow; rows = price.rows === 'one' ? 1 : months(); }
   else {
     const select = String(params.select ?? '').split(',').filter(Boolean); if (!select.length) throw new AhrefsCostError('no fields selected');
-    const used = new Set([...select, ...String(params.order_by ?? '').split(',').filter(Boolean).map(item => item.split(':')[0])]);
+    const used = new Set([...select, ...filtered, ...String(params.order_by ?? '').split(',').filter(Boolean).map(item => item.split(':')[0])]);
     perRow = [...used].reduce((sum, name) => { if (!Object.hasOwn(price.fields, name)) throw new AhrefsCostError(`no price for ${name}`); return sum + price.fields[name]; }, 0);
     if (/history$/.test(endpoint)) rows = months();
     else if (endpoint.endsWith('/ai-responses-count')) rows = 1;

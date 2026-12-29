@@ -59,6 +59,8 @@
     "semrush:prepare-env": "tsx scripts/prepare-semrush-env.ts",
     "semrush:import": "tsx scripts/semrush-import.ts",
     "test:semrush-import": "tsx scripts/test-semrush-import.ts",
+    "test:semrush-retention": "tsx scripts/test-semrush-retention.ts",
+    "test:admin-access": "tsx scripts/test-admin-access.ts",
     "test:semrush-budget": "tsx scripts/test-semrush-budget.ts",
     "test:refresh-schedule": "tsx scripts/test-refresh-schedule.ts",
     "test:semrush-live": "tsx scripts/test-semrush-live-service.ts",

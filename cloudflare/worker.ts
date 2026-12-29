@@ -16,6 +16,7 @@ type Next = { fetch: (request: Request, env: unknown, ctx: Context) => Promise<R
 
 // Loaded when first asked for, so that a request prepares only the code it uses.
 const ROUTES: Record<string, () => Promise<unknown>> = {
+  '/api/admin/session': () => import('../app/api/admin/session/route'),
   '/api/ahrefs/refresh': () => import('../app/api/ahrefs/refresh/route'),
   '/api/ahrefs/report': () => import('../app/api/ahrefs/report/route'),
   '/api/auth/login': () => import('../app/api/auth/login/route'),

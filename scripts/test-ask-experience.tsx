@@ -11,6 +11,7 @@
  * The recorded 65,687-row keyword fixture (data/anthropic/live-test/run5, gitignored)
  * is replayed when present; otherwise that test is skipped with a note.
  */
+import './semrush-fixture';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -245,7 +246,7 @@ async function main() {
       const semrush = primary(a).find(slide => slide.title === 'Semrush estimates') as Extract<ResolvedSlide, { type: 'data_table' }>;
       assert(/not comparable with Search Console/.test(semrush.note ?? '') && a.deck.context!.sources.some(source => /Semrush \(estimates\)/.test(source)), 'Semrush labelled as estimates');
       const tools = (created[0].body.tools ?? []).map(tool => (tool as { name: string }).name);
-      assert(tools.includes('semrush_snapshot'), 'the stored-snapshot Semrush tool is offered for this question');
+      assert(!tools.includes('semrush_snapshot') && !JSON.stringify(created.map(call => call.body.messages)).includes('semrush_snapshot'), 'Semrush data and its tool stay away from Claude');
       assert(/GA4|Google Analytics 4/.test(a.deck.notice ?? ''), 'unconnected GA4 noted, not claimed');
     });
     await test('unavailable source: answered without any paid request; never claimed as connected', async () => {
@@ -263,7 +264,7 @@ async function main() {
       const both = await ask('Show overall marketing performance for October 2026', 'Clicks were {{clicks:total}}.');
       assert(both.telemetry.toolCalls.every(call => call.name !== 'semrush_snapshot') && !JSON.stringify(both.deck.slides).includes('Semrush') && /No Semrush estimates are available for October 2026/.test(both.deck.notice ?? ''), `Search Console only, with the gap stated (${both.deck.notice})`);
       const latest = await ask('Show the latest Semrush estimates', 'Here are the estimates.');
-      assert(latest.telemetry.toolCalls[0].input.snapshot === 'latest' && /^Updated Dec 1\d, 2026$/.test(String((table(latest) as { subtitle?: string }).subtitle)), 'latest snapshot when asked for, labelled with the date of its update');
+      assert(latest.telemetry.toolCalls[0].input.snapshot === 'latest' && /^Updated [A-Z][a-z]{2} \d{1,2}, \d{4}$/.test(String((table(latest) as { subtitle?: string }).subtitle)), 'latest snapshot when asked for, labelled with the date of its update');
     });
 
     console.log('5. follow-ups');

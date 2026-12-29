@@ -190,6 +190,8 @@ function ga4Call(text: string, ctx: PlanContext): ProviderCall {
   return { name: 'ga4_report', input: { report, ...(list ? { list, limit: ctx.limit ?? 10 } : {}), ...(moving ? { sort_by: 'change', sort_direction: down(text) ? 'asc' : 'desc' } : metric && list ? { sort_by: metric } : {}), ...(channel ? { channel: channel.replace(/\b[a-z]/g, letter => letter.toUpperCase()) } : {}) } };
 }
 
+/** Share of voice in answers of AI assistants is another measure than the one in Google Search, and is not available. */
+const aiShare = (text: string) => hits(text, 'shareOfVoice') && (hits(text, 'aiAnswers') || /\b(?:ai|llms?|chat ?gpt|gemini|perplexity|copilot|claude|grok|assistants?|mentions?)\b/.test(text));
 function ahrefsCalls(text: string, ctx: PlanContext): ProviderCall[] {
   const call = (report: string, list?: AhrefsList, extra: Record<string, unknown> = {}): ProviderCall => ({ name: 'ahrefs_report', input: { report, ...(list ? { list, limit: ctx.limit ?? 10 } : {}), ...extra } }); const calls: ProviderCall[] = [];
   if (hits(text, 'backlinks')) {
@@ -197,9 +199,10 @@ function ahrefsCalls(text: string, ctx: PlanContext): ProviderCall[] {
     calls.push(call('backlinks', list));
   }
   if (hits(text, 'aiOverviews')) calls.push(hits(text, 'competitors') ? call('ai_overview_competitors', 'competitors') : call('ai_overviews', ctx.entity === 'keywords' && (ctx.limit || /\b(?:which|top|list)\b/.test(text)) ? (/\bnot\b|\bwithout\b|\bmissing\b/.test(text) ? 'not_in_ai_overview' : 'in_ai_overview') : undefined));
+  else if (hits(text, 'shareOfVoice') && !aiShare(text)) calls.push(call('search_share_of_voice', /\b(?:leading|largest|top|which) (?:web)?sites?\b|\bdomains?\b/.test(text) ? 'leading_websites' : 'competitors'));
   else if (hits(text, 'aiAnswers') || hits(text, 'shareOfVoice')) calls.push(call('ai_answers', 'ai_platforms'));
   const estimates = hits(text, 'estimates') || (hits(text, 'ahrefsNamed') && (hits(text, 'traffic') || ctx.entity === 'pages' || ctx.entity === 'country')); const rankings = hits(text, 'tracked') || hits(text, 'rankings') || ctx.entity === 'keywords';
-  if (hits(text, 'competitors') && !hits(text, 'aiOverviews')) calls.push(call('organic_estimates', 'competitors'));
+  if (hits(text, 'competitors') && !hits(text, 'aiOverviews') && !hits(text, 'shareOfVoice')) calls.push(call('organic_estimates', 'competitors'));
   else if (!calls.length && !hits(text, 'tracked') && estimates && !(ctx.hasSubject || rankings && !hits(text, 'estimates'))) calls.push(call('organic_estimates', ctx.entity === 'pages' ? 'pages' : ctx.entity === 'country' ? 'countries' : ctx.entity === 'keywords' && (ctx.limit || /\b(?:which|top|list)\b/.test(text)) ? 'discovered_keywords' : undefined));
   else if (!calls.length && (rankings || ctx.hasSubject || hits(text, 'tracked'))) {
     const placement = /\b(?:standard|organic|blue links?)\b/.test(text) && /\brank/.test(text) && !/\borganic keywords?\b/.test(text) ? 'organic' : undefined; const range = text.match(/\btop\s+(3|10|20|50)\s+(?:positions?|results?|rankings?)\b/);
@@ -230,7 +233,7 @@ function pageCall(text: string, ctx: PlanContext, wantsTracked: boolean): Provid
 /** Name of each report in answers, tables and charts. */
 export const REPORT_TITLE: Record<string, string> = {
   'ga4_report:overall': 'Website sessions', 'ga4_report:organic': 'Organic sessions', 'ga4_report:direct': 'Direct sessions', 'ga4_report:ai_assistant': 'Traffic from AI assistants', 'ga4_report:events': 'Events and conversions',
-  'ahrefs_report:tracked_keywords': 'Tracked keyword rankings', 'ahrefs_report:movements': 'Tracked keyword movements', 'ahrefs_report:ai_overviews': 'Google AI Overviews', 'ahrefs_report:ai_overview_competitors': 'AI Overview competitors', 'ahrefs_report:ai_answers': 'AI answers with pages of the website', 'ahrefs_report:organic_estimates': 'Estimated organic traffic and keywords', 'ahrefs_report:backlinks': 'Backlinks', 'ahrefs_report:cyberglossary_categories': 'Cyberglossary categories',
+  'ahrefs_report:tracked_keywords': 'Tracked keyword rankings', 'ahrefs_report:movements': 'Tracked keyword movements', 'ahrefs_report:ai_overviews': 'Google AI Overviews', 'ahrefs_report:ai_overview_competitors': 'AI Overview competitors', 'ahrefs_report:search_share_of_voice': 'Share of voice in Google Search', 'ahrefs_report:ai_answers': 'AI answers with pages of the website', 'ahrefs_report:organic_estimates': 'Estimated organic traffic and keywords', 'ahrefs_report:backlinks': 'Backlinks', 'ahrefs_report:cyberglossary_categories': 'Cyberglossary categories',
   'page_comparison:': 'Pages in search and on the website',
 };
 export const callTitle = (call: ProviderCall) => REPORT_TITLE[`${call.name}:${call.input.report ?? ''}`] ?? 'Performance';
@@ -250,7 +253,7 @@ export function planProviders(text: string, ctx: PlanContext): ProviderPlan | nu
     }
     if (has('ahrefs')) calls.push(...ahrefsCalls(text, ctx));
   }
-  if (hits(text, 'shareOfVoice') && has('ahrefs')) notes.push('AI share of voice and brand mentions are not part of the connected Ahrefs data, so they are not shown. The figures count AI answers that contain a page of the website.');
+  if (aiShare(text) && !hits(text, 'aiOverviews') && has('ahrefs')) notes.push('AI share of voice and brand mentions are not part of the connected Ahrefs data, so they are not shown. The figures count AI answers that contain a page of the website.');
   return { calls, ...(joins ? { gscIncluded: true } : {}), ...(has('semrush') ? { semrush: semrushReport(text, ctx) ?? 'overview' } : {}), notes, description: [...new Set(calls.map(callTitle))].join(' and ') || 'Performance' };
 }
 function semrushReport(text: string, ctx: PlanContext): SemrushList | null { return hits(text, 'competitors') ? 'competitors' : /\bsub-?domains?\b/.test(text) ? 'subdomains' : ctx.entity === 'pages' ? 'pages' : null; }
@@ -266,7 +269,7 @@ export function carryPlan(text: string, ctx: PlanContext): { plan: ProviderPlan 
   const { previous, previousSources } = ctx; if (!ctx.carries) return null;
   const facets = askedFacets(text, ctx.asked); const general = /\bperform\w*\b|\bdoing\b/.test(text);
   // Links and AI answers say nothing about how the website performs.
-  const partial = ctx.previous !== null && reportsOf(previous, 'ahrefs_report').every(report => ['backlinks', 'ai_answers', 'ai_overviews', 'ai_overview_competitors'].includes(report));
+  const partial = ctx.previous !== null && reportsOf(previous, 'ahrefs_report').every(report => ['backlinks', 'ai_answers', 'ai_overviews', 'ai_overview_competitors', 'search_share_of_voice'].includes(report));
   const sources = previousSources.filter(id => id !== 'bing' && covers(id, previous, facets) && !(id === 'ahrefs' && general && partial));
   if (!sources.length || sources.join() === 'gsc') return null;
   const moving = asksForChange(text); const changed = moving ? { sort_by: 'change', sort_direction: down(text) ? 'asc' : 'desc' } : {};

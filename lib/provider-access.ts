@@ -4,8 +4,9 @@ import { approvedPrimaryKeywords } from './client-config';
  * Switches for each data provider. Everything is off unless it is turned on explicitly.
  *
  * Showing data in the dashboard and sending it to an AI provider are separate permissions:
- * neither implies the other, and AI_CLIENT_DATA_AUTHORIZED (Search Console and Semrush) covers neither
- * GA4 nor Ahrefs.
+ * neither implies the other, and AI_CLIENT_DATA_AUTHORIZED covers Search Console only.
+ * Semrush: its terms do not allow its data as input for AI models. SEMRUSH_AI_ACCESS_AUTHORIZED stays off
+ * until Semrush has agreed in writing; answers with Semrush figures are written by code.
  */
 const on = (name: string) => process.env[name]?.trim() === 'true';
 const set = (...names: string[]) => names.every(name => Boolean(process.env[name]?.trim()));
@@ -20,6 +21,14 @@ export const ahrefsDisplayAuthorized = () => on('AHREFS_REPORTS_ENABLED') && on(
 export const ahrefsReportsEnabled = () => ahrefsSynthetic() || ahrefsDisplayAuthorized();
 export const ahrefsFreeRequestsEnabled = () => on('AHREFS_LIVE_REQUESTS_ENABLED') && set('AHREFS_API_KEY');
 export const ahrefsPaidRequestsEnabled = () => on('AHREFS_PAID_REQUESTS_ENABLED') && on('AHREFS_PAID_REQUESTS_AUTHORIZED') && set('AHREFS_API_KEY');
+
+export const semrushAiAuthorized = () => on('SEMRUSH_AI_ACCESS_AUTHORIZED');
+export class SemrushAiError extends Error { constructor() { super('Semrush data may not be sent to an AI provider.'); this.name = 'SemrushAiError'; } }
+const NAMES_SEMRUSH = /semrush/i;
+/** Earlier messages can repeat Semrush figures in any wording, so a conversation that names Semrush is not sent at all. */
+export const conversationForAi = <T extends { content?: string }>(messages: readonly T[]): T[] => (!semrushAiAuthorized() && messages.some(item => NAMES_SEMRUSH.test(item.content ?? '')) ? [] : [...messages]);
+/** Last check before anything leaves for an AI provider: Semrush results are recognised by their field and tool names. */
+export function assertNoSemrushData(messages: unknown) { if (!semrushAiAuthorized() && /semrush_(?!snapshot\b)[a-z]|\\*"tool\\*":\\*"semrush_snapshot|Semrush \(third-party estimates\)/.test(JSON.stringify(messages))) throw new SemrushAiError(); }
 
 export type Provider = 'ga4' | 'ahrefs';
 export class ProviderAccessError extends Error {

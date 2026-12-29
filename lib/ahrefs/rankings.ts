@@ -13,51 +13,58 @@ export const ahrefsProject = () => process.env.AHREFS_PROJECT_ID?.trim() || '427
 type Range = { from: number; below: number | null };
 const START: Range[] = [{ from: 0, below: 1000 }, { from: 1000, below: null }];
 const TTL = 12 * 60 * 60_000;
-const store = () => boundedStore<Snapshot>('ahrefs-live-positions', { maxBytes: () => 16 * MB, maxEntries: 8, ttlMs: () => TTL });
-const running = new Map<string, Promise<Snapshot>>();
-
-async function rangeRows(device: Device, date: string, range: Range): Promise<Record<string, unknown>[]> {
+/** Every tracked keyword from an endpoint that lists them, in volume ranges. */
+export async function keywordRows(endpoint: '/rank-tracker/overview' | '/rank-tracker/competitors-overview', select: string, device: Device, date: string): Promise<Record<string, unknown>[]> {
+  const rows: Record<string, unknown>[] = []; for (const range of START) rows.push(...await rangeRows(endpoint, select, device, date, range)); return rows;
+}
+async function rangeRows(endpoint: '/rank-tracker/overview' | '/rank-tracker/competitors-overview', select: string, device: Device, date: string, range: Range): Promise<Record<string, unknown>[]> {
   const from = { field: 'volume', is: ['gte', range.from] }; const where = range.below === null ? from : { and: [from, { field: 'volume', is: ['lt', range.below] }] };
-  const rows = ((await ahrefsFree('/rank-tracker/overview', { project_id: ahrefsProject(), device, date, select: FIELDS, limit: MAX_ROWS, where: JSON.stringify(where) })) as { overviews?: Record<string, unknown>[] } | null)?.overviews;
+  const answer = await ahrefsFree(endpoint, { project_id: ahrefsProject(), device, date, select, limit: MAX_ROWS, where: JSON.stringify(where) }) as Record<string, Record<string, unknown>[]> | null; const rows = answer?.[endpoint === '/rank-tracker/overview' ? 'overviews' : 'keywords'];
   if (!Array.isArray(rows)) throw new AhrefsError('incomplete', 'Ahrefs returned an unexpected answer.', 'no rows field');
   if (rows.length < MAX_ROWS) return rows;
   const middle = range.below === null ? Math.max(range.from * 4, 10) : Math.floor((range.from + range.below) / 2);
   if (middle <= range.from || middle > 1e9) throw new AhrefsError('incomplete', 'The tracked keywords could not be retrieved completely.', 'range cannot be split');
-  return [...await rangeRows(device, date, { from: range.from, below: middle }), ...await rangeRows(device, date, { from: middle, below: range.below })];
+  return [...await rangeRows(endpoint, select, device, date, { from: range.from, below: middle }), ...await rangeRows(endpoint, select, device, date, { from: middle, below: range.below })];
 }
 
 export async function retrieveSnapshot(device: Device, date: string): Promise<Snapshot> {
   const expected = ((await ahrefsFree('/management/project-keywords', { project_id: ahrefsProject() })) as { keywords?: Record<string, unknown>[] } | null)?.keywords;
   if (!Array.isArray(expected)) throw new AhrefsError('incomplete', 'Ahrefs returned an unexpected answer.', 'no keyword list');
   const rows = new Map<string, RankRow>();
-  for (const range of START) for (const raw of await rangeRows(device, date, range)) rows.set(String(raw.keyword).toLowerCase(), toRankRow(raw));
+  for (const raw of await keywordRows('/rank-tracker/overview', FIELDS, device, date)) rows.set(String(raw.keyword).toLowerCase(), toRankRow(raw));
   const missing = [...new Set(expected.map(item => String(item.keyword).toLowerCase()))].filter(keyword => !rows.has(keyword));
   if (missing.length) throw new AhrefsError('incomplete', 'The tracked keywords could not be retrieved completely.', `${missing.length} of ${expected.length} keywords missing`);
   return { date, device, rows: [...rows.values()], retrievedAt: new Date().toISOString(), live: true };
 }
-/** Shared between servers as well, so that a new server does not have to ask again. A convenience: without it, Ahrefs is asked. */
-const sharedName = (device: Device, date: string) => sharedKey('ahrefs', 'positions', `${ahrefsProject()}-${device}-${date}`);
-async function readShared(name: string): Promise<Snapshot | null> {
+
+type Measured = { retrievedAt?: string; reused?: boolean };
+const store = () => boundedStore<Measured>('ahrefs-live-positions', { maxBytes: () => 16 * MB, maxEntries: 8, ttlMs: () => TTL });
+const running = new Map<string, Promise<Measured>>();
+async function readShared<T>(name: string): Promise<T | null> {
   if (!sharedStoreEnabled()) return null;
-  try { const text = await redisRead(['GET', name]) as string | null; return text ? JSON.parse((await unpack(text)).toString('utf8')) as Snapshot : null; } catch { return null; }
+  try { const text = await redisRead(['GET', name]) as string | null; return text ? JSON.parse((await unpack(text)).toString('utf8')) as T : null; } catch { return null; }
 }
-async function writeShared(name: string, snapshot: Snapshot) {
+async function writeShared(name: string, value: unknown) {
   if (!sharedStoreEnabled()) return;
-  try { await redis(['SET', name, await pack(Buffer.from(JSON.stringify(snapshot))), 'EX', TTL / 1000]); } catch { console.warn('[ahrefs] positions could not be kept in shared storage'); }
+  try { await redis(['SET', name, await pack(Buffer.from(JSON.stringify(value))), 'EX', TTL / 1000]); } catch { console.warn('[ahrefs] a measurement could not be kept in shared storage'); }
 }
-/** Free positions, reused for twelve hours. A manual refresh asks again, except within a minute. */
-export async function liveSnapshot(device: Device, date: string, refresh = false): Promise<Snapshot> {
-  const key = `${ahrefsProject()}|${device}|${date}`; const name = sharedName(device, date);
-  const usable = (item: Snapshot | null | undefined): Snapshot | null => { const age = item ? Date.now() - Date.parse(item.retrievedAt ?? '') : NaN; return item && age < (refresh ? 60_000 : TTL) ? { ...item, reused: true } : null; };
-  const known = usable(store().get(key)); if (known) return known;
-  let work = running.get(key);
+/**
+ * A free measurement, reused for twelve hours. A manual refresh asks again, except within a minute. The copy is
+ * shared between servers, so that a new server does not have to ask again; without it, Ahrefs is asked.
+ */
+export async function reuseMeasurement<T extends Measured>(kind: 'positions' | 'competition', device: Device, date: string, refresh: boolean, retrieve: () => Promise<T>): Promise<T> {
+  const name = sharedKey('ahrefs', kind, `${ahrefsProject()}-${device}-${date}`);
+  const usable = (item: T | null | undefined): T | null => { const age = item ? Date.now() - Date.parse(item.retrievedAt ?? '') : NaN; return item && age < (refresh ? 60_000 : TTL) ? { ...item, reused: true } : null; };
+  const known = usable(store().get(name) as T | undefined); if (known) return known;
+  let work = running.get(name) as Promise<T> | undefined;
   if (!work) {
     work = (async () => {
-      const shared = usable(await readShared(name)); const snapshot = shared ?? await retrieveSnapshot(device, date);
-      store().set(key, snapshot, estimateBytes(snapshot)); if (!shared) await writeShared(name, snapshot);
-      return snapshot;
-    })().finally(() => running.delete(key));
-    running.set(key, work);
+      const shared = usable(await readShared<T>(name)); const value = shared ?? await retrieve();
+      store().set(name, value, estimateBytes(value)); if (!shared) await writeShared(name, value);
+      return value;
+    })().finally(() => running.delete(name));
+    running.set(name, work);
   }
   return work;
 }
+export const liveSnapshot = (device: Device, date: string, refresh = false): Promise<Snapshot> => reuseMeasurement('positions', device, date, refresh, () => retrieveSnapshot(device, date));

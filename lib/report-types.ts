@@ -31,5 +31,5 @@ export interface ResolvedDeck { title: string; subtitle?: string; range: { from:
 /** When figures were retrieved, and the oldest part when that differs. The reader's time zone decides the day. */
 export interface UpdatedAt { at: string; oldest?: string }
 export interface SourceNote { source: string; covers: string; period: string; status: string; updated?: UpdatedAt }
-export interface PaidRequest { provider: 'semrush' | 'ahrefs'; /** Report to request. */ id: string; title: string; period: string | null; periodLabel: string; maximumUnits: number; used: number | null; limit: number; enabled: boolean; /** Why it cannot be requested now. */ reason: string | null }
+export interface PaidRequest { provider: 'semrush' | 'ahrefs'; /** Report to request. */ id: string; title: string; period: string | null; periodLabel: string; maximumUnits: number; used: number | null; limit: number; /** Why it could not be requested now, by an administrator either. */ reason: string | null }
 export interface AnswerContext { client: string; /** Given when GA4, Ahrefs or several sources are used. */ sourceNotes?: SourceNote[]; sources: string[]; updated?: UpdatedAt; period: string; periodDates: string; comparison: string | null; filters: string[]; description: string }

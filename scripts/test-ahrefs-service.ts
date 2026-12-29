@@ -6,12 +6,12 @@ import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { AhrefsBudgetError, initLedger, ledgerKey, parseLedger, readAhrefsLedger, reserveUnits, settleUnits, unitMonth, unitsUsed } from '../lib/ahrefs/budget';
+import { AhrefsBudgetError, initLedger, ledgerKey, monthlyCeiling, parseLedger, readAhrefsLedger, requestCeiling, reserveUnits, settleUnits, unitMonth, unitsUsed } from '../lib/ahrefs/budget';
 import { AhrefsCostError, maximumUnits, REFRESHABLE_ENDPOINTS, requestFingerprint } from '../lib/ahrefs/catalog';
 import { AhrefsError, ahrefsFree, ahrefsPaid, resetAhrefsClient } from '../lib/ahrefs/client';
-import { ahrefsData, AhrefsDataError, parseInventory, readDatasets, resetAhrefsData, toRankRow, uploadDatasets, withLivePositions, type AhrefsData } from '../lib/ahrefs/datasets';
+import { ahrefsData, AhrefsDataError, needsFile, parseInventory, readDatasets, resetAhrefsData, toRankRow, uploadDatasets, withLivePositions, type AhrefsData } from '../lib/ahrefs/datasets';
 import { retrieveSnapshot } from '../lib/ahrefs/rankings';
-import { refreshDataset, refreshParams, refreshStatus } from '../lib/ahrefs/refresh';
+import { refreshDataset, refreshIds, refreshParams, refreshStatus } from '../lib/ahrefs/refresh';
 import { AHREFS_REPORT_IDS, buildAhrefsReport, movements, placement, type AhrefsReportQuery } from '../lib/ahrefs/reports';
 import type { ReportPayload } from '../lib/provider-report';
 import { ahrefsReportsEnabled } from '../lib/provider-access';
@@ -55,7 +55,8 @@ async function main() {
 
   await test('Prices: the verified requests cost at most what was estimated', () => {
     const at = new Date('2026-12-23T12:00:00Z'); const price = (id: string) => maximumUnits(`/site-explorer/${id}`, refreshParams(`/site-explorer/${id}`, at));
-    assert.deepEqual(['metrics-history', 'keywords-history', 'refdomains-history', 'domain-rating-history', 'backlinks-stats', 'organic-keywords', 'top-pages', 'organic-competitors', 'metrics-by-country', 'refdomains', 'all-backlinks', 'broken-backlinks', 'anchors', 'ai-responses-count'].map(price), [275, 150, 150, 50, 50, 240, 240, 50, 130, 50, 80, 50, 70, 105]);
+    assert.deepEqual(['metrics-history', 'keywords-history', 'refdomains-history', 'domain-rating-history', 'backlinks-stats', 'organic-keywords', 'top-pages', 'organic-competitors', 'metrics-by-country', 'refdomains', 'all-backlinks', 'broken-backlinks', 'anchors', 'ai-responses-count', 'crawled-pages'].map(price), [50, 50, 50, 50, 50, 2400, 2400, 300, 390, 500, 400, 200, 175, 105, 600]);
+    const plan = refreshIds(at).map(id => maximumUnits(`/site-explorer/${id.split('@')[0]}`, refreshParams(id, at))); assert.equal(plan.reduce((sum, value) => sum + value, 0), 7930, 'the plan of the audit'); assert(Math.max(...plan) <= requestCeiling() && 7930 <= monthlyCeiling()); assert.equal(refreshParams('ai-responses-count@2026-10', at).date, '2026-10-31'); assert.equal(refreshParams('organic-keywords', at).date, '2026-11-30'); assert.throws(() => refreshParams('ai-responses-count@2025-01', at), kind('disabled'));
     assert.equal(maximumUnits('/keywords-explorer/overview', { country: 'us', keywords: 'a,b,c,d,e', select: 'keyword,volume,difficulty,traffic_potential,cpc,parent_topic,intents' }), 215);
   });
   await test('Prices: anything unknown is refused', () => {
@@ -70,8 +71,8 @@ async function main() {
   });
   await test('Paid request: confirmation of the exact maximum is required', async () => { reset(); await fresh(); for (const confirmedUnits of [0, 49, 51, NaN]) await assert.rejects(ahrefsPaid('/site-explorer/backlinks-stats', stats, { confirmedUnits }), kind('confirmation')); assert.equal(ahrefs.calls.length, 0); });
   await test('Paid request: reserved before it is sent, then settled at the actual cost', async () => {
-    reset(); await fresh(); const params = refreshParams('/site-explorer/metrics-history'); let during = 0; ahrefs.paid = () => { during = parseLedger(String(store.data.get(ledgerKey())!.value)).entries[0].reserved; return { actual: 264 }; };
-    const result = await ahrefsPaid('/site-explorer/metrics-history', params, { confirmedUnits: 275 }); assert.equal(during, 275); assert.equal(result.units, 264); const ledger = await readAhrefsLedger(); assert.equal(unitsUsed(ledger), 264); const [entry] = ledger.entries; assert(entry.status === 'settled' && entry.createdAt && entry.settledAt && entry.endpoint && entry.fingerprint, 'audit record'); assert(!JSON.stringify(ledger).includes('test-key'));
+    reset(); await fresh(); const params = refreshParams('/site-explorer/metrics-history'); let during = 0; ahrefs.paid = () => { during = parseLedger(String(store.data.get(ledgerKey())!.value)).entries[0].reserved; return { actual: 44 }; };
+    const result = await ahrefsPaid('/site-explorer/metrics-history', params, { confirmedUnits: 50 }); assert.equal(during, 50); assert.equal(result.units, 44); const ledger = await readAhrefsLedger(); assert.equal(unitsUsed(ledger), 44); const [entry] = ledger.entries; assert(entry.status === 'settled' && entry.createdAt && entry.settledAt && entry.endpoint && entry.fingerprint, 'audit record'); assert(!JSON.stringify(ledger).includes('test-key'));
   });
   await test('Fail closed: no store, no ledger, damaged ledger, store not answering', async () => {
     const attempt = () => ahrefsPaid('/site-explorer/backlinks-stats', stats, { confirmedUnits: 50 });
@@ -90,7 +91,7 @@ async function main() {
   await test('A cost above the maximum stops all paid requests', async () => { reset(); await fresh(); ahrefs.paid = () => ({ actual: 90 }); await ahrefsPaid('/site-explorer/backlinks-stats', stats, { confirmedUnits: 50 }); assert.equal(unitsUsed(await readAhrefsLedger()), 90); await assert.rejects(ahrefsPaid('/site-explorer/backlinks-stats', { ...stats, date: '2026-12-21' }, { confirmedUnits: 50 }), blocked(/stopped/)); });
   await test('Duplicates: the same request cannot run twice, at once or later', async () => { reset(); await fresh(); const results = await Promise.allSettled(Array.from({ length: 5 }, () => ahrefsPaid('/site-explorer/backlinks-stats', stats, { confirmedUnits: 50 }))); assert.equal(results.filter(item => item.status === 'fulfilled').length, 1); assert.equal(paidCalls(), 1); await assert.rejects(reserve(requestFingerprint('/site-explorer/backlinks-stats', stats), 50, { refresh: true }), blocked(/already made/)); });
   await test('Limits: monthly ceiling and 300 units per question', async () => {
-    reset(); await fresh(); await assert.rejects(reserve('big', 25_001), blocked(/ceiling/)); await reserve('q1', 200, { interactionId: 'question' }); await assert.rejects(reserve('q2', 101, { interactionId: 'question' }), blocked(/per question/)); await reserve('q3', 100, { interactionId: 'question' }); await reserve('q4', 300, { interactionId: 'other' });
+    reset(); await fresh(); await assert.rejects(reserve('big', 2_401), blocked(/per request/)); for (let part = 0; part < 4; part += 1) await reserve(`part ${part}`, 2_400); await assert.rejects(reserve('over', 401), blocked(/ceiling/)); store.data.clear(); await fresh(); await reserve('q1', 200, { interactionId: 'question' }); await assert.rejects(reserve('q2', 101, { interactionId: 'question' }), blocked(/per question/)); await reserve('q3', 100, { interactionId: 'question' }); await reserve('q4', 300, { interactionId: 'other' });
     environment.AHREFS_MONTHLY_UNIT_LIMIT = 'unlimited'; await assert.rejects(reserve('x', 1), blocked(/ceiling/), 'an invalid limit means none'); ahrefs.workspaceUsed = 1_999_990; delete environment.AHREFS_MONTHLY_UNIT_LIMIT; await assert.rejects(ahrefsPaid('/site-explorer/backlinks-stats', stats, { confirmedUnits: 50 }), blocked(/workspace/));
   });
   await test('Parallel servers cannot exceed the ceiling together', async () => {
@@ -133,6 +134,10 @@ async function main() {
     environment.AHREFS_DATA_DIR = directory; await fs.writeFile(path.join(directory, file), body.replace('3', '4')); await assert.rejects(readDatasets(), AhrefsDataError); await fs.rm(path.join(directory, file)); await assert.rejects(readDatasets(), AhrefsDataError);
     for (const name of ['../secret.json', '/etc/x.json', 'a/../../b.json']) assert.throws(() => parseInventory(JSON.stringify({ spentUnits: 0, files: [{ ...inventory.files[0], file: name }] })), AhrefsDataError); assert.throws(() => parseInventory('{'), AhrefsDataError);
   });
+  await test('Competitor reports load the files they need (they were empty although the data was there)', () => {
+    for (const report of ['aio-competitions', 'share-of-voice', 'aio', 'insights'] as const) { assert(needsFile(report, 'desktop', 'rank-tracker/competition-2026-11-30-desktop.json'), report); assert(!needsFile(report, 'desktop', 'rank-tracker/competition-2026-11-30-mobile.json'), report) }
+    assert(needsFile('aio-competitions', 'mobile', 'rank-tracker/share-of-voice-2026-12-22-mobile.json')); assert(!needsFile('backlinks', 'desktop', 'rank-tracker/competition-2026-11-30-desktop.json'));
+  });
   await test('Upload: Search Console figures kept for a comparison never reach shared storage', async () => {
     reset(); const directory = path.join(root, 'mixed'); const items = ['site-explorer-x/17.json', 'gsc-comparison/november.json'].map(file => { const body = JSON.stringify({ meta: { endpoint: '/site-explorer/anchors', params: {} }, data: { from: file } }); return { file, body, bytes: Buffer.byteLength(body), sha256: createHash('sha256').update(body).digest('hex') }; });
     for (const { file, body } of items) { await fs.mkdir(path.dirname(path.join(directory, file)), { recursive: true }); await fs.writeFile(path.join(directory, file), body); } await fs.writeFile(path.join(directory, 'inventory.json'), JSON.stringify({ spentUnits: 7, files: items.map(({ body: _body, ...item }) => item) }));
@@ -140,8 +145,8 @@ async function main() {
   });
   await test('Refresh: shows costs, spends only once, keeps the result, reuses it for a day', async () => {
     reset(); await fresh(); const directory = path.join(root, 'empty'); await fs.mkdir(directory, { recursive: true }); const body = '{}'; await fs.writeFile(path.join(directory, 'a.json'), body); await fs.writeFile(path.join(directory, 'inventory.json'), JSON.stringify({ spentUnits: 0, files: [{ file: 'a.json', bytes: 2, sha256: createHash('sha256').update(body).digest('hex') }] })); environment.AHREFS_DATA_DIR = directory;
-    const status = await refreshStatus(); assert.equal(status.enabled, true); assert.equal(status.options.find(item => item.id === 'anchors')!.maximumUnits, 70); ahrefs.paid = () => ({ actual: 60, body: { anchors: [{ anchor: 'invented', links_to_target: 1, refdomains: 1 }] } });
-    assert.deepEqual(await refreshDataset('anchors', 70), { reused: false, units: 60 }); assert.equal((await ahrefsData()).purchased.length, 1); assert.deepEqual(await refreshDataset('anchors', 70), { reused: true, units: 0 }); assert.equal(paidCalls(), 1); await assert.rejects(refreshDataset('../secret', 50));
+    const status = await refreshStatus(); assert.equal(status.enabled, true); assert.equal(status.options.find(item => item.id === 'anchors')!.maximumUnits, 175); ahrefs.paid = () => ({ actual: 60, body: { anchors: [{ anchor: 'invented', links_to_target: 1, refdomains: 1 }] } });
+    assert.deepEqual(await refreshDataset('anchors', 175), { reused: false, units: 60 }); assert.equal((await ahrefsData()).purchased.length, 1); assert.deepEqual(await refreshDataset('anchors', 175), { reused: true, units: 0 }); assert.equal(paidCalls(), 1); await assert.rejects(refreshDataset('../secret', 50));
   });
 
   // Reports, from invented data
@@ -164,7 +169,7 @@ async function main() {
     synthetic(); const cyber = await ask('cyber'); assert(cyber.tables[0].rows.every(item => item.url?.includes('/resources/cyberglossary/'))); assert(cyber.totals[0]! < (await ask('overall')).totals[0]!); const topic = await ask('cyber-category', { category: 'sase' }); assert(topic.tables.at(-1)!.rows.every(item => item.url?.includes('sase')) && topic.tables[0].rows.length === 1);
   });
   await test('Reports: wording. No citations, share of voice or confirmed losses are claimed', async () => {
-    synthetic(); const cited = await ask('citation'); assert(cited.notices.some(text => /not confirmed citations/.test(text))); const versus = await ask('aio-competitions'); assert(versus.notices.some(text => /not a share of voice/.test(text)) && !JSON.stringify(versus.metrics).match(/share/i)); const estimate = await ask('organic-estimate', { range: { start: '2025-12-01', end: '2025-12-31' } }); assert(estimate.notices.some(text => /not a confirmed loss/.test(text)) && /Estimated/.test(estimate.metrics[0].label));
+    synthetic(); const cited = await ask('citation'); assert(cited.notices.some(text => /not confirmed citations/.test(text))); const versus = await ask('aio-competitions'); assert(versus.notices.some(text => /not a share of voice/.test(text)) && !JSON.stringify(versus.metrics).match(/share/i)); const voice = await ask('share-of-voice'); assert(voice.notices.some(text => /not the share of voice in answers of AI assistants/.test(text)) && voice.metrics.every(item => item.unit === 'percent')); const content = await ask('new-content'); assert(content.notices.some(text => /not a confirmed publication date/.test(text)) && !JSON.stringify([content.metrics, content.tables]).match(/published/i)); const estimate = await ask('organic-estimate', { range: { start: '2025-12-01', end: '2025-12-31' } }); assert(estimate.notices.some(text => /not a confirmed loss/.test(text)) && /Estimated/.test(estimate.metrics[0].label));
   });
 
   await Promise.all([store.close(), ahrefs.close()]); await fs.rm(root, { recursive: true, force: true }); console.log(`${passed} passed, ${failures} failed`); if (failures) process.exitCode = 1;

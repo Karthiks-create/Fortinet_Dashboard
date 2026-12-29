@@ -1,4 +1,5 @@
 import { generateInsights } from './claude';
+import { semrushAiAuthorized } from './provider-access';
 import type { SemrushAiContext } from './semrush-ai-context';
 import type { DeckSpec } from './deck-spec';
 import type { MetricTotal, ResolvedDeck, ResolvedSlide, SeriesPoint } from './report-types';
@@ -42,7 +43,7 @@ export async function buildSemrushDeck(prompt: string, context: SemrushAiContext
   } else series.push({ period: context.snapshot.reportingPeriod ?? 'latest', ...Object.fromEntries(keys.filter(key => !key.startsWith('gsc_')).map(key => [key, semrushValues[key] ?? null])) });
   const trendMetrics = gsc ? keys.filter(key => key.startsWith('gsc_')) : keys.filter(key => !key.startsWith('gsc_'));
   const hasTrend = series.length > 1 && trendMetrics.some(key => series.some(point => typeof point[key] === 'number' && Number.isFinite(point[key])));
-  const allowClientDataToAi = process.env.AI_CLIENT_DATA_AUTHORIZED === 'true';
+  const allowClientDataToAi = process.env.AI_CLIENT_DATA_AUTHORIZED === 'true' && semrushAiAuthorized();
   const insights = useAiInsights && allowClientDataToAi ? await generateInsights(totals, range, context.snapshot.reportingPeriod ? 'month' : 'day', 'no comparison available').catch(() => localInsights(totals)) : localInsights(totals);
   const spec: DeckSpec = { title: combined ? 'GSC and Semrush performance' : 'Semrush performance', subtitle: `Source-aware report for Fortinet · ${context.snapshot.reportingPeriod ?? 'latest snapshot'}`, range, granularity: context.snapshot.reportingPeriod ? 'month' : 'day', compare: 'none', slides: [{ type: 'kpi_tiles', title: 'Verified source metrics', metrics: keys as any }, ...(hasTrend ? [{ type: 'trend_chart' as const, title: 'Source trend', metrics: trendMetrics as any, chart: 'line' as const, indexed: false }] : [])] };
   const slides: ResolvedSlide[] = [

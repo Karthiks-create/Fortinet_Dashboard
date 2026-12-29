@@ -247,6 +247,8 @@ function semrushContentCategory(url: string): 'Cyberglossary' | 'Articles' | und
   if (path.includes('/resources/articles/')) return 'Articles';
   return undefined;
 }
+/** Semrush names its databases after countries, with "uk" for the United Kingdom. */
+const semrushCountry = (database: string) => { const code = database.trim().toUpperCase(); try { return /^[A-Z]{2}$/.test(code) ? new Intl.DisplayNames('en', { type: 'region' }).of(code === 'UK' ? 'GB' : code) ?? code : database; } catch { return database; } };
 export type SemrushLiveStatus = SemrushRefreshStatus;
 type SemrushSnapshotResponse = {
   message?: string;
@@ -346,6 +348,17 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
       const coverageDataset = newest.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'resource_organic_unique');
       const subdomainDataset = newest.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'domain_organic_subdomains');
       const competitorDataset = newest.flatMap(item => item.datasets ?? []).find(dataset => dataset.report === 'domain_organic_organic');
+      const dataset = (id: string) => newest.flatMap(item => item.datasets ?? []).find(item => item.report === id && item.rows.length);
+      const positionColumns = [semrushMetric('change-position', 'Position', '#7953bd', true), semrushMetric('change-previous', 'Previous Position', '#a0640b', true), semrushMetric('change-volume', 'Search Volume', '#17796a')];
+      const changeTables = ([['new', 'New keywords'], ['lost', 'Lost keywords'], ['rise', 'Improved keywords'], ['fall', 'Declined keywords']] as const).flatMap(([kind, title]) => { const found = dataset(`resource_organic_${kind}`); return found ? [{ title, note: listNote(found.coverage, found.rows.length, found.reportingPeriod), metrics: positionColumns, rows: found.rows.map(row => ({ name: String(row.keyword ?? ''), url: String(row.url ?? ''), values: [kind === 'lost' ? Number.NaN : figure(row, 'position') || Number.NaN, kind === 'new' ? Number.NaN : figure(row, 'previous_position') || Number.NaN, figure(row, 'search_volume', 'volume')] })) }] : []; });
+      const history = dataset('resource_rank_history'); const countries = dataset('domain_ranks'); const gap = dataset('domain_domains'); const totalsColumns = [semrushMetric('table-keywords', 'Ranking Keywords', '#17796a'), semrushMetric('table-traffic', 'Estimated Traffic', '#078887'), semrushMetric('table-rank', 'Semrush Rank', '#7953bd', true)]; const totalsOf = (row: Record<string, unknown>) => [figure(row, 'organic_keywords'), figure(row, 'organic_traffic'), figure(row, 'rank')];
+      const monthOf = (row: Record<string, unknown>) => { const digits = String(row.date ?? '').replace(/-/g, ''); return /^\d{8}$/.test(digits) ? `${digits.slice(0, 4)}-${digits.slice(4, 6)}` : ''; }; const months = (history?.rows ?? []).filter(row => monthOf(row) && monthOf(row) < history!.retrievedAt.slice(0, 7)).sort((a, b) => monthOf(b).localeCompare(monthOf(a)));
+      const rivals = [...new Set((gap?.rows ?? []).flatMap(row => Object.keys(row).filter(key => key.startsWith('position:'))))];
+      const widerTables = [
+        months.length ? { title: 'Estimates by month', nameLabel: 'Month', metrics: totalsColumns, rows: months.map(row => ({ name: monthName(monthOf(row)), url: '', values: totalsOf(row) })) } : null,
+        countries ? { title: 'Estimates by country', nameLabel: 'Country', note: listNote(countries.coverage, countries.rows.length), metrics: totalsColumns, rows: countries.rows.map(row => ({ name: semrushCountry(String(row.database ?? '')), url: '', values: totalsOf(row) })) } : null,
+        gap && mode === 'search' ? { title: 'Keywords only competitors rank for', note: listNote(gap.coverage, gap.rows.length), metrics: [...rivals.map((key, index) => semrushMetric(`gap-${index}`, `Position of ${key.slice('position:'.length)}`, '#7953bd', true)), semrushMetric('gap-volume', 'Search Volume', '#17796a')], rows: gap.rows.map(row => ({ name: String(row.keyword ?? ''), url: '', values: [...rivals.map(key => figure(row, key) || Number.NaN), figure(row, 'search_volume')] })) } : null,
+      ].filter(item => item !== null);
       // Only columns the snapshot contains: a missing value is not zero.
       const keywordColumns = ([
         [['position'], semrushMetric('keyword-position', 'Position', '#7953bd', true)],
@@ -373,7 +386,8 @@ export function useSemrushReport(filters: Filters, enabled: boolean, mode: 'keyw
         coverageDataset?.rows.length && trafficTableMetrics ? { title: 'Top organic landing pages', note: listNote(coverageDataset.coverage, coverageDataset.rows.length, coverageDataset.reportingPeriod), metrics: trafficTableMetrics, rows: coverageDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown page'), url: String(row.url ?? ''), values: [figure(row, 'keywords_count', 'number_of_keywords'), figure(row, 'traffic', 'organic_traffic'), figure(row, 'traffic_share')] })) } : null,
         subdomainDataset?.rows.length && subdomainMetrics ? { title: 'Top organic subdomains', note: listNote(subdomainDataset.coverage, subdomainDataset.rows.length, subdomainDataset.reportingPeriod), metrics: subdomainMetrics, rows: subdomainDataset.rows.map(row => ({ name: String(row.url ?? 'Unknown subdomain'), url: String(row.url ?? ''), values: [figure(row, 'keywords_count', 'number_of_keywords'), figure(row, 'traffic', 'organic_traffic'), figure(row, 'traffic_share')] })) } : null,
         competitorDataset?.rows.length && competitorMetrics ? { title: 'Organic competitors', note: listNote(competitorDataset.coverage, competitorDataset.rows.length, competitorDataset.reportingPeriod), metrics: competitorMetrics, rows: competitorDataset.rows.map(row => ({ name: String(row.domain ?? 'Unknown domain'), url: String(row.domain ?? ''), values: [figure(row, 'common_keywords'), figure(row, 'organic_keywords'), figure(row, 'organic_traffic')] })) } : null,
-      ].filter(Boolean) as Array<{ title: string; note?: string; rows: { name: string; url: string; values: number[] }[]; metrics: typeof metrics }> : undefined;
+        ...widerTables,
+      ].filter(Boolean) as Array<{ title: string; nameLabel?: string; note?: string; rows: { name: string; url: string; values: number[] }[]; metrics: typeof metrics }> : changeTables.length ? changeTables : undefined;
       const newestRow = source.at(-1)!.data?.[0]; const ranked = Number(newestRow?.distribution_total); const estimated = semrushValue(newestRow, 'organic_keywords'); const visits = semrushValue(newestRow, 'organic_traffic');
       const estimates = [Number.isFinite(visits) && `${whole(visits)} organic visits`, Number.isFinite(estimated) && `${whole(estimated)} ranking keywords`].filter(Boolean).join(' and ');
       setReport({

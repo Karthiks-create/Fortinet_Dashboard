@@ -12,10 +12,12 @@ export type AhrefsLedger = UnitLedger;
 export class AhrefsBudgetError extends UnitBudgetError {
   constructor(reason: string, message = 'No further paid Ahrefs requests can be made at the moment.') { super(reason, message); this.name = 'AhrefsBudgetError'; }
 }
-export const monthlyCeiling = () => unitLimit('AHREFS_MONTHLY_UNIT_LIMIT', 25_000);
+export const monthlyCeiling = () => unitLimit('AHREFS_MONTHLY_UNIT_LIMIT', 10_000);
+/** The largest planned request: 100 keywords or pages at 24 units each. */
+export const requestCeiling = () => unitLimit('AHREFS_MAX_UNITS_PER_REQUEST', 2_400);
 export const interactionCeiling = () => unitLimit('AHREFS_MAX_UNITS_PER_INTERACTION', 300);
 export const ledgerKey = () => sharedKey('ahrefs', 'ledger');
-const ledger = createUnitLedger({ provider: 'Ahrefs', key: ledgerKey, initCommand: 'npm run ahrefs -- ledger init', limits: () => ({ monthly: monthlyCeiling(), perInteraction: interactionCeiling() }), error: AhrefsBudgetError });
+const ledger = createUnitLedger({ provider: 'Ahrefs', key: ledgerKey, initCommand: 'npm run ahrefs -- ledger init', limits: () => ({ monthly: monthlyCeiling(), perRequest: requestCeiling(), perInteraction: interactionCeiling() }), error: AhrefsBudgetError });
 
 export const { parse: parseLedger, read: readAhrefsLedger, settle: settleUnits, init: initLedger, resume: resumeAhrefsLedger } = ledger;
 export async function reserveUnits(input: ReserveInput) {

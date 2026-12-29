@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-const snapshot = (id: string) => ({ client: 'fortinet', domain: 'fortinet.com', database: 'us', snapshotType: id === 'current' ? 'current' : 'historical', reportingPeriod: id === 'current' ? null : id, period: id === 'current' ? null : id, retrievedAt: '2026-12-12T00:00:00.000Z', reportType: 'x', sourceReport: 'x', coverage: 'partial', rowCount: 3, apiUnits: 0,
+const snapshot = (id: string) => ({ client: 'fortinet', domain: 'fortinet.com', database: 'us', snapshotType: id === 'current' ? 'current' : 'historical', reportingPeriod: id === 'current' ? null : id, period: id === 'current' ? null : id, retrievedAt: new Date(Date.now() - 86_400_000).toISOString(), reportType: 'x', sourceReport: 'x', coverage: 'limited', rowCount: 3, apiUnits: 0,
   data: [{ organic_keywords: '1000', organic_traffic: '500', rank: '9' }, { keyword: 'zeta firewall', position: '1', search_volume: '10', traffic: '1', url: 'https://x.test/a' }, { keyword: 'alpha firewall', position: '2', search_volume: '90', traffic: '4', url: 'https://x.test/b' }] })
 
 async function main() {
