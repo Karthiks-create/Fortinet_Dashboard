@@ -14,11 +14,12 @@ import { listedPages, categoryMatcher, describeFilters, keepsEveryRow, explainCa
 import { categoryRule, findCategory, joinNames, matchedOn, resolveCategory, subjectNoun, type MatchOn } from './categories';
 import { describeLowCtrCriteria, isHighImpressionLowCtr, lowCtrCriteria, type LowCtrCriteria } from './low-ctr';
 import { loadSemrushAiContext } from './semrush-ai-context';
-import { availableSnapshotPeriods } from './semrush-snapshots';
-import { PROVIDER_TOOLS, providerSchemas, runProviderTool, semrushList, type ProviderDeckData, type ProviderToolContext, type ProviderToolName, type SemrushList } from './provider-ai-tools';
-import { providerCallInput } from './provider-intent';
+import { availableSnapshotPeriods, semrushStock, type SemrushSnapshot } from './semrush-snapshots';
+import { dayText, semrushDates, semrushDay } from './semrush-dates';
+import { PROVIDER_TOOLS, providerSchemas, runProviderTool, SEMRUSH_LIST_NAME, semrushDatasetOf, semrushList, type ProviderDeckData, type ProviderToolContext, type ProviderToolName, type SemrushList } from './provider-ai-tools';
+import { providerCallInput, type SemrushReport } from './provider-intent';
 import { DataSourceError, ToolInputError } from './tool-errors';
-import { dayCount, defaultComparison, describePeriod, formatRange, resolveComparison, wholeMonths, type ComparisonKind, type ComparisonPolicy, type Range, type ResolvedComparison } from './reporting-periods';
+import { businessPeriod, dayCount, defaultComparison, describePeriod, formatRange, resolveComparison, wholeMonths, type ComparisonKind, type ComparisonPolicy, type Range, type ResolvedComparison } from './reporting-periods';
 
 /**
  * Read-only GSC tools for Claude. Each tool retrieves only the GSC data its
@@ -75,7 +76,7 @@ const schemas = {
   gsc_keyword_rankings: z.strictObject({ ...base, ...rowFilters, ...scope, sort_by: z._default(z.enum([...SORTS, 'position_change', 'click_change']), 'clicks'), sort_direction: direction, include_distribution: z._default(z.boolean(), false), limit }),
   gsc_page_performance: z.strictObject({ ...base, ...rowFilters, ...scope, sort_by: z._default(z.enum([...SORTS, 'click_change']), 'clicks'), sort_direction: direction, limit }),
   gsc_breakdown: z.strictObject({ ...base, ...scope, dimension: z.enum(['device', 'country', 'searchAppearance']), limit }),
-  semrush_snapshot: z.strictObject({ report: z._default(z.enum(['overview', 'keywords', 'competitors', 'pages', 'subdomains']), 'overview'), limit: z._default(whole(1, 50), 20), snapshot: z._default(z.enum(['period', 'latest']), 'period') }),
+  semrush_snapshot: z.strictObject({ report: z._default(z.enum(['overview', 'keywords', 'competitors', 'pages', 'subdomains', 'countries', 'new', 'lost', 'improved', 'declined']), 'overview'), limit: z._default(whole(1, 100), 20), compare: z.optional(z.string().check(z.regex(/^\d{4}-\d{2}$/))), query_contains: z.optional(z.array(z.string())), topics: z.optional(z.array(z.string())), position_min: z.optional(z.number()), position_max: z.optional(z.number()), sort_by: z.optional(z.enum(['position'])), snapshot: z._default(z.enum(['period', 'latest']), 'period') }),
 } as const;
 
 // The shared parameters are explained once (TOOL_GUIDE) rather than in every schema: definitions count as input tokens.
@@ -138,7 +139,7 @@ export type TopicComparisonDeckData = { kind: 'topic_comparison'; on: MatchOn; b
 export type KeywordPageDeckData = { kind: 'keyword_pages'; observed: number; matching: number; top: (ResultRow & { page: string })[]; sortBy: string; direction: 'asc' | 'desc'; resultDatasetId: string; fullDatasetId: string };
 /** What a filtered result covers: a business label and the matching rules in plain words. */
 export type OutcomeScope = { label: string; matchOn: MatchOn | null; names: string[]; rules: string[]; note: string };
-export type SemrushDeckData = { kind: 'semrush_snapshot'; period: string | null; snapshotType: string; retrievedAt: string; coverage: string; notes: string[]; aggregate: { label: string; value: number | null; cite: string }[]; keywords: { keyword: string; position: number | null; searchVolume: number | null; traffic: number | null; url: string }[] };
+export type SemrushDeckData = { kind: 'semrush_snapshot'; period: string | null; snapshotType: string; retrievedAt: string; coverage: string; notes: string[]; /** The day Semrush states for its figures. */ reportedAt?: string; /** Month whose figures are given as `previous`. */ comparedWith?: string; aggregate: { label: string; value: number | null; previous?: number | null; cite: string }[]; keywords: { keyword: string; position: number | null; searchVolume: number | null; traffic: number | null; url: string }[] };
 export type ToolOutcome = {
   tool: ToolName; input: Record<string, unknown>; range: Range; comparison: ResolvedComparison | null; comparisonNote: string | null;
   summary: Record<string, unknown>; datasets: StoredDataset[]; deckData: SearchPerformanceDeckData | PageDeckData | BreakdownDeckData | KeywordDeckData | TopicComparisonDeckData | KeywordPageDeckData | SemrushDeckData | ProviderDeckData | null;
@@ -839,7 +840,7 @@ export class GscToolSession {
   }
 
   /** Stored Semrush snapshot (zero API units): third-party estimates, never combined with GSC values. */
-  private async semrushSnapshot(input: { report: 'overview' | 'keywords' | SemrushList; limit: number; snapshot: 'period' | 'latest' }): Promise<ToolResult> {
+  private async semrushSnapshot(input: { report: SemrushReport; limit: number; snapshot: 'period' | 'latest'; compare?: string; query_contains?: string[]; topics?: string[]; position_min?: number; position_max?: number; sort_by?: 'position' }): Promise<ToolResult> {
     const source = 'semrush_snapshot' as const;
     // Only the snapshot of the requested month (or the latest one when asked for); another period is never substituted.
     const gap = await semrushPeriodGap(this.defaultRange, input.snapshot);
@@ -848,21 +849,29 @@ export class GscToolSession {
     if (!context) throw new ToolInputError('No Semrush data is available for this client.');
     const snapshot = context.snapshot;
     const evidencePeriod: Range = snapshot.reportingPeriod ? { start: `${snapshot.reportingPeriod}-01`, end: new Date(Date.UTC(Number(snapshot.reportingPeriod.slice(0, 4)), Number(snapshot.reportingPeriod.slice(5, 7)), 0)).toISOString().slice(0, 10) } : { start: snapshot.retrievedAt.slice(0, 10), end: snapshot.retrievedAt.slice(0, 10) };
+    // Keywords the question is limited to, read from the available rows.
+    const about = input.topics?.length ? categoryMatcher('queries', { topics: input.topics, matchOn: 'queries' } as IntentFilters, this.clientId) : null; const literal = (input.query_contains ?? []).map(item => item.toLowerCase());
+    const keep = about || literal.length ? (keyword: string) => (!about || about(keyword)) && (!literal.length || literal.some(item => keyword.toLowerCase().includes(item))) : undefined;
     if (input.report !== 'overview' && input.report !== 'keywords') {
       const ctx = { owner: this.owner, scopeId: (base: string) => this.scopeId(base), register: (cite, metric, value, unit, period, entity, comparison, complete) => this.register(cite, metric, value, unit, period, entity, source, comparison, complete) } as ProviderToolContext;
-      const { scope: _scope, ...listed } = semrushList(ctx, input.report, input.limit, { datasets: context.datasets, retrievedAt: snapshot.retrievedAt, range: evidencePeriod, label: snapshot.reportingPeriod ? monthLabel(snapshot.reportingPeriod) : `latest data (${formatRange({ start: snapshot.retrievedAt.slice(0, 10), end: snapshot.retrievedAt.slice(0, 10) })})` });
+      const { scope: _scope, ...listed } = semrushList(ctx, input.report, input.limit, { datasets: context.datasets, retrievedAt: snapshot.retrievedAt, range: evidencePeriod, latest: !snapshot.reportingPeriod, keep, label: snapshot.reportingPeriod ? monthLabel(snapshot.reportingPeriod) : `latest data (${formatRange({ start: snapshot.retrievedAt.slice(0, 10), end: snapshot.retrievedAt.slice(0, 10) })})` });
       return { tool: source, ...listed };
     }
     const number = (value: unknown) => { const parsed = typeof value === 'number' ? value : Number(String(value ?? '').replace(/,/g, '')); return Number.isFinite(parsed) ? parsed : null; };
     const entity: Entity = { dimension: 'semrush', value: 'domain', label: `Semrush estimate for ${loadClientConfig(this.clientId).domain || 'the domain'}` };
-    const aggregate = [
-      { label: 'Organic keywords (Semrush estimate)', key: 'semrush_organic_keywords', value: number(context.aggregate.organic_keywords) },
-      { label: 'Estimated organic traffic (Semrush)', key: 'semrush_estimated_traffic', value: number(context.aggregate.organic_traffic) },
-      { label: 'Estimated traffic cost, USD (Semrush)', key: 'semrush_traffic_cost', value: number(context.aggregate.organic_cost ?? context.aggregate.organic_traffic_cost) },
-      { label: 'Semrush rank', key: 'semrush_rank', value: number(context.aggregate.rank) },
+    const earlier = input.compare ? (await loadSemrushAiContext('historical', input.compare))?.aggregate : undefined; const old = (...keys: string[]) => (earlier ? { previous: number(keys.map(key => earlier[key]).find(item => item !== undefined)) } : {});
+    const aggregate: { label: string; key: string; value: number | null; previous?: number | null }[] = [
+      { label: 'Organic keywords (Semrush estimate)', key: 'semrush_organic_keywords', value: number(context.aggregate.organic_keywords), ...old('organic_keywords') },
+      { label: 'Estimated organic traffic (Semrush)', key: 'semrush_estimated_traffic', value: number(context.aggregate.organic_traffic), ...old('organic_traffic') },
+      { label: 'Estimated traffic cost, USD (Semrush)', key: 'semrush_traffic_cost', value: number(context.aggregate.organic_cost ?? context.aggregate.organic_traffic_cost), ...old('organic_cost', 'organic_traffic_cost') },
+      { label: 'Semrush rank', key: 'semrush_rank', value: number(context.aggregate.rank), ...old('rank') },
     ].filter(item => item.value !== null);
     for (const item of aggregate) this.register(`${item.key}:snapshot`, item.key, item.value, 'count', evidencePeriod, entity, source);
-    const keywords = context.keywords.slice(0, input.limit).map(row => ({ keyword: String(row.keyword), position: number(row.position), searchVolume: number(row.search_volume), traffic: number(row.traffic), url: String(row.url ?? '') }));
+    const place = (row: Record<string, unknown>) => number(row.position); const fits = context.keywords.filter(row => (!keep || keep(String(row.keyword))) && (input.position_min === undefined || (place(row) ?? 0) >= input.position_min) && (input.position_max === undefined || (place(row) ?? Infinity) <= input.position_max));
+    if (input.report === 'keywords' && context.keywords.length && !fits.length) throw new ToolInputError(`None of the ${context.keywords.length} available Semrush keywords match this request.`);
+    if (input.sort_by === 'position') fits.sort((a, b) => (place(a) ?? Infinity) - (place(b) ?? Infinity));
+    const latest = !snapshot.reportingPeriod; const checked = (row: Record<string, unknown>) => { const day = semrushDay(row); return latest && Number.isFinite(day) ? dayText(day) : null; };
+    const listed = (row: Record<string, unknown>) => ({ keyword: String(row.keyword), position: number(row.position), searchVolume: number(row.search_volume), traffic: number(row.traffic), url: String(row.url ?? ''), checked: checked(row) }); const every = fits.map(listed); const keywords = every.slice(0, input.limit); const reported = semrushDay(context.aggregate);
     keywords.forEach((row, index) => {
       const keywordEntity: Entity = { dimension: 'semrush_keyword', value: row.keyword, label: `Semrush keyword "${row.keyword}"` };
       if (row.position !== null) this.register(`semrush_position:k${index + 1}`, 'semrush_position', row.position, 'count', evidencePeriod, keywordEntity, source);
@@ -877,10 +886,11 @@ export class GscToolSession {
       ...(input.report === 'overview' ? { ranking_distribution: { note: 'Semrush position bands; they cover part of the keywords, so do not comment on their total.', bands } } : {}),
       keyword_sample: { note: `${keywords.length} available keywords, not all keywords of the website. Do not describe them as the top keywords.`, columns: ['cite', 'keyword', 'position', 'search_volume', 'estimated_traffic'], rows: keywords.map((row, index) => [`k${index + 1}`, row.keyword, row.position, row.searchVolume, row.traffic]) },
     };
-    const dataset = saveDataset({ owner: this.owner, kind: 'semrush_keywords', role: input.report === 'keywords' ? 'result' : 'supporting', title: 'Semrush keywords (estimates)', range: evidencePeriod, columns: [{ key: 'keyword', label: 'Keyword', type: 'text', width: 'wide' }, { key: 'position', label: 'Semrush position', type: 'number' }, { key: 'search_volume', label: 'Search volume', type: 'integer' }, { key: 'traffic', label: 'Est. traffic', type: 'number' }, { key: 'url', label: 'Ranking URL', type: 'text', exportOnly: true }], rows: keywords.map(row => ({ keyword: row.keyword, position: row.position, search_volume: row.searchVolume, traffic: row.traffic, url: row.url })), coverage: { rows: keywords.length, gscRequests: 0, truncated: true, note: `Showing ${keywords.length} available keywords${snapshot.reportingPeriod ? ` for ${monthLabel(snapshot.reportingPeriod)}` : ''}. Semrush estimates.` } });
+    const store = (rows: typeof every, role: 'result' | 'supporting' | 'full', title: string) => saveDataset({ owner: this.owner, kind: 'semrush_keywords', role, title, range: evidencePeriod, columns: [{ key: 'keyword', label: 'Keyword', type: 'text', width: 'wide' }, { key: 'position', label: 'Semrush position', type: 'number' }, { key: 'search_volume', label: 'Search volume', type: 'integer' }, { key: 'traffic', label: 'Est. traffic', type: 'number' }, ...(rows.some(row => row.checked) ? [{ key: 'checked', label: 'Last checked', type: 'text' as const }] : []), { key: 'url', label: 'Ranking URL', type: 'text', exportOnly: true }], rows: rows.map(row => ({ keyword: row.keyword, position: row.position, search_volume: row.searchVolume, traffic: row.traffic, ...(rows.some(item => item.checked) ? { checked: row.checked } : {}), url: row.url })), coverage: { rows: rows.length, gscRequests: 0, truncated: true, note: `Showing ${rows.length < every.length ? `${rows.length} of ${every.length}` : rows.length} available keywords${snapshot.reportingPeriod ? ` for ${monthLabel(snapshot.reportingPeriod)}` : ''}. Semrush estimates.${latest ? ` ${semrushDates(fits, snapshot.retrievedAt, true)}` : ''}` } });
+    const dataset = store(keywords, input.report === 'keywords' ? 'result' : 'supporting', 'Semrush keywords (estimates)'); const complete = input.report === 'keywords' && every.length > keywords.length ? [store(every, 'full', 'All available Semrush keywords (estimates)')] : [];
     return {
-      tool: source, range: evidencePeriod, comparison: null, summary, datasets: [dataset],
-      deckData: { kind: 'semrush_snapshot', period: snapshot.reportingPeriod, snapshotType: snapshot.snapshotType, retrievedAt: snapshot.retrievedAt, coverage: snapshot.coverage, notes: snapshot.notes ?? [], aggregate: aggregate.map(item => ({ label: item.label, value: item.value, cite: `${item.key}:snapshot` })), keywords },
+      tool: source, range: evidencePeriod, comparison: null, summary, datasets: [dataset, ...complete],
+      deckData: { kind: 'semrush_snapshot', ...(Number.isFinite(reported) ? { reportedAt: new Date(reported).toISOString() } : {}), ...(earlier ? { comparedWith: monthLabel(input.compare!) } : {}), period: snapshot.reportingPeriod, snapshotType: snapshot.snapshotType, retrievedAt: snapshot.retrievedAt, coverage: snapshot.coverage, notes: snapshot.notes ?? [], aggregate: aggregate.map(item => ({ label: item.label, value: item.value, ...(earlier ? { previous: item.previous ?? null } : {}), cite: `${item.key}:snapshot` })), keywords },
       recordsSentToClaude: keywords.length + aggregate.length, truncated: snapshot.coverage !== 'complete',
     };
   }
@@ -930,6 +940,32 @@ export class GscToolSession {
 }
 
 const monthLabel = (value: string) => { const [year, month] = value.split('-').map(Number); return new Date(Date.UTC(year, month - 1, 1)).toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }); };
+
+/** The Semrush reports a question needs. */
+export const semrushReportsOf = (intent: QueryIntent): SemrushReport[] => [intent.providers?.semrush ?? (intent.entity === 'keywords' && !intent.sources.selected.includes('gsc') ? 'keywords' : 'overview'), ...(intent.providers?.semrushAlso ? [intent.providers.semrushAlso] : [])];
+
+export type SemrushChoice = { snapshot: 'period' | 'latest'; range?: Range; label?: string; note?: string } | { gap: string; /** Only the latest data has this list. */ latest: boolean };
+/**
+ * Which stored Semrush data answers a question. A month named in the question is never replaced by another one;
+ * without a named period the latest data counts, or the month under discussion. `latestFirst`: nothing at all
+ * points to a period.
+ */
+export async function chooseSemrush(range: Range, reports: readonly SemrushReport[], options: { snapshot: 'period' | 'latest'; named: boolean; latestFirst: boolean }): Promise<SemrushChoice> {
+  const { months, current } = await semrushStock(); const has = (item: SemrushSnapshot | null | undefined) => Boolean(item) && reports.every(report => (report === 'overview' ? item!.data.length > 0 : report === 'keywords' ? item!.data.some(row => typeof row.keyword === 'string') : (item!.datasets ?? []).some(dataset => dataset.report === semrushDatasetOf(report) && dataset.rows.length > 0)));
+  const lists = reports.filter((report): report is SemrushList => report !== 'overview' && report !== 'keywords'); const what = lists.length ? `Semrush ${lists.map(report => SEMRUSH_LIST_NAME[report]).join(' and ')}` : 'Semrush estimates'; const verb = lists.length === 1 && /data$/.test(what) ? 'is' : 'are';
+  const latest = has(current); if (options.snapshot === 'latest' || (options.latestFirst && latest)) return latest ? { snapshot: 'latest' } : { gap: `${what} ${verb} not part of the available data.`, latest: false };
+  const single = range.start.slice(0, 7) === range.end.slice(0, 7); const month = range.end.slice(0, 7); const own = single ? months.find(item => item.reportingPeriod === month) : undefined; if (has(own)) return { snapshot: 'period' };
+  const period = single ? monthLabel(month) : formatRange(range);
+  // The month is not over: the latest data was retrieved during it.
+  if (latest && single && current!.retrievedAt.slice(0, 7) === month) return { snapshot: 'latest', note: `${what} for the whole of ${period} ${verb} not available yet, so ${verb === 'is' ? 'this is' : 'these are'} the latest, retrieved on ${dayText(Date.parse(current!.retrievedAt))}.` };
+  if (!options.named) {
+    if (latest) return { snapshot: 'latest', note: `${what} ${verb} not available for ${businessPeriod(range)}, so ${verb === 'is' ? 'this is the latest data' : 'these are the latest estimates'}.` };
+    const other = months.filter(has); const kept = other.filter(item => item.reportingPeriod! >= range.start.slice(0, 7) && item.reportingPeriod! <= month).at(-1) ?? other.at(-1);
+    if (kept) { const [year, number] = kept.reportingPeriod!.split('-').map(Number); const label = monthLabel(kept.reportingPeriod!); return { snapshot: 'period', range: { start: `${kept.reportingPeriod}-01`, end: iso(new Date(Date.UTC(year, number, 0))) }, label, note: `${what} ${verb} not available for ${businessPeriod(range)}, so ${verb === 'is' ? 'this is' : 'these are'} for ${label}, the latest month available.` }; }
+  }
+  const stored = months.filter(has).map(item => monthLabel(item.reportingPeriod!)); const available = [...stored, ...(latest ? ['the latest data'] : [])];
+  return { gap: `${lists.length ? `${what} ${verb} not available for ${period}.` : single ? `No Semrush estimates are available for ${period}.` : `Semrush estimates cover single months, so none are available for ${period}.`}${available.length ? ` Available: ${available.join(', ')}.` : ''}`, latest };
+}
 
 /**
  * Why stored Semrush data cannot answer for this period, or null when it can. A monthly
@@ -1192,7 +1228,10 @@ export function primaryToolCalls(intent: QueryIntent): { name: ToolName; input: 
     if (intent.withPages) calls.push({ name: 'gsc_page_performance', input: { ...base, ...comparison, sort_by: 'clicks', limit: 10 } });
     if (intent.answerKind === 'report' && intent.entity !== 'overview' && intent.entity !== 'trend') calls.push({ name: 'gsc_search_performance', input: { ...base } });
   }
-  if (intent.sources.selected.includes('semrush')) calls.push({ name: 'semrush_snapshot', input: { report: intent.providers?.semrush ?? (intent.entity === 'keywords' && !intent.sources.selected.includes('gsc') ? 'keywords' : 'overview'), limit: 20 } });
+  if (intent.sources.selected.includes('semrush')) for (const report of semrushReportsOf(intent)) {
+    const { filters } = intent; const ofKeywords = !['overview', 'competitors', 'pages', 'subdomains', 'countries'].includes(report);
+    calls.push({ name: 'semrush_snapshot', input: { report, limit: Math.min(intent.limit ?? 20, 100), ...(report === 'overview' && intent.sources.semrushCompare ? { compare: intent.sources.semrushCompare } : {}), ...(ofKeywords && filters.queryContains.length ? { query_contains: filters.queryContains } : {}), ...(ofKeywords && filters.topics?.length ? { topics: filters.topics } : {}), ...(report === 'keywords' && filters.positionMin !== null ? { position_min: filters.positionMin } : {}), ...(report === 'keywords' && filters.positionMax !== null ? { position_max: filters.positionMax } : {}), ...(report === 'keywords' && intent.sort.explicit && intent.sort.metric === 'position' ? { sort_by: 'position' } : {}) } });
+  }
   for (const call of intent.providers?.calls ?? []) calls.push({ name: call.name, input: { ...call.input, ...comparison } });
   // The same constraints as Claude's own calls: brand, filters, sort direction, count and period from the question.
   return calls.map(call => ({ name: call.name, input: constrainToolInput(call.name, call.input, intent).input }));

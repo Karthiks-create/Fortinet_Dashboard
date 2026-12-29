@@ -45,6 +45,16 @@ Ask AI retrieves from Google Search Console for each question; dashboard selecti
 
 "SASE keywords" matches the search, "SASE performance" the pages, and "keywords for Cyberglossary pages" every search that led to those pages. The rule used is shown with each answer. Check a new path against real page addresses in Search Console before adding it. A topic that is not configured is matched by its wording and labelled as such; an unknown category gets no figures. Matching is by words and addresses, so it is not a complete semantic classification.
 
+## Ask AI: sources
+
+Ask AI answers from Google Search Console, Google Analytics 4, and the stored Ahrefs and Semrush data. A source named in the question is used as named; another one never takes its place. Ask AI never requests paid data.
+
+- Semrush questions are answered completely in code. Semrush figures are never sent to Claude; in answers from several sources, code adds them after Claude has written about the others.
+- Without a period, Semrush answers use the latest retrieved data. A named month that is not stored is reported as missing.
+- Misspelled reporting words ("organix traffic") are corrected in code (`lib/question-spelling.ts`) and the correction is shown. Topics, products, quoted text and addresses are left as written.
+
+`npm run test:ask-sources` checks this offline.
+
 Questions the code can read completely are retrieved without a paid request. Otherwise Claude chooses the read-only tools and filters, and code does all calculations. `npm run test:category-agent` checks both offline.
 
 ## Production

@@ -5,7 +5,8 @@ import { businessPeriod, wholeMonths } from './reporting-periods';
 import { semrushRefreshStatus } from './semrush-live-service';
 
 /** "Refresh the Ahrefs backlinks", "get new Semrush data": asks for data that has to be bought. */
-const REFRESH = /\b(?:refresh|update|renew|buy)\b[^.?!]*\b(semrush|ahrefs)\b|\b(?:new|fresh|live)\s+(semrush|ahrefs)\b|\b(semrush|ahrefs)\b[^.?!]*\b(?:refresh|renew|live retrieval)\b/;
+/** "New Semrush keywords" are a list of the stored data, not new data. */
+const REFRESH = /\b(?:refresh|update|renew|buy)\b[^.?!]*\b(semrush|ahrefs)\b|\b(?:new|fresh|live)\s+(semrush|ahrefs)\b(?!\s+(?:\w+\s+)?(?:keywords?|pages?|backlinks?|links?|referring|domains?))|\b(semrush|ahrefs)\b[^.?!]*\b(?:refresh|renew|live retrieval)\b/;
 export function asksForPaidData(prompt: string, intent: QueryIntent): PaidRequest['provider'] | null {
   const match = prompt.toLowerCase().match(REFRESH); const provider = (match?.[1] ?? match?.[2] ?? match?.[3]) as PaidRequest['provider'] | undefined; if (!provider) return null;
   // Positions of tracked keywords are free, so they are simply retrieved.
@@ -13,8 +14,8 @@ export function asksForPaidData(prompt: string, intent: QueryIntent): PaidReques
   return provider;
 }
 
-const SEMRUSH_REPORT: Record<string, string> = { overview: 'domain_rank', keywords: 'resource_organic', competitors: 'domain_organic_organic', pages: 'resource_organic_unique', subdomains: 'domain_organic_subdomains' };
-const AHREFS_DATA: Record<string, string> = { referring_domains: 'refdomains', new_and_lost: 'all-backlinks', broken: 'broken-backlinks', anchors: 'anchors', pages: 'top-pages', discovered_keywords: 'organic-keywords', competitors: 'organic-competitors', countries: 'metrics-by-country', ai_platforms: 'ai-responses-count' };
+const SEMRUSH_REPORT: Record<string, string> = { overview: 'domain_rank', keywords: 'resource_organic', competitors: 'domain_organic_organic', pages: 'resource_organic_unique', subdomains: 'domain_organic_subdomains', countries: 'domain_ranks', new: 'resource_organic_new', lost: 'resource_organic_lost', improved: 'resource_organic_rise', declined: 'resource_organic_fall' };
+const AHREFS_DATA: Record<string, string> = { referring_domains: 'refdomains', new_and_lost: 'all-backlinks', broken: 'broken-backlinks', anchors: 'anchors', pages: 'top-pages', discovered_keywords: 'organic-keywords', competitors: 'organic-competitors', countries: 'metrics-by-country', ai_platforms: 'ai-responses-count', detected_pages: 'crawled-pages' };
 /**
  * What new data would cost, for information. A question never requests paid data, and its answer has no button
  * for it: only an administrator can, in the refresh section of a report.

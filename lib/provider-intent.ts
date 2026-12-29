@@ -13,14 +13,17 @@ export type ProviderPlan = {
   calls: ProviderCall[];
   /** Search Console rows are part of one of the calls (pages compared across sources). */
   gscIncluded?: boolean;
-  semrush?: 'overview' | 'keywords' | SemrushList;
-  /** The GA4 figure the question names, stated before sessions. */
-  lead?: string;
+  semrush?: SemrushReport;
+  /** A second Semrush list the question names ("new and lost keywords"). */
+  semrushAlso?: SemrushList;
+  /** The GA4 figures the question names, stated before sessions. */
+  lead?: string[];
   /** Limits of the data, told to the user. */
   notes: string[];
   description: string;
 };
 
+export type SemrushReport = 'overview' | 'keywords' | SemrushList;
 export type SourceState = 'connected' | 'stored_snapshots' | 'not_connected';
 /** GA4 and Ahrefs count as connected for Ask AI only when their reports and their use by the AI are both switched on. */
 export function sourceState(client: ClientConfig, id: SourceId): SourceState {
@@ -48,6 +51,8 @@ const SIGNAL = {
   aiAnswers: /\bai (?:answers?|search engines?|engines?|url visibility|visibility|citations?|mentions?)\b|\bvisib\w+ in (?:ai|chat ?gpt|perplexity|gemini|copilot)\b|\b(?:cited|citations?)\b/,
   aiTraffic: new RegExp(`\\bai[ -](?:assistants?|platforms?|referrals?|referral traffic|traffic|sessions|visits|channels?|sources?|tools?)\\b|\\b${AI_NAMES}\\b[^.?!]*\\b${VISIT_WORDS}\\b|\\b${VISIT_WORDS}\\b[^.?!]*\\b${AI_NAMES}\\b`),
   shareOfVoice: /\bshare of voice\b/,
+  /** Pages Ahrefs found for the first time. */
+  newPages: /\b(?:new|newly|recently)(?: (?:detected|found|discovered|crawled|published|added|indexed|created))? (?:(?:web|website|site) )?(?:pages?|content|urls?)\b|\bpages? (?:newly|recently|that were) (?:detected|found|discovered|published|added)\b/,
   tracked: /\b(?:tracked|rank tracker|keyword tracking)\b/,
   events: /\b(?:events?|key events?|conversions?|file downloads?|(?:pdf|document|datasheet|data sheet|brochure) downloads?|downloads? (?:count|per|by|from|of (?:files|documents))|chats? started|chats)\b/,
   direct: /\bdirect (?:(?:web ?site|site|web) )?(?:traffic|sessions?|visits?|visitors?|users|channel)\b/,
@@ -55,7 +60,7 @@ const SIGNAL = {
   sources: /\bsource ?\/ ?medium\b|\b(?:traffic|referral|session) sources?\b|\breferr(?:al traffic|ers?)\b|\b(?:which|what|top) sources?\b(?=[^.?!]*\b(?:traffic|visit\w*|sessions?|users)\b)/,
   organicTraffic: /\borganic (?:(?:search|web ?site|site|web) )?(?:traffic|sessions?|visits?|visitors?|users)\b/,
   siteTraffic: /\b(?:website|site|web|total|overall) (?:traffic|visits?|visitors?)\b/,
-  marketing: /\b(?:overall|whole|all|total|combined)\b.*\b(?:marketing|digital|channel)s?\b.*\bperformance\b|\bmarketing performance\b|\ball (?:available )?sources\b/,
+  marketing: /\b(?:overall|whole|all|total|combined)\b.*\b(?:marketing|digital|channel)s?\b.*\bperformance\b|\bmarketing performance\b|\b(?:all|every) (?:(?:of|the|our|available|connected|four|4|data) )*sources?\b/,
   searchOnly: /\b(?:search|seo|google) (?:performance|visibility|traffic|results?)\b/,
   /** Performance in Google Search itself. Website analytics and link data cannot answer it. */
   searchSide: /\b(?:search|seo|serps?|google)(?: engine)? (?:performance|visibility|results?|presence)\b|\b(?:in|on) (?:google|search|the serps?)\b(?! (?:analytics|ads|console|ai|aio))|^(?:(?:and|now|then|ok|okay|what about|how about|show|show me|the) )+(?:(?:google|organic) )?(?:search|seo|google)[ .?!]*$/,
@@ -72,7 +77,7 @@ const LOW_CTR = /\b(?:low|lower|poor|weak|bad)[- ](?:ctrs?|click[- ]through(?: r
 export const asksForChange = (text: string) => DOWN.test(text) || UP.test(text) || /\b(?:chang\w*|growth|evol\w*|trend\w*)\b/.test(text);
 
 /** Words that only say which of these reports is meant, taken out before code looks for words it does not know. */
-const PROVIDER_WORDS = /\b(?:ahrefs|discovered|rank tracker|tracked|tracking|chat ?gpt|openai|perplexity|gemini|copilot|claude|ai|aios?|overviews?|assistants?|platforms?|referrals?|referring|referrers?|domains?|subdomains?|anchors?|broken|links?|cited|citations?|citation|answers?|answer|engines?|mentions?|visible|source ?\/ ?medium|medium|direct|events?|file|files|downloads?|chats?|started|engaged|engagement|visits?|views?|view|voice|counts?|rating|placements?|high[- ]impression|low[- ]ctr|declining|side)\b/g;
+const PROVIDER_WORDS = /\b(?:ahrefs|discovered|newly|recently|detected|crawled|texts|rank tracker|tracked|tracking|chat ?gpt|openai|perplexity|gemini|copilot|claude|ai|aios?|overviews?|assistants?|platforms?|referrals?|referring|referrers?|domains?|subdomains?|anchors?|broken|links?|cited|citations?|citation|answers?|answer|engines?|mentions?|visible|source ?\/ ?medium|medium|direct|events?|file|files|downloads?|chats?|started|engaged|engagement|visits?|views?|view|voice|counts?|rating|placements?|high[- ]impression|low[- ]ctr|declining|side)\b/g;
 export const withoutProviderWords = (text: string) => text.replace(PROVIDER_WORDS, ' ');
 
 // ---------------------------------------------------------------- what each source can answer
@@ -122,10 +127,13 @@ export function misplacedFigures(text: string, client: ClientConfig): { add: Sou
 }
 /** Figures no connected provider supplies, e.g. "authority score". */
 export const missingMetrics = (text: string) => MISSING.filter(([re]) => re.test(text)).map(([, name]) => name);
-/** "How many visitors" is about people, not sessions. Null when sessions or no single GA4 figure is named. */
-export function leadFigure(text: string): string | null {
-  if (/\b(?:sessions?|traffic|visits)\b/.test(text)) return null;
-  return /\bengagement rate\b/.test(text) ? 'ga4_engagement_rate' : /\bpage ?views?\b/.test(text) ? 'ga4_page_views' : /\b(?:users|visitors?|people)\b/.test(text) ? 'ga4_users' : null;
+const GA4_FIGURES: [string, RegExp][] = [['ga4_active_users', /\bactive users\b/], ['ga4_users', /\b(?:users|visitors?|people)\b/], ['ga4_engaged_sessions', /\bengaged (?:sessions?|visits)\b/], ['ga4_engagement_rate', /\bengagement(?: rate)?\b/], ['ga4_page_views', /\bpage ?views?\b/], ['ga4_sessions', /\b(?:sessions?|traffic|visits)\b/]];
+/** The GA4 figures a question names, in the order of the question. "How many visitors" is about people, not sessions. Empty when only sessions, or none, are named. */
+export function leadFigures(text: string): string[] {
+  let rest = text; const found: { key: string; at: number }[] = [];
+  for (const [key, re] of GA4_FIGURES) { const match = rest.match(re); if (!match) continue; found.push({ key, at: match.index! }); rest = rest.replace(new RegExp(re.source, 'g'), words => ' '.repeat(words.length)); }
+  const keys = found.sort((a, b) => a.at - b.at).map(item => item.key);
+  return keys.some(key => key !== 'ga4_sessions') ? keys : [];
 }
 /** The question itself settles the source, by name or by the figures it asks about. */
 export const namesSearchFigures = (text: string) => hits(text, 'gsc') || hits(text, 'searchSide');
@@ -151,7 +159,7 @@ export function chooseSources(text: string, client: ClientConfig, entity: Entity
   if (hits(text, 'gsc')) wanted.add('gsc');
   if (hits(text, 'semrush')) wanted.add('semrush');
   if (/\bbing\b/.test(text)) wanted.add('bing');
-  const links = hits(text, 'backlinks'); const answers = hits(text, 'aiAnswers') || hits(text, 'shareOfVoice'); const overviews = hits(text, 'aiOverviews');
+  const links = hits(text, 'backlinks'); const answers = hits(text, 'aiAnswers') || hits(text, 'shareOfVoice') || (hits(text, 'newPages') && !hits(text, 'semrush') && !hits(text, 'gsc') && !hits(text, 'ga4Named')); const overviews = hits(text, 'aiOverviews');
   if (hits(text, 'ahrefsNamed') || (ahrefs && !(hits(text, 'semrush') && !hits(text, 'ahrefsNamed') && links) && (links || answers || overviews || hits(text, 'tracked')))) wanted.add('ahrefs');
   let open = false;
   const visits = countsVisitors(text) || hits(text, 'ga4Named') || hits(text, 'ga4Metric') || hits(text, 'aiTraffic') || hits(text, 'events') || hits(text, 'direct') || hits(text, 'sources') || hits(text, 'siteTraffic') || (hits(text, 'channels') && !hits(text, 'semrush')) || (hits(text, 'organicTraffic') && !hits(text, 'semrush') && !hits(text, 'ahrefsNamed'));
@@ -172,7 +180,7 @@ export function chooseSources(text: string, client: ClientConfig, entity: Entity
 
 // ---------------------------------------------------------------- reports for these sources
 
-export type PlanContext = { selected: SourceId[]; entity: Entity; /** The kind of list this question itself names; `entity` may come from the previous one. */ asked: Entity; /** Topics or sections are in effect. */ hasSubject: boolean; limit: number | null; compares: boolean; previous: ProviderPlan | null; previousSources: SourceId[]; /** The question continues the previous one without naming a source of its own. */ carries: boolean; /** The question continues the previous one, whatever it names. */ follows: boolean; /** The question adds a source to the previous answer ("compare that with GA4"). */ joins: boolean };
+export type PlanContext = { selected: SourceId[]; entity: Entity; /** The kind of list this question itself names; `entity` may come from the previous one. */ asked: Entity; /** Topics or sections are in effect. */ hasSubject: boolean; limit: number | null; compares: boolean; previous: ProviderPlan | null; previousSources: SourceId[]; /** The question continues the previous one without naming a source of its own. */ carries: boolean; /** The question continues the previous one, whatever it names. */ follows: boolean; /** The question adds a source to the previous answer ("compare that with GA4"). */ joins: boolean; /** "Show the top 20": a number of rows, without saying of what. */ bareTop?: boolean };
 const down = (text: string) => DOWN.test(text) && !UP.test(text);
 
 function ga4Call(text: string, ctx: PlanContext): ProviderCall {
@@ -195,19 +203,20 @@ const aiShare = (text: string) => hits(text, 'shareOfVoice') && (hits(text, 'aiA
 function ahrefsCalls(text: string, ctx: PlanContext): ProviderCall[] {
   const call = (report: string, list?: AhrefsList, extra: Record<string, unknown> = {}): ProviderCall => ({ name: 'ahrefs_report', input: { report, ...(list ? { list, limit: ctx.limit ?? 10 } : {}), ...extra } }); const calls: ProviderCall[] = [];
   if (hits(text, 'backlinks')) {
-    const list: AhrefsList | undefined = /\banchors?\b/.test(text) ? 'anchors' : /\bbroken\b/.test(text) ? 'broken' : /\b(?:new|lost|lose|losing)\b/.test(text) ? 'new_and_lost' : /\breferring domains?\b/.test(text) && (ctx.limit || /\b(?:which|top|list|best)\b/.test(text)) ? 'referring_domains' : undefined;
+    const list: AhrefsList | undefined = /\banchors?\b/.test(text) ? 'anchors' : /\bbroken\b/.test(text) ? 'broken' : /\b(?:new|lost|lose|losing)\b/.test(text) ? 'new_and_lost' : /\breferring domains?\b/.test(text) && !/\bhow many\b|\bnumber of\b|\b(?:growth|trend|over time|histor\w*)\b/.test(text) ? 'referring_domains' : undefined;
     calls.push(call('backlinks', list));
   }
   if (hits(text, 'aiOverviews')) calls.push(hits(text, 'competitors') ? call('ai_overview_competitors', 'competitors') : call('ai_overviews', ctx.entity === 'keywords' && (ctx.limit || /\b(?:which|top|list)\b/.test(text)) ? (/\bnot\b|\bwithout\b|\bmissing\b/.test(text) ? 'not_in_ai_overview' : 'in_ai_overview') : undefined));
   else if (hits(text, 'shareOfVoice') && !aiShare(text)) calls.push(call('search_share_of_voice', /\b(?:leading|largest|top|which) (?:web)?sites?\b|\bdomains?\b/.test(text) ? 'leading_websites' : 'competitors'));
   else if (hits(text, 'aiAnswers') || hits(text, 'shareOfVoice')) calls.push(call('ai_answers', 'ai_platforms'));
+  else if (hits(text, 'newPages') && !calls.length) calls.push(call('new_pages', 'detected_pages'));
   const estimates = hits(text, 'estimates') || (hits(text, 'ahrefsNamed') && (hits(text, 'traffic') || ctx.entity === 'pages' || ctx.entity === 'country')); const rankings = hits(text, 'tracked') || hits(text, 'rankings') || ctx.entity === 'keywords';
   if (hits(text, 'competitors') && !hits(text, 'aiOverviews') && !hits(text, 'shareOfVoice')) calls.push(call('organic_estimates', 'competitors'));
-  else if (!calls.length && !hits(text, 'tracked') && estimates && !(ctx.hasSubject || rankings && !hits(text, 'estimates'))) calls.push(call('organic_estimates', ctx.entity === 'pages' ? 'pages' : ctx.entity === 'country' ? 'countries' : ctx.entity === 'keywords' && (ctx.limit || /\b(?:which|top|list)\b/.test(text)) ? 'discovered_keywords' : undefined));
+  else if (!calls.length && !hits(text, 'tracked') && estimates && !(ctx.hasSubject || rankings && !hits(text, 'estimates'))) calls.push(call('organic_estimates', ctx.entity === 'pages' ? 'pages' : ctx.entity === 'country' ? 'countries' : ctx.entity === 'keywords' && (ctx.limit || (ctx.selected.length < 2 && !/\bhow many\b|\b(?:number|count)s?\b|\b(?:growth|trend|over time|histor\w*)\b/.test(text))) ? 'discovered_keywords' : undefined));
   else if (!calls.length && (rankings || ctx.hasSubject || hits(text, 'tracked'))) {
     const placement = /\b(?:standard|organic|blue links?)\b/.test(text) && /\brank/.test(text) && !/\borganic keywords?\b/.test(text) ? 'organic' : undefined; const range = text.match(/\btop\s+(3|10|20|50)\s+(?:positions?|results?|rankings?)\b/);
     const moved = /\b(?:mov(?:ed|ements?|ers)|changes?|changed|improv\w*|declin\w*|gain\w*|lost|dropp\w*|slipp\w*|entered|left)\b/.test(text);
-    const list: AhrefsList | undefined = ctx.selected.length > 1 ? undefined : 'keywords'; const both = /\bdesktop\b/.test(text) && /\bmobile\b/.test(text);
+    const list: AhrefsList | undefined = ctx.selected.length > 1 && ctx.asked !== 'keywords' ? undefined : 'keywords'; const both = /\bdesktop\b/.test(text) && /\bmobile\b/.test(text);
     const extra = { ...(placement ? { placement } : {}), ...(range ? { position_min: 1, position_max: Number(range[1]) } : {}) };
     if (moved) calls.push(call('movements', /\b(?:entered|newly|new)\b/.test(text) ? 'newly_found' : /\b(?:left|disappeared|no longer)\b/.test(text) ? 'no_longer_found' : UP.test(text) && !DOWN.test(text) ? 'improved' : 'declined', extra));
     else if (both) for (const device of ['desktop', 'mobile']) calls.push(call('tracked_keywords', undefined, { ...extra, device }));
@@ -233,7 +242,7 @@ function pageCall(text: string, ctx: PlanContext, wantsTracked: boolean): Provid
 /** Name of each report in answers, tables and charts. */
 export const REPORT_TITLE: Record<string, string> = {
   'ga4_report:overall': 'Website sessions', 'ga4_report:organic': 'Organic sessions', 'ga4_report:direct': 'Direct sessions', 'ga4_report:ai_assistant': 'Traffic from AI assistants', 'ga4_report:events': 'Events and conversions',
-  'ahrefs_report:tracked_keywords': 'Tracked keyword rankings', 'ahrefs_report:movements': 'Tracked keyword movements', 'ahrefs_report:ai_overviews': 'Google AI Overviews', 'ahrefs_report:ai_overview_competitors': 'AI Overview competitors', 'ahrefs_report:search_share_of_voice': 'Share of voice in Google Search', 'ahrefs_report:ai_answers': 'AI answers with pages of the website', 'ahrefs_report:organic_estimates': 'Estimated organic traffic and keywords', 'ahrefs_report:backlinks': 'Backlinks', 'ahrefs_report:cyberglossary_categories': 'Cyberglossary categories',
+  'ahrefs_report:tracked_keywords': 'Tracked keyword rankings', 'ahrefs_report:movements': 'Tracked keyword movements', 'ahrefs_report:ai_overviews': 'Google AI Overviews', 'ahrefs_report:ai_overview_competitors': 'AI Overview competitors', 'ahrefs_report:search_share_of_voice': 'Share of voice in Google Search', 'ahrefs_report:ai_answers': 'AI answers with pages of the website', 'ahrefs_report:organic_estimates': 'Estimated organic traffic and keywords', 'ahrefs_report:backlinks': 'Backlinks', 'ahrefs_report:cyberglossary_categories': 'Cyberglossary categories', 'ahrefs_report:new_pages': 'Newly detected pages',
   'page_comparison:': 'Pages in search and on the website',
 };
 export const callTitle = (call: ProviderCall) => REPORT_TITLE[`${call.name}:${call.input.report ?? ''}`] ?? 'Performance';
@@ -241,7 +250,7 @@ export const callTitle = (call: ProviderCall) => REPORT_TITLE[`${call.name}:${ca
 /** The retrievals for the chosen sources, or null when Search Console and Semrush answer alone. */
 export function planProviders(text: string, ctx: PlanContext): ProviderPlan | null {
   const has = (id: SourceId) => ctx.selected.includes(id);
-  if (!has('ga4') && !has('ahrefs')) return has('semrush') && !has('gsc') && semrushReport(text, ctx) ? { calls: [], semrush: semrushReport(text, ctx)!, notes: [], description: `Semrush ${semrushReport(text, ctx) === 'pages' ? 'top pages' : semrushReport(text, ctx)}` } : null;
+  if (!has('ga4') && !has('ahrefs')) { const lists = has('semrush') ? semrushLists(text, ctx) : []; return lists.length ? { calls: [], ...semrushPart(lists), notes: [], description: semrushTitle(lists) } : null; }
   const notes: string[] = []; const calls: ProviderCall[] = [];
   // Pages with figures of several sources are joined by address in one table.
   const joins = ctx.entity === 'pages' && has('ga4') && (has('gsc') || hits(text, 'rankings') || LOW_CTR.test(text));
@@ -254,9 +263,34 @@ export function planProviders(text: string, ctx: PlanContext): ProviderPlan | nu
     if (has('ahrefs')) calls.push(...ahrefsCalls(text, ctx));
   }
   if (aiShare(text) && !hits(text, 'aiOverviews') && has('ahrefs')) notes.push('AI share of voice and brand mentions are not part of the connected Ahrefs data, so they are not shown. The figures count AI answers that contain a page of the website.');
-  return { calls, ...(joins ? { gscIncluded: true } : {}), ...(has('semrush') ? { semrush: semrushReport(text, ctx) ?? 'overview' } : {}), notes, description: [...new Set(calls.map(callTitle))].join(' and ') || 'Performance' };
+  return { calls, ...(joins ? { gscIncluded: true } : {}), ...(has('semrush') ? semrushPart(semrushLists(text, ctx), ctx.asked === 'keywords' ? 'keywords' : 'overview') : {}), notes, description: [...new Set(calls.map(callTitle))].join(' and ') || 'Performance' };
 }
-function semrushReport(text: string, ctx: PlanContext): SemrushList | null { return hits(text, 'competitors') ? 'competitors' : /\bsub-?domains?\b/.test(text) ? 'subdomains' : ctx.entity === 'pages' ? 'pages' : null; }
+/** The Semrush lists a question names; none when it is about the whole website or its keywords as they rank now. */
+export function semrushLists(text: string, ctx: Pick<PlanContext, 'entity'>): SemrushList[] {
+  if (hits(text, 'competitors')) return ['competitors']; if (/\bsub-?domains?\b/.test(text)) return ['subdomains'];
+  const changes: SemrushList[] = [];
+  if (ctx.entity === 'keywords' || /\b(?:keywords?|rankings?|positions?)\b/.test(text)) {
+    if (/\b(?:new|newly|entered|appeared)\b/.test(text)) changes.push('new');
+    if (/\b(?:lost|losing|loses?|left|disappeared|no longer)\b/.test(text)) changes.push('lost');
+    if (/\b(?:improv\w*|gain\w*|climb\w*|rose|ris(?:e|en|ing)|grew|grow\w*|increas\w*|winners?|moved up)\b/.test(text)) changes.push('improved');
+    if (/\b(?:declin\w*|dropp\w*|drops?|fell|fall\w*|worse\w*|decreas\w*|losers?|moved down)\b/.test(text)) changes.push('declined');
+    if (!changes.length && /\b(?:mov(?:ed|ements?|ers)|position changes|ranking changes|changed)\b/.test(text)) changes.push('improved', 'declined');
+  }
+  return changes.length ? changes.slice(0, 2) : ctx.entity === 'country' || /\bcountr(?:y|ies)\b/.test(text) ? ['countries'] : ctx.entity === 'pages' ? ['pages'] : [];
+}
+const semrushPart = (lists: SemrushList[], otherwise: SemrushReport = 'overview') => ({ semrush: lists[0] ?? otherwise, ...(lists[1] ? { semrushAlso: lists[1] } : {}) });
+const SEMRUSH_TITLE: Record<SemrushList, string> = { competitors: 'competitors', pages: 'top pages', subdomains: 'subdomains', countries: 'estimates by country', new: 'new keywords', lost: 'lost keywords', improved: 'improved keywords', declined: 'declined keywords' };
+const semrushTitle = (lists: SemrushList[]) => `Semrush ${lists.map(list => SEMRUSH_TITLE[list]).join(' and ')}`;
+
+/** "Show the top 20" after an answer: more rows of its list, or the usual list of the source just discussed. */
+function moreRows(ctx: PlanContext): { plan: ProviderPlan | null; sources: SourceId[] } | null {
+  const { previous, previousSources, limit } = ctx; if (previousSources.length !== 1 || previousSources[0] === 'gsc') return null;
+  const LIST: Record<string, string> = { events: 'events', ai_assistant: 'ai_platforms', overall: 'session_start_pages', organic: 'session_start_pages', direct: 'session_start_pages', backlinks: 'referring_domains', organic_estimates: 'pages', tracked_keywords: 'keywords', movements: 'declined', ai_overviews: 'in_ai_overview', ai_overview_competitors: 'competitors', search_share_of_voice: 'competitors', ai_answers: 'ai_platforms', cyberglossary_categories: 'categories', new_pages: 'detected_pages' };
+  if (previousSources[0] === 'semrush') return { plan: !previous || previous.semrush === 'overview' || previous.semrush === 'keywords' ? null : { ...previous, notes: [] }, sources: ['semrush'] };
+  if (!previous?.calls.length) return null;
+  const calls = previous.calls.slice(0, 1).map(call => ({ ...call, input: { ...call.input, list: call.input.list ?? LIST[String(call.input.report)], limit: limit ?? 10 } }));
+  return { plan: { ...previous, calls, notes: [] }, sources: previousSources };
+}
 
 const bothDevices = (): ProviderCall[] => ['desktop', 'mobile'].map(device => ({ name: 'ahrefs_report', input: { report: 'tracked_keywords', device } }));
 
@@ -266,7 +300,7 @@ const bothDevices = (): ProviderCall[] => ['desktop', 'mobile'].map(device => ({
  * the question is answered on its own. `plan` is null when Search Console or Semrush needs no provider report.
  */
 export function carryPlan(text: string, ctx: PlanContext): { plan: ProviderPlan | null; sources: SourceId[] } | null {
-  const { previous, previousSources } = ctx; if (!ctx.carries) return null;
+  const { previous, previousSources } = ctx; if (ctx.bareTop) { const more = moreRows(ctx); if (more) return more; } if (!ctx.carries) return null;
   const facets = askedFacets(text, ctx.asked); const general = /\bperform\w*\b|\bdoing\b/.test(text);
   // Links and AI answers say nothing about how the website performs.
   const partial = ctx.previous !== null && reportsOf(previous, 'ahrefs_report').every(report => ['backlinks', 'ai_answers', 'ai_overviews', 'ai_overview_competitors', 'search_share_of_voice'].includes(report));
@@ -290,9 +324,9 @@ export function carryPlan(text: string, ctx: PlanContext): { plan: ProviderPlan 
     else if (facets.has('traffic') && !facets.has('rankings') && !facets.has('keywords')) calls.push({ name: 'ahrefs_report', input: { report: 'organic_estimates' } });
     else calls.push(...ahrefsCalls(text, next));
   }
-  const semrush = !has('semrush') ? undefined : semrushReport(text, next) ?? ((facets.has('keywords') || facets.has('rankings')) && sources.length === 1 ? 'keywords' : 'overview');
+  const lists = has('semrush') ? semrushLists(text, next) : []; const semrush = !has('semrush') ? undefined : lists.length ? lists[0] : ((facets.has('keywords') || facets.has('rankings')) && sources.length === 1 ? 'keywords' : 'overview');
   if (!calls.length && (!semrush || semrush === 'overview' || (semrush === 'keywords' && ctx.entity === 'keywords'))) return { plan: null, sources };
-  return { plan: { calls, ...(semrush ? { semrush } : {}), notes: [], description: [...new Set(calls.map(callTitle))].join(' and ') || (semrush ? `Semrush ${semrush === 'pages' ? 'top pages' : semrush}` : 'Performance') }, sources };
+  return { plan: { calls, ...(semrush ? { ...semrushPart(lists, semrush) } : {}), notes: [], description: [...new Set(calls.map(callTitle))].join(' and ') || (lists.length ? semrushTitle(lists) : semrush ? `Semrush ${semrush}` : 'Performance') }, sources };
 }
 
 /** "Compare that with GA4", "add Semrush": the reports of the previous answer, and those of the source that is added. */
@@ -303,8 +337,7 @@ export function joinPlan(text: string, ctx: PlanContext): ProviderPlan | null {
   const calls = previous?.gscIncluded ? [] : [...(previous?.calls ?? [])]; const notes: string[] = [];
   if (added('ga4')) calls.push(ga4Call(text, ctx));
   if (added('ahrefs')) calls.push(...(ctx.entity === 'overview' && !askedFacets(text, ctx.asked).size && !hits(text, 'backlinks') && !hits(text, 'aiOverviews') && !hits(text, 'aiAnswers') && !hits(text, 'tracked') ? [{ name: 'ahrefs_report' as const, input: { report: 'organic_estimates' } }] : ahrefsCalls(text, ctx)));
-  const semrush = selected.includes('semrush') ? semrushReport(text, ctx) ?? previous?.semrush ?? 'overview' : undefined;
-  return calls.length ? { calls, ...(semrush ? { semrush } : {}), notes, description: [...new Set(calls.map(callTitle))].join(' and ') } : null;
+  return calls.length ? { calls, ...(selected.includes('semrush') ? semrushPart(semrushLists(text, ctx), previous?.semrush ?? 'overview') : {}), notes, description: [...new Set(calls.map(callTitle))].join(' and ') } : null;
 }
 
 // ---------------------------------------------------------------- input from the interpreted question

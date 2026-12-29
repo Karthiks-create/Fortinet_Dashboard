@@ -46,7 +46,7 @@ async function answer(request: Request, load: () => Promise<unknown>) {
     response = handler ? await withRequest(request, () => handler(request)) : new Response(null, { status: 405, headers: { allow: Object.keys(route).filter(name => /^(?:GET|POST)$/.test(name)).join(', ') } });
   } catch (error) {
     console.error('[worker]', error instanceof Error ? error.message : 'Unknown error');
-    response = new Response(null, { status: 500 });
+    response = Response.json({ error: 'Something went wrong on our side. Please try again in a moment.', kind: 'internal' }, { status: 500, headers: { 'cache-control': 'no-store' } });
   }
   for (const [name, value] of SECURITY) response.headers.set(name, value);
   return request.method === 'HEAD' ? new Response(null, response) : response;

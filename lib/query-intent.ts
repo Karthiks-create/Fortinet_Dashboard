@@ -1,7 +1,8 @@
 import { COUNTRY_CODES, countryName, countryNameIndex } from './country-names';
 import { comparisonPolicy, dayCount, withDefaultComparison, describePeriod, formatRange, mondayOf, previousCompleteMonth, requestedMonthRange, precedingRange, wholeMonths, withoutComparisonTarget, type ComparisonPolicy, type Range } from './reporting-periods';
 import { DEFAULT_CLIENT_ID, loadClientConfig, type ClientConfig } from './client-config';
-import { asksForChange, carryPlan, chooseSources, connectedSources, joinPlan, leadFigure, misplacedFigures, missingMetrics, namedSources, namesLinkFigures, namesSearchFigures, namesVisitFigures, planProviders, providerLimits, sourceLabel, sourceState, withoutProviderWords, type PlanContext, type ProviderPlan } from './provider-intent';
+import { asksForChange, carryPlan, chooseSources, connectedSources, joinPlan, leadFigures, misplacedFigures, missingMetrics, namedSources, namesLinkFigures, namesSearchFigures, namesVisitFigures, planProviders, providerLimits, sourceLabel, sourceState, withoutProviderWords, type PlanContext, type ProviderPlan } from './provider-intent';
+import { correctSpelling, REPORTING_WORDS } from './question-spelling';
 import { categoriesOf, categoryRule, detectCategories, explainRule, findCategory, joinNames, matchedOn, pagesOf, resolveCategory, ruleMatcher, subjectNoun, type MatchOn } from './categories';
 
 /**
@@ -47,6 +48,8 @@ export type SourcePlan = {
   notes: string[];
   /** Stored Semrush snapshot to read: the reporting month, or the latest one when the question asks for it. */
   semrushSnapshot: 'period' | 'latest';
+  /** Month (YYYY-MM) whose Semrush figures stand next to the ones shown. */
+  semrushCompare?: string;
   /** The question settles its sources, by name or by the figures it asks for. Nothing else may answer it. */
   decided?: boolean;
   /** Only "traffic" or "performance" was asked for: a follow-up may keep the source under discussion. */
@@ -81,6 +84,8 @@ export type QueryIntent = {
   assumption: string | null;
   /** GA4, Ahrefs and Semrush reports the question needs, besides Search Console (lib/provider-intent.ts). */
   providers?: ProviderPlan | null;
+  /** The period discussed before this one, for "compare both months". */
+  earlierRange?: Range;
   /** Business-language description of what was asked, e.g. "Top 10 non-branded keywords by impressions". */
   description: string;
 };
@@ -96,6 +101,10 @@ const addDays = (value: string, days: number) => { const date = new Date(`${valu
 const todayFrom = (finalizedThrough: string) => addDays(finalizedThrough, Math.max(Number(process.env.GSC_REPORTING_LAG_DAYS ?? 3) || 0, 0));
 
 const ABBREVIATIONS: [RegExp, string][] = [
+  // Names of the sources, and what people call their figures.
+  [/\bsem[\s-]+rush\b|\bsem?rsh\b|\bsemrus\b/gi, 'semrush'], [/\ba[\s-]?hrefs?\b|\bhrefs\b|\bahre?fs?\b|\bahrfes?\b/gi, 'ahrefs'], [/\bga[\s-]4\b|\bg4a?\b/gi, 'ga4'], [/\bgoogle analytic\b/gi, 'google analytics'], [/\bg\s?s\s?c\b|\b(?:google )?search consol\b/gi, 'gsc'],
+  [/\bback[\s-]+links?\b/gi, 'backlinks'], [/\bref(?:erring)?[\s-]+domains?\b/gi, 'referring domains'], [/\bsov\b/gi, 'share of voice'], [/\bpage[\s-]?veiws?\b/gi, 'page views'],
+  [/\b(?:sho|shw|shwo|hsow)\b/gi, 'show'], [/\b(?:giv|gve|gimme)\b/gi, 'give'], [/\b(?:plz|pls|plss)\b/gi, 'please'], [/\b(?:wat|wht)\b/gi, 'what'], [/\b(?:hw)\b/gi, 'how'], [/\blst\b/gi, 'last'], [/\b(?:mnth|mnt)\b/gi, 'month'],
   [/\bkey[\s-]words?\b|\bkw'?s?\b|\bkwds?\b|\bkeywor[ds]\b|\bkeywrods?\b|\bkeywrds?\b|\bkeyowrds?\b|\bkewords?\b|\bkeywrod?s\b/gi, 'keywords'],
   [/\bavg\.?(?=\s)/gi, 'average'], [/\bpos\b\.?/gi, 'position'], [/\b(?:imps?|impr|imprs|impress|impresions?|impressons?)\b/gi, 'impressions'], [/\bclciks?\b|\bcliks?\b/gi, 'clicks'],
   [/\bprev\b\.?/gi, 'previous'], [/\bwks\b/gi, 'weeks'], [/\bwk\b/gi, 'week'], [/\b(?:mths|mnths)\b/gi, 'months'], [/\b(?:mth|mnth)\b/gi, 'month'], [/\bqtr\b/gi, 'quarter'], [/\bperf\b/gi, 'performance'],
@@ -105,6 +114,12 @@ const ABBREVIATIONS: [RegExp, string][] = [
 /** Common abbreviations and misspellings in their full form; quoted text (a literal keyword) is left alone. */
 export function normalizeQuestion(prompt: string) {
   return prompt.split(/(["“][^"“”]*["”])/).map((part, index) => index % 2 ? part : ABBREVIATIONS.reduce((text, [pattern, full]) => text.replace(pattern, full), part)).join('');
+}
+/** Reporting words as they were meant. Subjects of a question are never changed (see question-spelling.ts). */
+export function readableQuestion(prompt: string, clientId = DEFAULT_CLIENT_ID): { text: string; corrections: { from: string; to: string }[] } {
+  const client = loadClientConfig(clientId); const countries = countryNameIndex();
+  const subject = (word: string) => KNOWN_WORDS.has(word) || !withoutProviderWords(word).trim() || /^forti/.test(word) || client.aliases.includes(word) || client.brand.productNames.some(name => name.toLowerCase().split(' ').includes(word)) || countries.has(word) || detectCategories(word, client.id).found.length > 0;
+  return correctSpelling(normalizeQuestion(prompt), subject, [...REPORTING_WORDS, ...categoryNames(client.id).map(name => name.toLowerCase()).filter(name => /^[a-z]{9,}$/.test(name))]);
 }
 const utc = (year: number, month: number, day: number) => new Date(Date.UTC(year, month, day));
 const parse = (value: string) => new Date(`${value}T00:00:00Z`);
@@ -338,7 +353,7 @@ function detectSources(text: string, client: ClientConfig, entity: Entity, hasSu
   if (/\bsemrush\b/.test(text)) requested.push('semrush');
   if (/\b(ga4|google analytics|sessions?|conversions?|engagement rate|bounce rate|users)\b/.test(text) || namesVisitFigures(text)) requested.push('ga4');
   if (/\bbing\b/.test(text)) requested.push('bing');
-  const marketing = /\b(overall|whole|all|total|combined)\b.*\b(marketing|digital|channel)s?\b.*\bperformance\b|\bmarketing performance\b|\ball (?:available )?sources\b/.test(text);
+  const marketing = /\b(overall|whole|all|total|combined)\b.*\b(marketing|digital|channel)s?\b.*\bperformance\b|\bmarketing performance\b|\b(?:all|every) (?:(?:of|the|our|available|connected|four|4|data) )*sources?\b/.test(text);
   let reason: string; let wanted: SourceId[];
   if (chosen) { wanted = chosen.wanted; reason = chosen.reason; }
   else if (requested.length) { wanted = requested; reason = 'named in the question'; }
@@ -363,10 +378,11 @@ const HIGH_IMPRESSIONS = '(?:high|higher|highest|many|most|lots of|large|strong)
 const LOW_CTR = '(?:low|lower|lowest|poor|weak|bad)\\s+(?:ctrs?|click[- ]through(?: rates?)?)';
 const LOW_CTR_OPPORTUNITY = new RegExp(`\\b${HIGH_IMPRESSIONS}\\b[^.?!]*\\b${LOW_CTR}\\b|\\b${LOW_CTR}\\b[^.?!]*\\b${HIGH_IMPRESSIONS}\\b`);
 
-function detectEntity(text: string): Entity {
+function detectEntity(asked: string): Entity {
+  const text = asked.replace(/\bpage ?views?\b/g, ' ');
   if (/\bsearch appearance|rich results?\b/.test(text)) return 'searchAppearance';
   if (/\b(by|per|across|each|split by|breakdown by)\s+(device|devices|device type)\b|\bdevice (?:split|mix|breakdown|performance)\b|\bmobile (?:vs\.?|versus|and) desktop\b/.test(text)) return 'device';
-  if (/\b(by|per|across|each|split by|breakdown by)\s+(country|countries|market|markets|region|regions)\b|\b(?:top\s+\S+\s+)?(countries|markets)\b/.test(text)) return 'country';
+  if (/\b(by|per|across|each|split by|breakdown by)\s+(country|countries|market|markets|region|regions)\b|\b(?:top\s+\S+\s+)?(countries|markets)\b|\bcountry(?:[- ](?:level|wise))? (?:performance|breakdown|split|data|report|traffic|rankings?|list)\b/.test(text)) return 'country';
   if (/\b(keywords?|quer(?:y|ies)|search terms?|terms)\b/.test(text)) return 'keywords';
   if (/\b(landing pages?|pages|page performance|urls?|articles?|blog posts?)\b/.test(text) || /\bpage\b(?!\s+(?:one|two|three|1|2|3)\b)/.test(text)) return 'pages';
   if (/\b(trend|over time|history|historical|monthly|weekly|daily|each month|by month|per month|month by month|month[- ]over[- ]month|last \S+ (?:complete )?(?:calendar )?months)\b/.test(text)) return 'trend';
@@ -388,6 +404,10 @@ function detectSort(text: string, entity: Entity): SortSpec {
     const losing = /\b(lost|losing|los(?:e|es)|declin\w*|drop\w*|decreas\w*|loss)\b/.test(text) && !/\bgain/.test(text);
     return { metric: 'click_change', direction: losing ? 'asc' : 'desc', explicit: true };
   }
+  // "Which keywords declined?": by clicks, because no other figure is named.
+  const noun = entity === 'keywords' ? '(?:keywords?|quer(?:y|ies)|terms?)' : '(?:pages?|articles?|urls?)';
+  const moving = entity === 'keywords' || entity === 'pages' ? text.match(new RegExp(`\\b(?:which|what) (?:\\w+ ){0,3}?${noun} (?:have |has )?(declined|dropped|fell|decreased|improved|grew|gained|increased|rose)\\b|^(?:(?:show|give|get|list|me|the|top|\\d+) )*(declining|declined|dropping|falling|improving|improved|growing) ${noun}\\b`)) : null;
+  if (moving && !/\b(?:impressions?|ctr|rank\w*|positions?)\b/.test(text)) return { metric: 'click_change', direction: /^(?:declin|dropp?|fell|fall|decreas)/.test(moving[1] ?? moving[2]) ? 'asc' : 'desc', explicit: true };
   const patterns: [RegExp, 'desc' | 'asc' | 'best' | 'worst'][] = [
     [new RegExp(`\\b(?:sorted|ranked|ordered|sort|rank|order)\\s+by\\s+(?:the\\s+)?(?:highest\\s+|most\\s+)?${words}`), 'desc'],
     [new RegExp(`\\b(?:most|more|highest|higher|largest|biggest|greatest|top|max(?:imum)?)\\s+(?:number\\s+of\\s+)?${words}`), 'desc'],
@@ -507,6 +527,7 @@ const COMPARED_WITH_MONTH = new RegExp(`\\b(?:with|to|vs\\.?|versus|against|than
 const COMPARED_WITH_RANGE = new RegExp(`\\b(?:with|vs\\.?|versus|against|than|compar\\w*(?:\\s+(?:that|this|it))?\\s+to)\\s+(?:the\\s+)?(?:period\\s+)?(?:from\\s+|between\\s+)?${MONTH_RE}(?:\\s+\\d{4})?\\s*(?:to|through|until|and|-|–|—)\\s*${MONTH_RE}\\b`);
 
 /** A question that leans on the one before: "and …", "what about …". */
+const BOTH_PERIODS = /\b(?:both|(?:these|those|the) two)(?: of)?(?: the| these| those)? (?:months?|periods?|weeks?|quarters?|years?)\b|\bcompare (?:them both|both(?: of them)?|the two)[ .?!]*$/;
 const FOLLOW_UP = /^(?:and|also|now|then|what about|how about|ok|okay)\b/;
 const ADDS_SOURCE = /^(?:(?:and|now|then|also|please|ok|okay|can you|could you) )*(?:add|include|overlay|combine|versus|vs\.?|against|alongside)\b/;
 const OTHER_SOURCE = /\b(?:other|another|different|both|second|all the) (?:data )?(?:sources?|providers?|tools?|platforms?)\b/;
@@ -517,7 +538,7 @@ const SOURCE_EXAMPLE: Partial<Record<SourceId, string>> = { gsc: 'Show search pe
 export type InterpretOptions = { finalizedThrough: string; prior?: { range: Range; intent?: QueryIntent | null; /** Pages in the previous answer's table. */ pages?: string[] } | null; clientId?: string };
 
 export function interpretQuestion(prompt: string, options: InterpretOptions): QueryIntent {
-  prompt = normalizeQuestion(prompt);
+  const read = readableQuestion(prompt, options.clientId ?? DEFAULT_CLIENT_ID); prompt = read.text;
   const client = loadClientConfig(options.clientId ?? DEFAULT_CLIENT_ID);
   const text = prompt.toLowerCase().replace(/\s+/g, ' ').trim();
   const previousIntent = options.prior?.intent ?? null;
@@ -540,6 +561,11 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   // the peak month?") is answered from that period's data, not a new, narrower retrieval. Any other question that
   // names a period ("show performance for November 2026") is about exactly that period.
   const prior = options.prior?.range;
+  // "Compare both months": the two periods just discussed, the later one against the earlier one.
+  if (!found && prior && BOTH_PERIODS.test(text) && previousIntent?.earlierRange) {
+    const [first, second] = [previousIntent.earlierRange, prior].sort((a, b) => a.start.localeCompare(b.start));
+    found = { range: second, comparison: first, reason: 'the two periods just discussed', consumed: [], clipped: previousIntent.period.partial && second === prior } as PeriodResult;
+  }
   // "Compare that with October": the only month named is the comparison; the report period is the one under discussion.
   if (found && !found.comparison && (wholeMonth(found.range) ? COMPARED_WITH_MONTH.test(text) : wholeMonths(found.range) > 1 && COMPARED_WITH_RANGE.test(text))) {
     const base = prior ?? previousCompleteMonth(options.finalizedThrough);
@@ -592,7 +618,10 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   const refersBack = /\b(them|those|these|they|it|same|that list|the list|instead)\b/.test(text);
   // "And last week?" or "What about October?" asks the previous question again for another period.
   const samePeriodless = Boolean(found) && /^(?:and|also|now|then|what about|how about|ok|okay)\b/.test(text) && !namedMetrics.length && text.split(' ').length <= 8;
-  const continues = Boolean(previousIntent) && entity === 'overview' && ((followUp && (refersBack || (/\b(?:only|just)\b/.test(text) && !namedMetrics.length && text.split(' ').length <= 6))) || (Boolean(found) && refersBack && /\b(same|them|those|these)\b/.test(text)) || samePeriodless
+  // "Show this in a table": the same answer, laid out as asked.
+  const sameAnswer = Boolean(previousIntent) && followUp && entity === 'overview' && !names.length && !namedMetrics.length && !sources.explicit && (refersToAnswer || refersBack) && /\b(?:tables?|charts?|graphs?|list)\b/.test(text) && !COMPARES.test(text) && text.split(' ').length <= 12;
+  if (sameAnswer && !comparison.kind && previousIntent!.comparison.requested) comparison = previousIntent!.comparison;
+  const continues = Boolean(previousIntent) && entity === 'overview' && (sameAnswer || (followUp && (refersBack || (/\b(?:only|just)\b/.test(text) && !namedMetrics.length && text.split(' ').length <= 6))) || (Boolean(found) && refersBack && /\b(same|them|those|these)\b/.test(text)) || samePeriodless
     // "What about SD-WAN?", "Compare that with ZTNA": the same question about another topic.
     || (names.length > 0 && !withPages && !keywordTrend && (/^(?:and|also|now|then|what about|how about|ok|okay)\b/.test(text) || /^(?:please )?compare (?:with|to|against)\b/.test(text) || refersBack || refersToAnswer))
     || (followUp && /^(?:now |and |then |please )*(?:exclude|excluding|without|remove|only|just)\b/.test(text)));
@@ -607,7 +636,10 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   const limit = detectLimit(core);
   // "Top 10 for last week" names no subject: keywords are the usual list, and the answer says so.
   const assumedKeywords = entity === 'overview' && limit !== null && /\b(?:top|best|worst|leading|bottom)\b/.test(text);
-  if (assumedKeywords) entity = 'keywords';
+  // In a conversation it is about the list, or the source, just discussed.
+  const bareTop = assumedKeywords && Boolean(previousIntent) && !joins && !sources.explicit && !namedMetrics.length && !names.length && !filters.queryContains.length;
+  const sameList = bareTop && previousIntent!.sources.selected.join() === 'gsc' && ['pages', 'country', 'device'].includes(previousIntent!.entity);
+  if (assumedKeywords) entity = sameList ? previousIntent!.entity : 'keywords';
   // Topics: those in the question, else those under discussion, unless the question is about the whole site or starts afresh.
   const previousNames = previousIntent ? [...previousIntent.compareTopics, ...(previousIntent.compareTopics.length ? [] : [...(previousIntent.filters.topics ?? []), ...(previousIntent.filters.sections ?? [])])] : [];
   const wholeSite = /\b(?:overall|entire|whole|site[- ]?wide|property[- ]level|all (?:of )?(?:the )?(?:site|website|topics|categories))\b/.test(core) || new RegExp(`\\b(?:${client.aliases.map(alias => alias.replace(/\./g, '\\.')).join('|')})(?:'s)?\\s+(?:(?:total|search|organic|website|site)\\s+)*(?:performance|traffic|clicks|impressions|visibility)\\b`).test(core);
@@ -637,16 +669,19 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
 
   // GA4, Ahrefs and Semrush reports. A follow-up keeps the previous sources only when they can answer it.
   const namesFigures = /\b(?:clicks?|impressions?|ctr|click-through|search console|gsc|semrush|brand\w*)\b/.test(text); const leansBack = FOLLOW_UP.test(text) || refersBack || refersToAnswer;
-  const context: PlanContext = { selected: sources.selected, entity, asked: assumedKeywords ? 'keywords' : detectEntity(core), joins, follows: Boolean(previousIntent) && !wholeSite && !startsAfresh && (continues || followUp || leansBack), hasSubject: subject.length > 0 || compareTopics.length > 0, limit, compares: COMPARES.test(core), previous: previousIntent?.providers ?? null, previousSources, carries: Boolean(previousIntent) && !joins && !sources.explicit && !namesFigures && !wholeSite && !startsAfresh && (sources.open ? leansBack : sources.selected.join() === 'gsc' && !sources.unavailable.length && (continues || followUp || leansBack || text.split(' ').length <= 8)) };
+  const context: PlanContext = { selected: sources.selected, entity, asked: assumedKeywords ? entity : detectEntity(core), joins, bareTop, follows: Boolean(previousIntent) && !wholeSite && !startsAfresh && (continues || followUp || leansBack), hasSubject: subject.length > 0 || compareTopics.length > 0, limit, compares: COMPARES.test(core), previous: previousIntent?.providers ?? null, previousSources, carries: Boolean(previousIntent) && !joins && !sources.explicit && !namesFigures && !wholeSite && !startsAfresh && (sources.open ? leansBack : sources.selected.join() === 'gsc' && !sources.unavailable.length && (continues || followUp || leansBack || text.split(' ').length <= 8)) };
   const carried = carryPlan(text, context);
   if (carried) sources = { ...sources, selected: carried.sources, reason: 'the same sources as the previous answer', unavailable: [], notes: notesFor(carried.sources), ...(!found && previousIntent ? { semrushSnapshot: previousIntent.sources.semrushSnapshot } : {}) };
   const planned = carried ? carried.plan : joins ? joinPlan(text, context) : planProviders(text, context);
-  const lead = leadFigure(text) ?? (carried ? carried.plan?.lead : undefined); const providers = planned && lead ? { ...planned, lead } : planned;
+  const named = leadFigures(text); const lead = named.length ? named : carried?.plan?.lead ?? []; const providers = planned && lead.length ? { ...planned, lead } : planned;
+  if (bareTop && providers && carried) entity = providers.calls.some(call => call.input.list === 'session_start_pages' || call.input.list === 'landing_pages' || call.input.list === 'pages') ? 'pages' : providers.semrush === 'pages' ? 'pages' : previousIntent!.entity === 'overview' ? 'keywords' : previousIntent!.entity;
   if (providers) {
     // Reports of one source side by side, or change that the question asks for: compare whole periods.
     const joined = providers.calls.some(call => call.name === 'page_comparison' || call.input.sort_by === 'change');
     if ((joined || (!comparison.requested && providers.calls.length > 0 && /\b(?:grow\w*|grew|chang\w*|gain\w*|declin\w*|increas\w*|decreas\w*|drop\w*|fell|rose|lost)\b/.test(text) && asksForChange(text))) && !comparison.kind) comparison = withDefaultComparison({ requested: true, kind: null, reason: 'the question asks about change' }, range);
     if (carried && comparison.requested) comparesSources = false;
+    // New and lost links are a list of changes already; without another period, the latest one is shown.
+    if (providers.calls.length && providers.calls.every(call => call.input.list === 'new_and_lost') && !found && !COMPARES.test(text)) comparison = { requested: false, kind: null, reason: 'the list itself shows what is new and lost' };
     // Desktop next to mobile compares devices, not periods.
     if (!comparison.kind && new Set(providers.calls.map(call => call.input.device).filter(Boolean)).size > 1) comparison = { requested: false, kind: null, reason: 'the question compares devices, not periods' };
     // Asked for something only Search Console records: its list is shown, with the reason.
@@ -743,6 +778,9 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   }
   // Backlinks were just discussed and Semrush is named next: its data here has none.
   if (!joins && sources.selected.join() === 'semrush' && previousIntent?.providers?.calls.some(call => call.input.report === 'backlinks') && !namesLinkFigures(text) && text.split(' ').length <= 6) intent.sources.periodGaps.push('Semrush data does not include backlinks. These are its traffic and keyword estimates.');
+  const earlierRange = !prior ? undefined : prior.start === range.start && prior.end === range.end ? previousIntent?.earlierRange : prior;
+  if (earlierRange) intent.earlierRange = earlierRange;
+  if (read.corrections.length) intent.assumption = [`Read ${read.corrections.slice(0, 3).map(item => `“${item.from}” as “${item.to}”`).join(', ')}.`, intent.assumption].filter(Boolean).join(' ');
   if (intent.issue) intent.issue.suggestions = suggestionsFor(intent, options.finalizedThrough, found?.invalid ? range : null);
   if (answerKind === 'unavailable') intent.issue = { kind: 'source_unavailable', suggestions: suggestionsFor(intent, options.finalizedThrough, null) };
   return intent;

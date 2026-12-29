@@ -6,13 +6,15 @@ import { AHREFS_AI_TOOL, GA4_AI_TOOL, PAGE_COMPARISON_TOOL, type ProviderDeckDat
 import { assertNoSemrushData, conversationForAi, SemrushAiError, semrushAiAuthorized } from './provider-access';
 import { callTitle, connectedSources, sourceLabel, type ProviderPlan } from './provider-intent';
 import { asksForPaidData, paidRequestFor } from './paid-request';
-import { GSC_AI_TOOLS, GscToolSession, SEMRUSH_AI_TOOL, ToolInputError, completeToolInput, constrainToolInput, literalNames, aggregateRows, scopeOf, DataSourceError, cutoffDate, retainedSince, primaryToolCalls, semrushPeriodGap, storedSemrushMonth, TOOL_GUIDE, NO_COMPARISON, type BreakdownDeckData, type KeywordDeckData, type KeywordPageDeckData, type Metrics, type MonthRow, type TopicComparisonDeckData, type PageDeckData, type Range, type ResultRow, type SearchPerformanceDeckData, type SemrushDeckData, type ToolOutcome, type WeekRow } from './gsc-ai-tools';
+import { SEMRUSH_LIST_NAME } from './provider-ai-tools';
+import { availableSnapshotPeriods } from './semrush-snapshots';
+import { GSC_AI_TOOLS, GscToolSession, SEMRUSH_AI_TOOL, ToolInputError, completeToolInput, constrainToolInput, literalNames, aggregateRows, scopeOf, DataSourceError, cutoffDate, retainedSince, primaryToolCalls, chooseSemrush, semrushReportsOf, TOOL_GUIDE, NO_COMPARISON, type BreakdownDeckData, type KeywordDeckData, type KeywordPageDeckData, type Metrics, type MonthRow, type TopicComparisonDeckData, type PageDeckData, type Range, type ResultRow, type SearchPerformanceDeckData, type SemrushDeckData, type ToolOutcome, type WeekRow } from './gsc-ai-tools';
 import { loadContext, saveContext } from './ai-context-store';
 import { changeWords, renderNarrative, type Evidence, type NarrativeIssues, type RenderedNarrative } from './ai-evidence';
-import { businessPeriod, comparisonPolicy, describePeriod, formatRange, withDefaultComparison } from './reporting-periods';
+import { businessPeriod, comparisonPolicy, describePeriod, formatRange, wholeMonths, withDefaultComparison } from './reporting-periods';
 import { periodLabel, trendFacts } from './trend-facts';
 import { describeDataset, type DatasetCell, saveDataset, type DatasetColumn, type DatasetDescriptor, type StoredDataset } from './ai-dataset-store';
-import { categoryNames, describeFilters, describeRequest, interpretQuestion, shortRule, type AskIssue, type Entity, type Grain, type QueryIntent, type SourceId } from './query-intent';
+import { categoryNames, describeFilters, describeRequest, interpretQuestion, readableQuestion, shortRule, type AskIssue, type Entity, type Grain, type QueryIntent, type SourceId } from './query-intent';
 import { joinNames, resolveCategory } from './categories';
 import { DEFAULT_CLIENT_ID, loadClientConfig } from './client-config';
 import { countryName } from './country-names';
@@ -148,7 +150,7 @@ function interpretationLines(intent: QueryIntent) {
     `Request: ${intent.description}`,
     `Client: ${intent.client.name}`,
     `Data sources: ${intent.sources.selected.map(id => sourceLabel(client, id)).join(' and ')}`,
-    `Reporting period: ${intent.period.label}, ${intent.period.range.start} to ${intent.period.range.end} (${intent.period.reason})${intent.period.partial ? '; only part of this period has finalized data' : ''}`,
+    intent.period.basis === 'default' && !intent.comparison.requested && intent.sources.selected.join() === 'ahrefs' ? 'Reporting period: the latest measurement, whose date is in the data. No period was specified, so do not mention another one' : `Reporting period: ${intent.period.label}, ${intent.period.range.start} to ${intent.period.range.end} (${intent.period.reason})${intent.period.partial ? '; only part of this period has finalized data' : ''}`,
     `Comparison: ${intent.comparison.requested ? intent.comparison.reason : 'none requested'}`,
   ];
   const filters = describeFilters(intent.filters);
@@ -159,6 +161,9 @@ function interpretationLines(intent: QueryIntent) {
   return lines;
 }
 
+/** Asked for the development over time, of which Semrush data has single months. */
+const COMPARED_WITH_MONTH = /\b(?:with|to|against|vs\.?|versus)\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i;
+const SEMRUSH_HISTORY = /\b(?:trends?|histor\w*|over time|month by month|by month|monthly|evolution|growth|grown?|grew|chang\w*)\b/;
 const SELECTED_PERIOD = 'selected reporting period';
 
 export async function answerWithClaude(input: ClaudeRequest, deps: AskDependencies = {}): Promise<ClaudeAnswer> {
@@ -183,6 +188,8 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   // Follow-ups reuse the data and interpretation of the previous answer (same owner only).
   const prior = input.contextId ? loadContext(input.contextId, input.owner) : null;
 
+  // Misspelled reporting words are read as they were meant; the question itself stays as it was written.
+  const question = readableQuestion(input.prompt, clientId).text;
   // 1. Interpret the question by code: client, sources, period, comparison, filters, sort, count, layout.
   const previousPages = prior ? pagesShown(prior.deck, input.prompt) : [];
   let intent = interpretQuestion(input.prompt, { finalizedThrough: cutoffDate(), prior: prior ? { range: prior.range, intent: prior.intent ?? null, pages: previousPages } : null, clientId });
@@ -200,7 +207,8 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   recordIntent();
 
   // "Export this to Excel": the previous answer with its workbook, without retrieving or asking anything again.
-  if (prior?.deck && EXPORTS.test(input.prompt.toLowerCase()) && input.prompt.split(/\s+/).length <= 14 && !/\b(?:top|keywords|for (?:last|the)|show|compare)\b/i.test(input.prompt)) return exportAnswer(prior.id, prior.deck, prior.outcomes, telemetry, started, now);
+  if (prior?.deck && prior.outcomes.length && asksForFile(question)) return exportAnswer(prior.id, prior.deck, prior.outcomes, telemetry, started, now, question);
+  if (!prior?.deck && asksForFile(question)) return directAnswer(input, { ...intent, clarification: 'There is no answer to export yet. Ask for the figures first, for example “Show the top 20 keywords for last month”, and then ask for the file.', issue: { kind: 'ambiguous', suggestions: ['Show the top 20 keywords for last month', 'Show GA4 organic sessions for last month'] } }, telemetry, prior?.id ?? '', started, now);
 
   // 2. Questions that need no AI: unconnected sources and material ambiguity (no paid request).
   if (intent.answerKind === 'unavailable' || intent.clarification) return directAnswer(input, intent, telemetry, prior?.id ?? '', started, now);
@@ -212,29 +220,38 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
 
   // A stored Semrush snapshot answers only for its own month; without one, the gap is stated, not filled.
   // New data from a paid provider is offered with its price; nothing is requested without the person's confirmation.
-  const refresh = asksForPaidData(input.prompt, intent);
+  const refresh = asksForPaidData(question, intent);
   if (refresh) {
     const paid = await paidRequestFor(refresh, intent);
     if (paid) return directAnswer(input, { ...intent, clarification: `New ${refresh === 'semrush' ? 'Semrush' : 'Ahrefs'} data costs provider units, so a question never requests it. An administrator can request it in the report, under “${refresh === 'semrush' ? 'Semrush' : 'Ahrefs'} data refresh”. The data already available can be used at no cost.`, issue: { kind: 'paid_confirmation', suggestions: [] } }, telemetry, prior?.id ?? '', started, now, paid);
   }
   if (intent.sources.selected.includes('semrush')) {
-    // Asked about Semrush alone without a period: a period carried over from another source does not apply to it.
-    const noPeriodNamed = intent.period.basis === 'conversation' || (intent.period.basis === 'default' && intent.period.reason !== SELECTED_PERIOD);
-    if (noPeriodNamed && intent.sources.selected.length === 1 && await semrushPeriodGap(intent.period.range, intent.sources.semrushSnapshot)) {
-      const stored = await storedSemrushMonth(intent.period.range);
-      if (stored) {
-        const note = `Semrush estimates are not available for ${businessPeriod(intent.period.range)}, so these are for ${stored.label}, the latest month available.`;
-        intent = { ...intent, period: { range: stored.range, label: describePeriod(stored.range), basis: intent.period.basis, reason: 'latest month with Semrush estimates (no period was specified)', partial: false }, assumption: [note, intent.assumption].filter(Boolean).join(' ') };
-        telemetry.context.period = `${intent.period.label} (${intent.period.reason})`; recordIntent();
-      } else {
-        const note = `Semrush estimates are not available for ${businessPeriod(intent.period.range)}, so these are the latest estimates.`;
-        intent = { ...intent, sources: { ...intent.sources, semrushSnapshot: 'latest' }, assumption: [note, intent.assumption].filter(Boolean).join(' ') };
+    // A month named in the question is never replaced. Without one, the latest data counts, or the month under discussion.
+    const alone = intent.sources.selected.length === 1; const reports = semrushReportsOf(intent); const selectedPeriod = intent.period.reason === SELECTED_PERIOD;
+    const named = !(intent.period.basis === 'conversation' || (intent.period.basis === 'default' && !selectedPeriod));
+    // "Compare Semrush traffic with November": November is what the latest data is compared with, not the month shown.
+    const against = alone && intent.period.basis === 'question' && intent.comparison.requested && intent.comparison.kind !== 'custom' && wholeMonths(intent.period.range) === 1 && COMPARED_WITH_MONTH.test(question) && (await availableSnapshotPeriods()).includes(intent.period.range.end.slice(0, 7)) ? intent.period.range : null;
+    const choice = await chooseSemrush(intent.period.range, reports, { snapshot: against ? 'latest' : intent.sources.semrushSnapshot, named, latestFirst: alone && intent.period.basis === 'default' && !selectedPeriod });
+    if ('gap' in choice) {
+      const list = reports.find(report => report !== 'overview' && report !== 'keywords');
+      if (alone) return directAnswer(input, { ...intent, clarification: choice.gap, issue: { kind: 'period_unavailable', suggestions: [...(choice.latest ? [list ? `Show the latest Semrush ${SEMRUSH_LIST_NAME[list].replace(/ data$/, list === 'countries' ? ' performance' : 's')}` : 'Show the latest Semrush keyword rankings'] : []), 'Show the top 10 keywords by clicks for last month'] } }, telemetry, prior?.id ?? '', started, now, await paidRequestFor('semrush', intent));
+      intent.sources = { ...intent.sources, selected: intent.sources.selected.filter(id => id !== 'semrush'), periodGaps: [choice.gap], notes: [] }; recordIntent();
+    } else {
+      const period = choice.range && alone ? { range: choice.range, label: describePeriod(choice.range), basis: intent.period.basis, reason: 'latest month with Semrush estimates (no period was specified)', partial: false } : intent.period;
+      intent = { ...intent, period, sources: { ...intent.sources, semrushSnapshot: choice.snapshot }, assumption: [choice.note, intent.assumption].filter(Boolean).join(' ') || null };
+      if (intent.comparison.requested || SEMRUSH_HISTORY.test(question.toLowerCase())) {
+        const shown = choice.snapshot === 'latest' ? null : period.range.end.slice(0, 7); const custom = against ? against.end.slice(0, 7) : intent.comparison.kind === 'custom' && intent.comparison.custom && wholeMonths(intent.comparison.custom) === 1 ? intent.comparison.custom.end.slice(0, 7) : null;
+        const months = (await availableSnapshotPeriods()).filter(month => month !== shown); const before = shown ? months.filter(month => month < shown).at(-1) : months.at(-1); const target = custom ? months.find(month => month === custom) : before;
+        if (reports.includes('overview')) {
+          if (target) intent.sources.semrushCompare = target;
+          else intent.sources.periodGaps = [...intent.sources.periodGaps, custom ? `Semrush estimates are not available for ${monthName(custom)}, so no comparison is shown.` : 'No earlier Semrush month is available, so no comparison is shown.'];
+          if (SEMRUSH_HISTORY.test(question.toLowerCase())) intent.sources.periodGaps = [...intent.sources.periodGaps, `Semrush estimates are available for ${joinNames([...months, ...(shown ? [shown] : [])].sort().map(monthName).concat(choice.snapshot === 'latest' ? ['the latest data'] : []))} only.`];
+        } else if (!['new', 'lost', 'improved', 'declined'].includes(reports[0])) intent.sources.periodGaps = [...intent.sources.periodGaps, 'This Semrush list is shown for one point in time only, without a comparison.'];
+        // These lists are changes already; nothing else is compared.
+        if (alone) intent.comparison = { requested: false, kind: null, reason: 'Semrush keeps its own lists of changes' };
       }
+      telemetry.context.period = `${intent.period.label} (${intent.period.reason})`; recordIntent();
     }
-    const gap = await semrushPeriodGap(intent.period.range, intent.sources.semrushSnapshot);
-    if (gap && intent.sources.selected.length === 1) return directAnswer(input, { ...intent, clarification: gap, issue: { kind: 'period_unavailable', suggestions: ['Show the latest Semrush keyword rankings', 'Show the top 10 keywords by clicks for last month'] } }, telemetry, prior?.id ?? '', started, now, await paidRequestFor('semrush', intent));
-    if (gap) { intent.sources = { ...intent.sources, selected: intent.sources.selected.filter(id => id !== 'semrush'), periodGaps: [gap], notes: [] }; recordIntent(); }
-    else if (intent.comparison.requested) intent.sources.periodGaps.push('Semrush estimates are shown for one month only, without a comparison.');
   }
 
   // 3. Retrieve the primary data deterministically, before Claude is involved.
@@ -243,7 +260,7 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   let reuse = false; let primaryKey = ''; let planned = false;
   // The question contains something code did not understand: Claude plans the retrieval.
   let planGap: AiGap | null = null;
-  const openEnded = OPEN_ENDED.test(input.prompt.toLowerCase()) && intent.answerKind !== 'ranking' && intent.answerKind !== 'report' && intent.sources.selected.join() === 'gsc' && !intent.providers;
+  const openEnded = OPEN_ENDED.test(question.toLowerCase()) && intent.answerKind !== 'ranking' && intent.answerKind !== 'report' && intent.sources.selected.join() === 'gsc' && !intent.providers;
   if (!semrushToClaude && intent.sources.selected.includes('semrush')) { if (intent.unresolved.words.length) { intent = readLiterally(intent); recordIntent(); } }
   else if (intent.unresolved.words.length || openEnded || deps.planWithClaude) {
     if (!aiConfigured) planGap = 'not_configured';
@@ -295,7 +312,7 @@ export async function answerWithClaude(input: ClaudeRequest, deps: AskDependenci
   if (planGap) return withoutClaude(planGap);
 
   // 4. Questions answered completely by the calculated data need no paid request.
-  if (!deps.alwaysAskClaude && !needsClaude(input.prompt, intent)) return finish('', false);
+  if (!deps.alwaysAskClaude && !needsClaude(question, intent)) return finish('', false);
   // Only Semrush figures, or pages chosen from them: there is nothing Claude may read.
   if (![...(reuse ? prior!.outcomes : []), ...session.outcomes].some(mayBeSent) || (!semrushToClaude && intent.filters.pages?.length && prior?.outcomes.some(item => !mayBeSent(item)))) return withoutClaude('semrush');
   if (!aiConfigured) return withoutClaude('not_configured');
@@ -704,12 +721,19 @@ function directAnswer(input: ClaudeRequest, intent: QueryIntent, telemetry: Clau
   return { deck, text: answer, datasets: [], telemetry, contextId };
 }
 
-const EXPORTS = /\b(?:export|download|save|put|send)\b[^.?!]*\b(?:excel|xlsx|spreadsheet|workbook)\b/;
+const FILE = /\b(?:excel|xlsx?|spreadsheet|workbook|csv|pdf|power ?point|pptx?)\b/;
+/** "Export this to Excel", "give me this as a PDF": the previous answer as a file, not a new question. */
+export function asksForFile(question: string): boolean {
+  const text = question.toLowerCase(); if (!FILE.test(text) || text.split(/\s+/).length > 14 || /\b(?:top|keywords|for (?:last|the)|compare|show (?!(?:me )?(?:this|that|it|these|those|them)\b))\b/.test(text)) return false;
+  return /\b(?:export|download|save|convert|turn)\b/.test(text) || (/\b(?:put|send|give|get|want|need|make|create|have|show|share|as|in|to)\b/.test(text) && /\b(?:this|that|it|these|those|them|the (?:table|report|answer|results?|data|same))\b/.test(text));
+}
 /** The previous answer again, with its tables ready as one Excel workbook. */
-function exportAnswer(contextId: string, shown: ResolvedDeck, outcomes: readonly ToolOutcome[], telemetry: ClaudeTelemetry, started: number, now: () => number): ClaudeAnswer {
+function exportAnswer(contextId: string, shown: ResolvedDeck, outcomes: readonly ToolOutcome[], telemetry: ClaudeTelemetry, started: number, now: () => number, question = ''): ClaudeAnswer {
   telemetry.durationMs = now() - started; telemetry.context = { ...telemetry.context, reusedFrom: contextId, answeredFromContext: true };
+  const other = question.toLowerCase().match(/\b(?:csv|pdf|power ?point|pptx?)\b/)?.[0]; const format = !other || /\b(?:excel|xlsx?)\b/i.test(question) ? null : other === 'csv' ? 'CSV' : other === 'pdf' ? 'PDF' : 'PowerPoint';
   const tables = (shown.layout?.primary ?? []).filter(index => shown.slides[index]?.type === 'data_table').length;
   const answer = `The Excel file with ${tables === 1 ? 'the table' : `all ${tables} tables`} of “${shown.subtitle || shown.title}” is ready to download. It has one sheet per table and a sheet with the sources and periods.`;
+  if (format) { const answer = `“${shown.subtitle || shown.title}” is ready to export. Choose ${format} in the Export menu of this answer.`; return { deck: { ...shown, answer, findings: [], recommendations: [], notice: undefined, assumption: undefined }, text: answer, datasets: orderedDatasets(outcomes).filter(dataset => [...(shown.datasets?.result ?? []), ...(shown.datasets?.full ?? [])].includes(dataset.id)).map(dataset => describeDataset(dataset)), telemetry, contextId }; }
   const deck: ResolvedDeck = { ...shown, answer, exportReady: true, findings: [], recommendations: [], notice: undefined, assumption: undefined };
   const wanted = new Set([...(shown.datasets?.result ?? []), ...(shown.datasets?.full ?? [])]);
   return { deck, text: answer, datasets: orderedDatasets(outcomes).filter(dataset => wanted.has(dataset.id)).map(dataset => describeDataset(dataset)), telemetry, contextId };
@@ -945,7 +969,10 @@ function resultTable(dataset: StoredDataset, sortBy: string | null, note?: strin
 }
 
 export function buildDeck(outcomes: readonly ToolOutcome[], narrative: NarrativeInput, prompt: string, grain: Grain, ungrounded: string[] = [], options: DeckOptions = {}): ResolvedDeck {
-  const intent = options.intent ?? null;
+  // Answered with the latest data of one source: the answer shows its own date, not the period searches would be shown for.
+  const given = options.intent ?? null; const newest = Boolean(given) && outcomes.length > 0 && allSources(outcomes).length === 1 && outcomes.every(outcome => (outcome.tool === 'semrush_snapshot' && (outcome.input as { snapshot?: string }).snapshot === 'latest') || (outcome.tool === 'ahrefs_report' && (outcome.input as { latest?: boolean }).latest === true));
+  const span = newest ? { start: outcomes.map(outcome => outcome.range.start).sort()[0], end: outcomes.map(outcome => outcome.range.end).sort().at(-1)! } : null;
+  const intent = given && span ? { ...given, period: { ...given.period, range: span, label: describePeriod(span), reason: 'latest available data', partial: false } } : given;
   const search = [...outcomes].reverse().find(outcome => outcome.deckData?.kind === 'search_performance');
   const primaryOutcome = search ?? outcomes[0];
   const range = intent?.period.range ?? primaryOutcome.range;
@@ -1052,7 +1079,8 @@ export function buildDeck(outcomes: readonly ToolOutcome[], narrative: Narrative
       notices.push(...data.notices.filter(note => /can still change|estimated these figures|could not be added|could not be reached|were compared with GA4|includes data up to/i.test(note)));
     } else if (data?.kind === 'semrush_snapshot') {
       if (joined) { const sample = outcome.datasets[0]; if (sample?.rows.length) add('supporting', resultTable(sample, null)); continue; }
-      const aggregate: ResolvedSlide = { ...section, type: 'data_table', title: 'Semrush estimates', subtitle: data.period ? monthName(data.period) : `Updated ${dayLabel(data.retrievedAt)}`, columns: [{ key: 'metric', label: 'Metric', type: 'text', width: 'label' }, { key: 'value', label: 'Estimate', type: 'number' }], totalRows: data.aggregate.length, rows: data.aggregate.map(item => ({ metric: item.label.replace(/ \(Semrush\)| \(Semrush estimate\)/, ''), value: item.value })), note: 'Third-party estimates from Semrush; not comparable with Search Console clicks.' };
+      const than = data.comparedWith; const change = (item: typeof data.aggregate[number]) => (item.value !== null && item.previous != null ? item.value - item.previous : null);
+      const aggregate: ResolvedSlide = { ...section, type: 'data_table', title: 'Semrush estimates', subtitle: data.period ? monthName(data.period) : data.reportedAt ? `Semrush data of ${dayLabel(data.reportedAt)}` : `Updated ${dayLabel(data.retrievedAt)}`, columns: [{ key: 'metric', label: 'Metric', type: 'text', width: 'label' }, { key: 'value', label: than ? (data.period ? monthName(data.period) : 'Latest') : 'Estimate', type: 'number' }, ...(than ? [{ key: 'previous', label: than, type: 'number' as const }, { key: 'change', label: 'Change', type: 'number' as const }] : [])], totalRows: data.aggregate.length, rows: data.aggregate.map(item => ({ metric: item.label.replace(/ \(Semrush\)| \(Semrush estimate\)/, ''), value: item.value, ...(than ? { previous: item.previous ?? null, change: change(item) } : {}) })), note: 'Third-party estimates from Semrush; not comparable with Search Console clicks.' };
       const sample = outcome.datasets[0];
       const keywordsAsked = (outcome.input as { report?: string }).report === 'keywords';
       if (keywordsAsked && sample) { add('primary', resultTable(sample, null)); add('supporting', aggregate); }
@@ -1148,6 +1176,7 @@ function fallbackAnswer(kind: string, outcomes: readonly ToolOutcome[], intent: 
   if (ranked && ranked.deckData && 'top' in ranked.deckData && !ranked.deckData.top.length) return `No ${ranked.deckData.kind === 'keyword_rankings' ? 'keywords' : 'pages'} matched this request in ${businessPeriod(ranked.range)}.`;
   if (breakdown?.rows.length) return `${breakdown.rows[0].label} leads with ${n0(breakdown.rows[0].clicks)} clicks (${breakdown.rows[0].clickShare.toFixed(1)}% of clicks).`;
   const semrush = outcomes.find(outcome => outcome.deckData?.kind === 'semrush_snapshot')?.deckData as SemrushDeckData | undefined;
+  const estimates = outcomes.map(outcome => (outcome.deckData?.kind === 'semrush_snapshot' ? providerSentence(outcome) : null)).filter(Boolean); if (estimates.length) return `${estimates.join(' ')} These are third-party estimates.`;
   if (semrush) return 'Here are the Semrush estimates. Semrush values are third-party estimates and are not comparable with Search Console clicks.';
   return 'Here are the results for your question.';
 }

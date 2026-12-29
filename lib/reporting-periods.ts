@@ -73,7 +73,7 @@ export function formatRange(range: Range) {
 
 export function describePeriod(range: Range) {
   if (isFullCalendarMonth(range)) { const start = parse(range.start); return `${MONTHS[start.getUTCMonth()]} ${start.getUTCFullYear()} (${formatRange(range)})`; }
-  return `${formatRange(range)} (${dayCount(range)} days)`;
+  const days = dayCount(range); return `${formatRange(range)} (${days} day${days === 1 ? '' : 's'})`;
 }
 
 export function resolveComparison(range: Range, kind: ComparisonKind, custom?: Partial<Range>): ResolvedComparison | null {

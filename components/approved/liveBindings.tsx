@@ -1,6 +1,7 @@
 ﻿'use client';
 import { countryName } from '@/lib/country-names';
 import { useEffect, useRef, useState } from 'react';
+import { semrushDates, semrushDay } from '@/lib/semrush-dates'
 import { longDate, searchMetrics, type Filters, type Metric, type Report } from './reportData';
 import { isHighImpressionLowCtr, lowCtrCriteria } from '@/lib/low-ctr';
 import type { DataStatus } from '@/lib/data-status';
@@ -272,12 +273,7 @@ type SemrushSnapshotResponse = {
 /** A value the snapshot does not contain is not zero. */
 const figure = (row: Record<string, unknown>, ...names: string[]) => { const raw = names.map(name => row[name]).find(value => value !== undefined && value !== null && value !== ''); return raw === undefined ? Number.NaN : Number(raw); };
 /** The day Semrush gives for a row: "date" of a country or month, "timestamp" (seconds) of a keyword. Not every list has one. */
-export const semrushDay = (row: Record<string, unknown>) => { const digits = String(row.date ?? '').replace(/-/g, ''); const seconds = Number(row.timestamp); return /^\d{8}$/.test(digits) ? Date.parse(`${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`) : seconds > 1e9 ? Math.floor(seconds / 86_400) * 86_400_000 : Number.NaN; };
-/** What the dates of a list of the latest data are; without dates of its own, the day it was retrieved. */
-export function semrushDates(rows: Record<string, unknown>[], retrievedAt: string, keywords = false) {
-  const days = rows.map(semrushDay).filter(Number.isFinite); const day = (value: number) => longDate(new Date(value).toISOString().slice(0, 10)); const first = day(days.length ? Math.min(...days) : Date.parse(retrievedAt)); const last = days.length ? day(Math.max(...days)) : first;
-  return !days.length ? `Latest data available on ${first}.` : `${keywords ? 'Semrush last checked these keywords' : 'Semrush data'} ${first === last ? `${keywords ? 'on' : 'of'} ${first}` : `${keywords ? 'between' : 'from'} ${first} ${keywords ? 'and' : 'to'} ${last}`}.`;
-}
+export { semrushDates, semrushDay }
 const monthName = (value: string) => new Date(`${value}-01T00:00:00Z`).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
 /** Snapshots are saved copies. Only a snapshot retrieved by a confirmed request in this view counts as live. */
 export function semrushStatus(source: Pick<SemrushSnapshotResponse['periods'][number], 'snapshotType' | 'reportingPeriod' | 'retrievedAt' | 'oldestRetrievedAt'>[], liveAt: string | null): DataStatus {

@@ -69,6 +69,7 @@
     "test:source-aware-ask": "tsx scripts/test-source-aware-ask.ts",
     "test:claude": "tsx scripts/test-claude-poc.ts",
     "test:ask-routing": "tsx scripts/test-ask-routing.tsx",
+    "test:ask-sources": "tsx scripts/test-ask-all-sources.ts",
     "test:claude-accuracy": "tsx scripts/test-claude-accuracy.tsx",
     "test:claude-functional": "tsx scripts/test-claude-functional.tsx",
     "test:gsc-reporting": "tsx scripts/test-gsc-reporting.ts",

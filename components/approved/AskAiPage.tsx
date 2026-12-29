@@ -5,14 +5,14 @@ import { ArrowLeft, ArrowUp, LoaderCircle, Pencil, RotateCcw } from 'lucide-reac
 import { LeadWalnutLogo } from '../BrandLogo';
 import { MicButton, SpeakerToggle, StopSpeakingButton, deckSummaryForSpeech, speak, stopSpeaking, useVoiceInput } from '../VoiceInput';
 import { AskAiAnswer } from './AskAiAnswer';
+import { askFailure, type AskFailure } from '@/lib/ask-problem';
 import type { ResolvedDeck } from '@/lib/report-types';
 import type { DatasetDescriptor } from '@/lib/ai-dataset-store';
 
 type Turn = { id: number; question: string; status: 'loading' | 'done' | 'error'; deck?: ResolvedDeck; datasets?: DatasetDescriptor[]; contextId?: string | null; problem?: Problem };
 /** What went wrong, in words for the reader; `suggestions` are questions that work. */
-type Problem = { message: string; title: string; suggestions: string[] };
+type Problem = AskFailure;
 
-const PROBLEM_TITLE: Record<string, string> = { ambiguous: 'A little more detail', data_source: 'Data source not reachable', busy: 'One moment', signed_out: 'Signed out', internal: 'Answer not ready' };
 const CONNECTION: Problem = { title: 'No connection', message: 'The question could not be sent. Check your internet connection, then try again.', suggestions: [] };
 
 const SUGGESTIONS = [
@@ -63,10 +63,9 @@ export function AskAiPage({ onBack, sources }: { onBack: () => void; sources?: {
     setPrompt(''); setHeardByVoice(false);
     try {
       const response = await fetch('/api/claude/ask', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: question, conversation, contextId: previous?.contextId ?? null }) });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const kind = typeof body.kind === 'string' ? body.kind : response.status === 401 ? 'signed_out' : response.status === 503 ? 'busy' : 'internal';
-        setTurns(items => items.map(turn => turn.id === id ? { id, question, status: 'error', problem: { title: PROBLEM_TITLE[kind] ?? PROBLEM_TITLE.internal, message: body.error || 'The answer could not be prepared. Your question is kept, so you can try again.', suggestions: Array.isArray(body.suggestions) ? body.suggestions : [] } } : turn));
+      const text = await response.text(); let body: any = null; try { body = JSON.parse(text); } catch { /* not an answer of the dashboard */ }
+      if (!response.ok || !body?.deck) {
+        setTurns(items => items.map(turn => turn.id === id ? { id, question, status: 'error', problem: askFailure(response.status, text, response.headers.get('cf-ray')) } : turn));
         return;
       }
       setTurns(items => items.map(turn => turn.id === id ? { id, question, status: 'done', deck: body.deck, datasets: Array.isArray(body.datasets) ? body.datasets : [], contextId: typeof body.contextId === 'string' && body.contextId ? body.contextId : previous?.contextId ?? null } : turn));
@@ -143,6 +142,7 @@ function ProblemMessage({ problem, busy, onRetry, onEdit, onAsk }: { problem: Pr
   return <div role="alert" data-problem className="max-w-[760px] rounded-xl bg-[#f6f8f6] px-4 py-3.5">
     <p className="text-[15px] font-semibold text-ink">{problem.title}</p>
     <p className="mt-0.5 text-[14.5px] leading-6 text-[#3c5048]">{problem.message}</p>
+    {problem.reference && <p className="mt-0.5 text-[12.5px] leading-5 text-muted">{problem.reference}</p>}
     <div className="mt-3 flex flex-wrap gap-2">
       <button type="button" disabled={busy} onClick={onRetry} className={button}><RotateCcw size={14} aria-hidden="true" /> Try again</button>
       <button type="button" onClick={onEdit} className={button}><Pencil size={14} aria-hidden="true" /> Edit question</button>

@@ -10,7 +10,7 @@ const snapshot = (id: string) => ({ client: 'fortinet', domain: 'fortinet.com', 
 async function main() {
   const root = process.cwd(); const empty = mkdtempSync(path.join(tmpdir(), 'semrush-period-')); process.chdir(empty)
   try {
-    Object.assign(process.env, { SHARED_STORAGE: 'off', SEMRUSH_SNAPSHOT_JSON: JSON.stringify([snapshot('2026-09'), snapshot('2026-11'), snapshot('current')]), AI_PRIMARY_PROVIDER: '' })
+    Object.assign(process.env, { SHARED_STORAGE: 'off', SEMRUSH_SNAPSHOT_JSON: JSON.stringify([snapshot('2026-09'), snapshot('2026-11')]), AI_PRIMARY_PROVIDER: '' })
     globalThis.fetch = (async () => { throw new Error('No request may be made.') }) as typeof fetch
     const { storedSemrushMonth } = await import('../lib/gsc-ai-tools'); const { answerWithClaude } = await import('../lib/anthropic-ask'); const { interpretQuestion } = await import('../lib/query-intent'); const { saveContext } = await import('../lib/ai-context-store')
     const month = async (start: string, end: string) => (await storedSemrushMonth({ start, end }))?.range.start
@@ -32,6 +32,8 @@ async function main() {
     for (const answer of [carried, same]) {
       const text = JSON.stringify([answer.deck.assumption, answer.deck.answer, answer.deck.notice]); assert.doesNotMatch(text, /[Rr]anked by clicks|ranking by impressions|CTR/); assert.match(text, /in the order Semrush supplied them/)
     }
+    process.env.SEMRUSH_SNAPSHOT_JSON = JSON.stringify([snapshot('2026-09'), snapshot('2026-11'), snapshot('current')]); const newest = await ask('Show Semrush keyword rankings', 'Show the top 10 keywords for October 2026'); assert.match(newest.deck.assumption ?? '', /not available for October 2026, so these are the latest estimates/, 'the latest data comes before another month')
+    const kept = await ask('Show Semrush keyword rankings', 'Show the top 10 keywords for November 2026'); assert.deepEqual(kept.deck.range, { from: '2026-11-01', to: '2026-11-30' }, 'the month under discussion, when it is stored')
     process.env.SEMRUSH_SNAPSHOT_JSON = JSON.stringify([snapshot('current')]); const latest = await ask('Show Semrush keyword rankings', 'Show the top 10 keywords for October 2026')
     assert.match(latest.deck.assumption ?? '', /not available for October 2026, so these are the latest estimates/); assert.equal(latest.deck.answerKind, 'ranking')
     assert.match(intentOf('Show the top 10 keywords').assumption ?? '', /Ranked by clicks/, 'Search Console lists are still described by their order')
