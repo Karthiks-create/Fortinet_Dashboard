@@ -21,7 +21,7 @@ async function semrush() {
 
 async function main() {
   const [store, provider] = await Promise.all([startFakeUpstash(), semrush()])
-  const snapshots = await import('../lib/semrush-snapshots'); const { validateSnapshot, splitSnapshot, storeParts, semrushStock, semrushKeepUntil, resetSharedSnapshots } = snapshots; const { retrieveSemrush, semrushRefreshStatus, semrushDatasets, semrushCost, semrushParams } = await import('../lib/semrush-live-service'); const { confirmSemrushBalance, semrushLedger } = await import('../lib/semrush-budget'); const { keyPrint, setSemrushKeyForTests } = await import('../lib/semrush-balance'); const access = await import('../lib/provider-access')
+  const snapshots = await import('../lib/semrush-snapshots'); const { validateSnapshot, splitSnapshot, storeParts, semrushStock, semrushKeepUntil, resetSharedSnapshots } = snapshots; const { retrieveSemrush, semrushRefreshStatus, semrushDatasets, semrushCost, semrushParams } = await import('../lib/semrush-live-service'); const { confirmSemrushBalance, semrushLedger, semrushLimits } = await import('../lib/semrush-budget'); const { keyPrint, setSemrushKeyForTests } = await import('../lib/semrush-balance'); const access = await import('../lib/provider-access')
   const only = (...items: unknown[]) => { environment.SEMRUSH_SNAPSHOT_JSON = JSON.stringify(items) }
 
   await test('Each part ends 30 days after its own retrieval; a newer part does not extend an older one', async () => {
@@ -47,7 +47,7 @@ async function main() {
     assert.equal(semrushCost('resource_organic', '2026-10'), 250); assert.throws(() => semrushCost('resource_rank_history', '2026-10'), /latest data/); assert.equal(semrushParams('resource_organic_lost', null).display_positions, 'lost'); assert.equal('database' in semrushParams('domain_ranks', null), false)
   })
   await test('Another key than the approved one: nothing is sent, and the reason is named', async () => {
-    Object.assign(environment, Object.fromEntries(flags.map(name => [name, 'true'])), { SEMRUSH_API_KEY: 'semrtk-invented-UDW8', SEMRUSH_MCP_URL: `${provider.url}/mcp` }); await semrushLedger.init([]); const status = await semrushRefreshStatus(); assert.equal(status.enabled, false); assert.match(status.reason!, /not the one approved/); assert.deepEqual([status.monthlyLimit, status.dailyLimit, status.perRequest], [5000, 2500, 1200])
+    Object.assign(environment, Object.fromEntries(flags.map(name => [name, 'true'])), { SEMRUSH_API_KEY: 'semrtk-invented-UDW8', SEMRUSH_MCP_URL: `${provider.url}/mcp` }); await semrushLedger.init([]); const status = await semrushRefreshStatus(); assert.equal(status.enabled, false); assert.match(status.reason!, /not the one approved/); assert.deepEqual([status.monthlyLimit, status.dailyLimit, status.perRequest], [semrushLimits().monthly, 2500, 1200])
     await assert.rejects(retrieveSemrush({ report: 'domain_rank', confirmedUnits: 10 }), kind('budget')); assert.equal(provider.paid.length, 0)
   })
   await test('With a confirmed balance: one request, stored with its end, reused; a balance that does not fit stops everything', async () => {

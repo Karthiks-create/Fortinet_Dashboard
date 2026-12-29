@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { sharedKey, sharedStoreEnabled } from './shared-store';
 import { balanceGuard, balanceStatus, confirmBalance, expectedBalance, semrushKeyProblem, type BalanceInput, type BalanceStatus } from './semrush-balance';
-import { createUnitLedger, unitLimit, UnitBudgetError } from './unit-ledger';
+import { createUnitLedger, unitLimit, unitMonth, UnitBudgetError } from './unit-ledger';
 
 /**
  * Unit budget for paid Semrush requests, in the shared store (rules: lib/unit-ledger.ts).
  *
- * The limits are 5,000 units a month, 2,500 a day and 1,200 for one request; the environment can only
+ * The limits are 5,000 units a month (10,000 in December 2026, as approved), 2,500 a day and 1,200 for one request; the environment can only
  * set lower ones, and 0 blocks. Without the shared store nothing paid is sent, on a hosted server and on a computer alike.
  * Semrush does not report units used per month but the units left in the account, and version 4 of its API has
  * no request for them. An administrator confirms them; lib/semrush-balance.ts has the rules.
@@ -16,7 +16,9 @@ export class SemrushBudgetError extends UnitBudgetError {
   constructor(reason: string, message = 'No further paid Semrush requests can be made at the moment.') { super(reason, message); this.name = 'SemrushBudgetError'; }
 }
 const atMost = (name: string, maximum: number) => Math.min(unitLimit(name, maximum), maximum);
-export const semrushLimits = () => { const perRequest = atMost('SEMRUSH_MAX_UNITS_PER_REQUEST', 1_200); return { monthly: atMost('SEMRUSH_MONTHLY_UNIT_LIMIT', 5_000), daily: atMost('SEMRUSH_DAILY_UNIT_LIMIT', 2_500), perRequest, perInteraction: perRequest }; };
+/** Months with another approved limit. Every other month keeps the usual one. */
+const MONTHLY: Record<string, number> = { '2026-12': 10_000 };
+export const semrushLimits = (month = unitMonth()) => { const perRequest = atMost('SEMRUSH_MAX_UNITS_PER_REQUEST', 1_200); return { monthly: atMost('SEMRUSH_MONTHLY_UNIT_LIMIT', MONTHLY[month] ?? 5_000), daily: atMost('SEMRUSH_DAILY_UNIT_LIMIT', 2_500), perRequest, perInteraction: perRequest }; };
 const fail = (reason: string, message?: string) => new SemrushBudgetError(reason, message);
 export const semrushLedgerKey = () => sharedKey('semrush', 'ledger');
 export const semrushLedger = createUnitLedger({ provider: 'Semrush', key: semrushLedgerKey, initCommand: 'npm run semrush:budget -- init', limits: semrushLimits, error: SemrushBudgetError, guard: balanceGuard(fail) });

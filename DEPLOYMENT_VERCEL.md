@@ -68,7 +68,7 @@ Optional, each after its own approval:
 | `SEMRUSH_LIVE_RETRIEVAL_ENABLED`, `SEMRUSH_LIVE_RETRIEVAL_AUTHORIZED`, `SEMRUSH_METERED_REQUESTS_ENABLED`, `SEMRUSH_METERED_REQUESTS_AUTHORIZED` | All `true` | Paid Semrush requests by an administrator, after a confirmation. Needs the unit ledger, `ADMIN_REFRESH_PASSWORD` and a balance the administrator has just confirmed |
 | `SEMRUSH_MINIMUM_RESERVE` | `20000` | Units that stay for other projects. This is the default, and only a higher value has an effect |
 | `SEMRUSH_EXTENDED_RETENTION_DAYS`, `SEMRUSH_AI_ACCESS_AUTHORIZED` | Leave empty | Only with Semrush's written consent, see `SEMRUSH_AND_AI.md` |
-| `SEMRUSH_MONTHLY_UNIT_LIMIT`, `SEMRUSH_DAILY_UNIT_LIMIT`, `SEMRUSH_MAX_UNITS_PER_REQUEST` | `5000`, `2500`, `1200` | These are also the defaults and the highest values; `0` refuses every request |
+| `SEMRUSH_MONTHLY_UNIT_LIMIT`, `SEMRUSH_DAILY_UNIT_LIMIT`, `SEMRUSH_MAX_UNITS_PER_REQUEST` | Empty, `2500`, `1200` | The monthly limit is 5,000, or the one approved for the month in `lib/semrush-budget.ts`. These are the highest values; `0` refuses every request |
 | `CRON_SECRET` | Random, at least 32 characters | Protects the scheduled updates |
 | `DATA_REFRESH_SCHEDULE_ENABLED` | `true` | Scheduled updates of free data |
 | `DATA_REFRESH_PAID_JOBS_AUTHORIZED` | `true` | Paid scheduled jobs. Also needs `approvedUnits` per job in `config/refresh-schedule.json` |
