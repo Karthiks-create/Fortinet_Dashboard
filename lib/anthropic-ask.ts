@@ -1,3 +1,4 @@
+import { positionRangeText, RANK_GROUPS } from './ranking-metrics';
 import type Anthropic from '@anthropic-ai/sdk';
 import { BudgetBlockedError, InteractionBudget, assertRealLedgerIsForRealRequests, assertLedgerReady, budgetSnapshot, classifyAnthropicFailure, reserveAnthropicCall, settleAnthropicCall } from './anthropic-budget';
 import { logDataQuality } from './data-quality';
@@ -1056,7 +1057,8 @@ export function buildDeck(outcomes: readonly ToolOutcome[], narrative: Narrative
         if (both || intent.sort.direction === 'desc') add('primary', table('Moved up in ranking', move.up, move.improved));
         if (both || intent.sort.direction === 'asc') add('primary', table('Moved down in ranking', move.down, move.declined));
       } else if (keywords && kind === 'distribution') {
-        add('primary', { ...section, type: 'data_table', title: 'Keywords by average position', columns: [{ key: 'band', label: 'Average position', type: 'text', width: 'label' }, { key: 'keywords', label: 'Keywords', type: 'integer' }, { key: 'share', label: 'Share', type: 'percent' }], totalRows: data.buckets.length, rows: data.buckets.map(bucket => ({ band: bucket.bucket, keywords: bucket.count, share: data.matching ? (bucket.count / data.matching) * 100 : 0 })), note: `${n0(data.matching)} keywords${data.filters.length ? ` matching: ${data.filters.join('; ')}` : ''}; ${n0(data.exactPositionOne)} at exact position 1. Anonymized queries are not included.` });
+        const buckets = shownBuckets(data);
+        add('primary', { ...section, type: 'data_table', title: 'Keywords by average position', columns: [{ key: 'band', label: 'Average position', type: 'text', width: 'label' }, { key: 'keywords', label: 'Keywords', type: 'integer' }, { key: 'share', label: 'Share', type: 'percent' }], totalRows: buckets.length, rows: buckets.map(bucket => ({ band: bucketLabel(bucket.bucket), keywords: bucket.count, share: data.matching ? (bucket.count / data.matching) * 100 : 0 })), note: `${n0(data.matching)} keywords${data.filters.length ? ` matching: ${data.filters.join('; ')}` : ''}; ${n0(data.exactPositionOne)} at exact position 1. Anonymized queries are not included.` });
       } else if (!keywords && intent?.bothDirections && data.comparison && outcome.comparison) {
         // Gainers and losers both asked for: two tables of the requested size, ranked by absolute click change.
         const n = intent.limit ?? 10;
@@ -1065,8 +1067,8 @@ export function buildDeck(outcomes: readonly ToolOutcome[], narrative: Narrative
         add('primary', table(`Top ${n} pages gaining clicks`, data.gainers, data.gainingPages));
         add('primary', table(`Top ${n} pages losing clicks`, data.losers, data.losingPages));
       } else if (result) add(kind === 'report' && !keywords ? 'supporting' : 'primary', resultTable(result, data.sortBy));
-      if (keywords && data.distributionIncluded && kind !== 'distribution') add('charts', { ...section, type: 'share_chart', title: 'Keywords by average position', subtitle: `${n0(data.matching)} matching keywords, ${describePeriod(outcome.range)}.`, chart: 'bar', valueLabel: 'Keywords', unit: 'count', rows: data.buckets.map(bucket => ({ label: `Positions ${bucket.bucket}`, value: bucket.count, share: data.matching ? (bucket.count / data.matching) * 100 : 0 })) });
-      if (keywords && kind === 'distribution') add('charts', { ...section, type: 'share_chart', title: 'Keywords by average position', subtitle: describePeriod(outcome.range), chart: 'bar', valueLabel: 'Keywords', unit: 'count', rows: data.buckets.map(bucket => ({ label: `Positions ${bucket.bucket}`, value: bucket.count, share: data.matching ? (bucket.count / data.matching) * 100 : 0 })) });
+      if (keywords && data.distributionIncluded && kind !== 'distribution') add('charts', { ...section, type: 'share_chart', title: 'Keywords by average position', subtitle: `${n0(data.matching)} matching keywords, ${describePeriod(outcome.range)}.`, chart: 'bar', valueLabel: 'Keywords', unit: 'count', rows: data.buckets.map(bucket => ({ label: bucketLabel(bucket.bucket), value: bucket.count, share: data.matching ? (bucket.count / data.matching) * 100 : 0 })) });
+      if (keywords && kind === 'distribution' && shownBuckets(data).length > 1) add('charts', { ...section, type: 'share_chart', title: 'Keywords by average position', subtitle: describePeriod(outcome.range), chart: 'bar', valueLabel: 'Keywords', unit: 'count', rows: shownBuckets(data).map(bucket => ({ label: bucketLabel(bucket.bucket), value: bucket.count, share: data.matching ? (bucket.count / data.matching) * 100 : 0 })) });
       // The chart shows exactly the records in the table, by the requested metric.
       const chartable = ['clicks', 'impressions', 'ctr', 'click_change'].includes(data.sortBy) && data.top.length > 1 && data.top.length <= 25 && kind !== 'distribution' && !(intent?.bothDirections && !keywords);
       if (chartable && result) {
@@ -1148,6 +1150,15 @@ function longPeriods(data: SearchPerformanceDeckData, unit: 'quarter' | 'year'):
   });
 }
 
+/** "How many keywords are in the top 10?" is answered with the count of exactly that range. A threshold overlaps with smaller ones, so it is called cumulative. */
+function positionFilter(intent: QueryIntent | null): ((count: number, period: string) => string) | null {
+  const { positionMin: from, positionMax: to } = intent?.filters ?? { positionMin: null, positionMax: null }; if (!intent?.wantsDistribution || (from === null && to === null)) return null;
+  const range = positionRangeText(from, to); const wide = range.includes('(cumulative)');
+  return (count, period) => `${n0(count)} keywords had an average position ${from === to ? `of exactly ${to}` : to === null ? `of ${range}` : `of ${range.replace(' (cumulative)', '')}`} in ${period}.${wide ? ` This is a cumulative count: it includes every keyword at position ${to} or better.` : ''}`;
+}
+const bucketLabel = (range: string) => RANK_GROUPS.find(group => group.range === range)?.label ?? range;
+/** Asked for a range of positions, the groups outside it are not empty but not asked for, so they are left out. */
+const shownBuckets = (data: KeywordDeckData) => (data.filters.some(text => text.startsWith('Average position')) ? data.buckets.filter(bucket => bucket.count > 0) : data.buckets);
 function fallbackAnswer(kind: string, outcomes: readonly ToolOutcome[], intent: QueryIntent | null): string {
   if (outcomes.some(isProvider) || outcomes.some(outcome => outcome.deckData?.kind === 'provider_report')) {
     // Several lists of one report share its key figures, which are said once.
@@ -1192,7 +1203,7 @@ function fallbackAnswer(kind: string, outcomes: readonly ToolOutcome[], intent: 
   }
   const breakdown = outcomes.find(outcome => outcome.deckData?.kind === 'breakdown')?.deckData as BreakdownDeckData | undefined;
   const spread = outcomes.find(outcome => outcome.deckData?.kind === 'keyword_rankings');
-  if (spread && kind === 'distribution') { const data = spread.deckData as KeywordDeckData; const top = [...data.buckets].sort((a, b) => b.count - a.count)[0]; if (top && data.matching) return `${n0(data.matching)} keywords appeared in search results in ${businessPeriod(spread.range)}. The largest group, ${n0(top.count)} (${((top.count / data.matching) * 100).toFixed(1)}%), has an average position of ${top.bucket}.`; }
+  if (spread && kind === 'distribution') { const data = spread.deckData as KeywordDeckData; const top = [...data.buckets].sort((a, b) => b.count - a.count)[0]; const within = positionFilter(intent); if (within) return within(data.matching, businessPeriod(spread.range)); if (top && data.matching) return `${n0(data.matching)} keywords appeared in search results in ${businessPeriod(spread.range)}. The largest group, ${n0(top.count)} (${((top.count / data.matching) * 100).toFixed(1)}%), is in ${bucketLabel(top.bucket).toLowerCase()} by average position.`; }
   if (ranked && ranked.deckData && 'top' in ranked.deckData && !ranked.deckData.top.length) return `No ${ranked.deckData.kind === 'keyword_rankings' ? 'keywords' : 'pages'} matched this request in ${businessPeriod(ranked.range)}.`;
   if (breakdown?.rows.length) return `${breakdown.rows[0].label} leads with ${n0(breakdown.rows[0].clicks)} clicks (${breakdown.rows[0].clickShare.toFixed(1)}% of clicks).`;
   const semrush = outcomes.find(outcome => outcome.deckData?.kind === 'semrush_snapshot')?.deckData as SemrushDeckData | undefined;

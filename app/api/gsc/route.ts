@@ -10,8 +10,10 @@ import { streamBytes, streamNode } from '@/lib/stream-response';
 import { withLargeRequestSlot } from '@/lib/request-gate';
 import { requireAuth } from '@/lib/require-auth';
 import { intervalRanges, rankingSummary, summaryOfCounts, type TimelineGrain } from '@/lib/gsc-timeline';
-import { gscScope, GscScopeError, topicRules, type GscScope } from '@/lib/gsc-scope';
-import { addCounts, scanPositions, type PositionCounts } from '@/lib/gsc-scan';
+import { loadClientConfig } from '@/lib/client-config';
+import { gscScope, GscScopeError, sectionFilters, topicRules, TRAFFIC_SECTIONS, type GscScope } from '@/lib/gsc-scope';
+import { addCounts, scanPositions } from '@/lib/gsc-scan';
+import type { PositionCounts } from '@/lib/ranking-metrics';
 import { assembleGscReport, collectPages, GSC_LISTS, mergeGroups, type Dimension, type GscListName, type GscPlan, type GscRow, type PagedRows } from '@/lib/gsc-report';
 
 export const runtime = 'nodejs';
@@ -105,7 +107,7 @@ async function rankingInterval(site: string, period: Period, groups: readonly ob
   const result = await queryScoped(site, period, groups, 'query', timelinePages());
   return { ...period, ...rankingSummary(result.rows), coverage: { rows: result.rows.length, pages: result.pages, truncated: result.truncated } };
 }
-const planOf = (scope: GscScope | null): GscPlan => ({ scope: scope?.info, topicRules: scope?.topics.length && !scope.info.category ? topicRules(scope.topics) : undefined, groups: scope?.groups.length ?? 1, rowLimit: rowLimit(), maxPages: maxPages() });
+const planOf = (scope: GscScope | null): GscPlan => ({ scope: scope?.info, topicRules: scope?.topics.length && !scope.info.category ? topicRules(scope.topics) : undefined, groups: scope?.groups.length ?? 1, rowLimit: rowLimit(), maxPages: maxPages(), ...(scope ? {} : { traffic: { sections: TRAFFIC_SECTIONS.map(item => ({ ...item })), brand: loadClientConfig().brand } }) });
 
 /**
  * One part of a report. A list is passed on as Google sent it, without reading its rows, so that the
@@ -114,15 +116,18 @@ const planOf = (scope: GscScope | null): GscPlan => ({ scope: scope?.info, topic
 async function partResponse(site: string, period: Period, scope: GscScope | null, params: URLSearchParams) {
   const part = params.get('part')!; const wanted = { group: Number(params.get('group') ?? 0), page: Number(params.get('page') ?? 0) };
   if (part === 'plan') return NextResponse.json(planOf(scope), { headers: { 'cache-control': 'private, no-store' } });
+  // Clicks of one section by day, for its figure in the Organic Traffic report.
+  const section = params.get('section'); const groups = section ? [sectionFilters(section)] : scope?.groups ?? null;
+  if (section && (scope || part !== 'date')) return NextResponse.json({ source: 'gsc', error: 'This report selection is not valid.' }, { status: 400 });
   const list = (GSC_LISTS as readonly string[]).includes(part) ? part as GscListName : null; const whole = (value: number, limit: number) => Number.isInteger(value) && value >= 0 && value < limit;
-  if ((!list && part !== 'ranking') || !whole(wanted.group, scope?.groups.length ?? 1) || !whole(wanted.page, maxPages())) return NextResponse.json({ source: 'gsc', error: 'This report selection is not valid.' }, { status: 400 });
-  const key = JSON.stringify([site, period, scope?.groups ?? null, part, wanted, rowLimit(), timelinePages()]);
+  if ((!list && part !== 'ranking') || !whole(wanted.group, groups?.length ?? 1) || !whole(wanted.page, maxPages())) return NextResponse.json({ source: 'gsc', error: 'This report selection is not valid.' }, { status: 400 });
+  const key = JSON.stringify([site, period, groups, part, wanted, rowLimit(), timelinePages()]);
   const kept = params.get('refresh') === '1' ? undefined : reports().get(key);
   if (kept) return keptResponse(kept, 'cache');
   const at = new Date().toISOString();
   // Cloudflare Workers have little processing time and memory: the long lists go straight on to the browser, which keeps them.
-  if (onWorkers() && list && LONG_LISTS.includes(list)) return new NextResponse((await request(site, listBody(period, list, scope?.groups[wanted.group], wanted.page), true)).body, { headers: headers('live', at) });
-  const bytes = list ? new Uint8Array(await (await request(site, listBody(period, list, scope?.groups[wanted.group], wanted.page))).arrayBuffer()) : new TextEncoder().encode(JSON.stringify(await rankingInterval(site, period, scope?.groups ?? null)));
+  if (onWorkers() && list && LONG_LISTS.includes(list)) return new NextResponse((await request(site, listBody(period, list, groups?.[wanted.group], wanted.page), true)).body, { headers: headers('live', at) });
+  const bytes = list ? new Uint8Array(await (await request(site, listBody(period, list, groups?.[wanted.group], wanted.page))).arrayBuffer()) : new TextEncoder().encode(JSON.stringify(await rankingInterval(site, period, groups)));
   const body = await promisify<Uint8Array, object, Buffer>(gzip)(bytes, { level: 1 });
   reports().set(key, { body, at }, body.byteLength);
   return new NextResponse(streamBytes(bytes), { headers: headers('live', at) });

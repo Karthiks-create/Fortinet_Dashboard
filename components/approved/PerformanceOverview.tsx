@@ -43,7 +43,7 @@ export function PerformanceOverview({ report, filters: applied, onFilters }: { r
   const all = useMemo(() => aggregateReport(report, filters.grain, filters), [report, filters])
   const { points, omitted } = useMemo(() => chartBuckets(all), [all])
   const shares = useMemo(() => shareViews(report), [report])
-  const usable = useMemo(() => report.metrics.map((_, index) => index).filter(index => all.some(point => Number.isFinite(point.current[index]))), [report.metrics, all])
+  const usable = useMemo(() => report.metrics.map((_, index) => index).filter(index => report.metrics[index].shownIn !== 'table' && all.some(point => Number.isFinite(point.current[index]))), [report.metrics, all])
   // Metrics counted on the same scale can share an axis with their real values; others only as an index.
   const sameScale = report.kind === 'Keywords' && usable.length > 1 && usable.every(index => report.metrics[index].unit === 'count')
   const available = availableChartTypes({ intervals: usable.length ? points.length : 0, hasShares: shares.length > 0 })
@@ -63,7 +63,7 @@ export function PerformanceOverview({ report, filters: applied, onFilters }: { r
   const barViews = ['Trend', ...(report.timelineBands?.length ? ['Position groups'] : []), ...(report.keywordChanges ? ['Ranking movement'] : [])]
   const view = type === 'Bar' && barViews.includes(barView) ? barView : 'Trend'
   const share = shares.find(item => item.label === shareLabel) ?? shares[0]
-  const preferred = report.metrics.findIndex(metric => metric.id === 'gsc-top-10' || metric.id === 'ah-ai')
+  const preferred = report.metrics.findIndex(metric => metric.id === 'gsc-p4_10' || metric.id === 'ah-ai' || metric.id === 'ga4-sessions')
   const single = usable.find(index => report.metrics[index].id === metricId) ?? (usable.includes(preferred) ? preferred : (report.source && usable.find(index => all.some(point => point.current[index]))) || usable[0])
   const combine = together && usable.length > 1 && (sameScale || points.length > 1)
   const selected = combine ? usable : [single]

@@ -1,3 +1,4 @@
+import { RANK_GROUPS } from './ranking-metrics';
 /**
  * The metric catalogue.
  *
@@ -131,11 +132,11 @@ export const METRICS: MetricDef[] = [
  */
 const provider = (source: 'ga4' | 'ahrefs', key: string, label: string, unit: Unit = 'count', higherIsBetter = true): MetricDef => ({ key: `${source}_${key}`, label, section: 'traffic', source, unit, higherIsBetter, agg: 'last', description: label });
 const PROVIDER_METRICS: MetricDef[] = [
-  provider('ga4', 'sessions', 'Sessions'), provider('ga4', 'users', 'Total Users'), provider('ga4', 'active_users', 'Active Users'), provider('ga4', 'engaged_sessions', 'Engaged Sessions'), provider('ga4', 'engagement_rate', 'Engagement Rate', 'percent'), provider('ga4', 'page_views', 'Page Views'),
+  provider('ga4', 'sessions', 'Sessions'), provider('ga4', 'overall_sessions', 'Sessions of All Channels'), provider('ga4', 'cyberglossary_sessions', 'Organic Sessions With Cyberglossary Pages'), provider('ga4', 'products_sessions', 'Organic Sessions With Products Pages'), provider('ga4', 'blog_sessions', 'Organic Sessions With Blog Pages'), provider('ga4', 'users', 'Total Users'), provider('ga4', 'active_users', 'Active Users'), provider('ga4', 'engaged_sessions', 'Engaged Sessions'), provider('ga4', 'engagement_rate', 'Engagement Rate', 'percent'), provider('ga4', 'page_views', 'Page Views'),
   provider('ga4', 'key_events', 'Key Events'), provider('ga4', 'key_event_rate', 'Session Key Event Rate', 'percent'), provider('ga4', 'file_downloads', 'File Downloads'), provider('ga4', 'chats_started', 'Chats Started'),
-  provider('ahrefs', 'tracked_keywords', 'Keywords Tracked'), provider('ahrefs', 'ai_placements', 'AI Overview Placements'), provider('ahrefs', 'organic_top3', 'Organic Top 3'), provider('ahrefs', 'organic_top10', 'Organic Top 10'), provider('ahrefs', 'ai_overview_keywords', 'Keywords With AI Overview'), provider('ahrefs', 'placement_rate', 'Placement Rate', 'percent'), provider('ahrefs', 'placed_first', 'Placed First'),
+  provider('ahrefs', 'tracked_keywords', 'Keywords Tracked'), provider('ahrefs', 'ai_placements', 'AI Overview Placements'), ...RANK_GROUPS.map((group) => provider('ahrefs', `organic_p${group.range.replace('-', '_')}`, `Organic ${group.label}`)), provider('ahrefs', 'ai_overview_keywords', 'Keywords With AI Overview'), provider('ahrefs', 'placement_rate', 'Placement Rate', 'percent'), provider('ahrefs', 'placed_first', 'Placed First'),
   provider('ahrefs', 'improved', 'Improved'), provider('ahrefs', 'declined', 'Declined', 'count', false), provider('ahrefs', 'newly_found', 'Newly Found'), provider('ahrefs', 'no_longer_found', 'No Longer Found', 'count', false),
-  provider('ahrefs', 'estimated_visits', 'Estimated Organic Visits'), provider('ahrefs', 'discovered_top3', 'Discovered Keywords in Top 3'), provider('ahrefs', 'discovered_top10', 'Discovered Keywords in Top 10'), provider('ahrefs', 'discovered_keywords', 'Discovered Keywords'),
+  provider('ahrefs', 'estimated_visits', 'Estimated Organic Visits'), ...[['p1_3', '1–3'], ['p4_10', '4–10'], ['p11_20', '11–20'], ['p21_50', '21–50'], ['p51_plus', '51 and lower']].map(([key, range]) => provider('ahrefs', `discovered_${key}`, `Discovered Keywords in Positions ${range}`)), provider('ahrefs', 'discovered_keywords', 'Discovered Keywords'),
   provider('ahrefs', 'referring_domains', 'Referring Domains'), provider('ahrefs', 'domain_rating', 'Domain Rating'), provider('ahrefs', 'live_backlinks', 'Live Backlinks'), provider('ahrefs', 'all_time_backlinks', 'All-Time Backlinks'),
 ];
 

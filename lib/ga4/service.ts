@@ -21,7 +21,7 @@ const lifetime = (query: Ga4ReportQuery) => (query.range.end > settledThrough() 
 /** A manual refresh within a minute shows the copy that was just retrieved. */
 const REFRESH_AFTER = 60_000;
 
-const keyOf = (query: Ga4ReportQuery) => createHash('sha256').update(JSON.stringify([5, ga4ConnectionId(), query.report, query.range.start, query.range.end, query.grain, query.compare, Object.entries(query.filters).filter(([, value]) => value).sort(([a], [b]) => a.localeCompare(b))])).digest('hex').slice(0, 40);
+const keyOf = (query: Ga4ReportQuery) => createHash('sha256').update(JSON.stringify([6, ga4ConnectionId(), query.report, query.range.start, query.range.end, query.grain, query.compare, Object.entries(query.filters).filter(([, value]) => value).sort(([a], [b]) => a.localeCompare(b))])).digest('hex').slice(0, 40);
 const fresh = (entry: Cached | undefined, refresh: boolean) => entry && entry.expires > Date.now() && !(refresh && Date.now() - Date.parse(entry.report.fetchedAt!) > REFRESH_AFTER) ? { ...entry.report, origin: 'cache' as const } : null;
 
 /** The cache is a convenience: when shared storage does not answer, the report is simply retrieved again. */

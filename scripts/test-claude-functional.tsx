@@ -151,7 +151,7 @@ async function main() {
     console.log('A. keyword rankings');
     await test('top 100 keywords by clicks with ranking distribution', async () => {
       installGsc();
-      const a = await run(PROMPTS.A, { tool: { name: 'gsc_keyword_rankings', input: { sort_by: 'clicks', limit: 100 } }, answer: 'Fortinet had {{keywords_observed:total}} observed queries; {{keywords_position_1:total}} ranked at exact position 1 and {{keywords_in_positions:1-3}} sat in positions 1-3. The top query drew {{clicks:q1}} clicks at position {{position:q1}}.' });
+      const a = await run(PROMPTS.A, { tool: { name: 'gsc_keyword_rankings', input: { sort_by: 'clicks', limit: 100 } }, answer: 'Fortinet had {{keywords_observed:total}} observed queries; {{keywords_position_1:total}} ranked at exact position 1 and {{keywords_in_positions:2-3}} sat in positions 1-3. The top query drew {{clicks:q1}} clicks at position {{position:q1}}.' });
       assert(a.rounds.every(round => (round.body.thinking as { type?: string } | undefined)?.type === 'disabled') && a.telemetry.outputCutOff === false, 'thinking disabled on every request (output budget goes to the answer)');
       const call = a.telemetry.toolCalls[0];
       assert(call.prefetched && call.name === 'gsc_keyword_rankings' && call.input.limit === 100 && call.input.comparison === 'none' && call.input.include_distribution === true, 'keyword data prefetched by code: limit 100, distribution, no comparison');
@@ -172,7 +172,7 @@ async function main() {
       assert(dist?.type === 'share_chart' && dist.chart === 'bar' && dist.rows.reduce((s, r) => s + r.value, 0) === 3000, 'ranking distribution bar chart; buckets sum to all observed queries');
       // Independent recount of the buckets.
       const positions = ds.rows.map(row => Number(row.avg_position));
-      assert(dist.rows[0].value === positions.filter(p => p <= 3).length && dist.rows[1].value === positions.filter(p => p > 3 && p <= 10).length, 'bucket counts match a recount');
+      assert(dist.rows[0].value === positions.filter(p => p === 1).length && dist.rows[1].value === positions.filter(p => p > 1 && p <= 3).length && dist.rows[2].value === positions.filter(p => p > 3 && p <= 10).length, 'bucket counts match a recount');
       assert(!chart.some(slide => slide.title.startsWith('Top 100')), 'no unreadable 100-bar chart (the table shows them)');
       assert(!chart.some(slide => slide.type === 'share_chart' && slide.chart !== 'bar'), 'no pie/donut for rankings');
       assert(noIssues(a) && a.telemetry.citations === 5 && !a.text.includes('{{'), `citations resolve (${a.telemetry.citations}: ${a.text})`);

@@ -1,6 +1,8 @@
 import { logDataQuality } from '../data-quality';
 import { businessPeriod, dayCount, formatRange, type Range } from '../reporting-periods';
 import { metric, NO_PAGE, type PayloadMetric, type PayloadRow, type PayloadTable, type ReportPayload, type Value } from '../provider-report';
+import { findCategory } from '../categories';
+import { ga4PageRule } from './page-rules';
 import { runGa4Reports, type Ga4Filter, type Ga4Request, type Ga4Result } from './client';
 import { comparisonRange, GA4_TIME_ZONE, intervals, matchingInterval, settledThrough, validateRange, type Grain } from './periods';
 
@@ -56,6 +58,14 @@ const trafficMetrics = (sessions: string): PayloadMetric[] => [
   metric('ga4-sessions', sessions, 0), metric('ga4-users', 'Total Users', 1, 'count', { description: 'People who triggered any event. Users of several days or pages are counted once, so users cannot be added up.' }), metric('ga4-active-users', 'Active Users', 4, 'count', { description: 'People with an engaged session or their first visit.' }),
   metric('ga4-engaged', 'Engaged Sessions', 2, 'count', { description: 'Sessions longer than 10 seconds, with a key event, or with two or more page views.' }), metric('ga4-engagement', 'Engagement Rate', 3, 'percent', { description: 'Engaged sessions as a share of sessions.' }),
 ];
+const KPI = { overall: 'GA4 sessions of every channel in the selected period.', organic: 'GA4 sessions of the Organic Search channel. Not Search Console clicks.', direct: 'GA4 sessions of the Direct channel: GA4 does not know where these visits came from.' };
+/**
+ * Website sections of the Organic Traffic report, by the page rules of the client profile (config/clients),
+ * which Search Console, Ahrefs and Ask AI use too. A figure without an approved definition or without the
+ * data for it is left out: GA4 has no search queries (branded and non-branded), and no rule exists for
+ * international pages, for direct traffic without email and live chat, or for "valid" direct traffic.
+ */
+const SECTION_KPIS = [['cyberglossary', 'Cyberglossary'], ['products', 'Products'], ['blog', 'Blog']] as const;
 const PAGE_VIEWS = metric('ga4-views', 'Page Views', 5, 'count', { description: 'Page views that the website reported to GA4. Many pages do not send them, so the number is lower than the pages people really saw.' });
 const percentAt = (names: string[], row: number[] | undefined): Value[] => names.map((name, index) => { const value = row?.[index]; return value === undefined || !Number.isFinite(value) ? null : /Rate$/.test(name) ? value * 100 : value; });
 const dates = (range: Range, name?: string) => ({ startDate: range.start, endDate: range.end, ...(name ? { name } : {}) });
@@ -138,7 +148,14 @@ async function trafficReport(query: Ga4ReportQuery & { report: 'all' | 'organic'
   const everything = query.report === 'all'; const channel = query.report === 'all' ? query.filters.channel : CHANNEL[query.report]; const others = { ...query.filters, channel: undefined }; const filter = filterExpression({ ...others, channel }); const heading = (text: string) => (channel ? `${channel} ${text}` : text.replace(/^./, letter => letter.toUpperCase()));
   const sessionsLabel = { all: 'Sessions', organic: 'Organic Search Sessions', direct: 'Direct Sessions', llm: 'AI Assistant Sessions' }[query.report];
   const period = [dates(query.range)]; const orderBy = { metric: 'sessions', desc: true };
-  const series = seriesRequests([{ metrics: everything ? [...TRAFFIC, 'screenPageViews'] : TRAFFIC, filter }], query.range, comparison, query.grain);
+  // Limited to some pages or to one source, the report is no longer about the whole website, so its wider figures are left out.
+  const kpis = query.report === 'organic' || query.report === 'direct'; const byPage = Boolean(others.page || others.pageRules?.length || others.pagePaths?.length);
+  const sections = query.report === 'organic' && !byPage ? SECTION_KPIS.flatMap(([id, name]) => { const found = findCategory(id); return found ? [{ id, name, rule: ga4PageRule([found], found.name) }] : []; }) : []; const overall = kpis && !byPage && !others.sourceMedium;
+  const extra: { metric: PayloadMetric; filter: Ga4Filter | undefined }[] = [
+    ...(overall ? [{ metric: metric('ga4-overall', 'Overall Traffic', 6, 'count', { spoken: 'Sessions of All Channels', description: KPI.overall }), filter: filterExpression(others) }] : []),
+    ...sections.map((item, index) => ({ metric: metric(`ga4-${item.id}`, `${item.name} Organic Traffic`, [3, 2, 4][index], 'count', { spoken: `Organic Sessions With ${item.name} Pages`, description: `Organic Search sessions that include at least one page under ${findCategory(item.id)!.paths.join(', ')}, in any language version. A session can include several sections, so sections cannot be added up.` }), filter: filterExpression({ ...others, channel, pageRules: [item.rule] }) })),
+  ];
+  const series = seriesRequests([{ metrics: everything ? [...TRAFFIC, 'screenPageViews'] : TRAFFIC, filter }, ...extra.map(item => ({ metrics: ['sessions'], filter: item.filter }))], query.range, comparison, query.grain);
   const breakdown = (dimensions: string[], metrics: string[], extra: Partial<Ga4Request> = {}): Ga4Request => ({ dateRanges: period, dimensions, metrics, filter, orderBy, maxRows: TABLE_ROWS, ...extra });
   const COLUMNS = ['sessions', 'totalUsers', 'engagedSessions', 'engagementRate'];
   const columns = [metric('t-sessions', 'Sessions', 0), metric('t-users', 'Total Users', 1), metric('t-engaged', 'Engaged Sessions', 2), metric('t-rate', 'Engagement Rate', 3, 'percent')];
@@ -146,6 +163,10 @@ async function trafficReport(query: Ga4ReportQuery & { report: 'all' | 'organic'
   const requests = { source: breakdown(['sessionSourceMedium'], COLUMNS), landing: breakdown(['landingPage'], COLUMNS), started: breakdown(['pagePath'], ['sessions', 'totalUsers'], { filter: all(filter, equals('eventName', 'session_start')) }), device: breakdown(['deviceCategory'], COLUMNS), country: breakdown(['country'], COLUMNS), ...(everything ? { channel: breakdown(['sessionDefaultChannelGroup'], COLUMNS) } : {}), ...(query.report === 'llm' ? { outside: breakdown(['sessionSourceMedium', 'sessionDefaultChannelGroup'], COLUMNS, { filter: all(filterExpression(others), { notExpression: equals('sessionDefaultChannelGroup', CHANNEL.llm) }, oneOf('sessionSource', AI_PLATFORMS.flatMap(([, sources]) => sources))) }) } : {}) };
   const names = Object.keys(requests); const results = await runGa4Reports([...series.requests, ...Object.values(requests)]);
   const data = series.read(results); const by = (name: string) => results[series.requests.length + names.indexOf(name)];
+  // Overall and channel sessions first, then the sections. Engagement stays in the table over time and in Ask AI, without a card.
+  const own = trafficMetrics(sessionsLabel); const base = own.length + (everything ? 1 : 0); const at = overall ? 1 : 0;
+  const listed = kpis ? [...(overall ? [{ item: extra[0].metric, index: base }] : []), { item: { ...own[0], label: query.report === 'organic' ? 'Organic Traffic' : 'Direct Traffic', spoken: sessionsLabel, description: KPI[query.report as 'organic' | 'direct'] }, index: 0 }, ...extra.slice(at).map((entry, index) => ({ item: entry.metric, index: base + at + index })), ...own.slice(1).map((item, index) => ({ item: { ...item, shownIn: 'table' as const }, index: index + 1 }))] : [...own, ...(everything ? [PAGE_VIEWS] : [])].map((item, index) => ({ item, index }));
+  const arrange = (values: Value[]) => listed.map(entry => values[entry.index]); const points = (list: typeof data.now) => list.map(point => ({ date: point.date, values: arrange(point.values) }));
   const [sessions, , , , rate] = data.totals; const [sessionsBefore, , , , rateBefore] = data.previous;
 
   const unnamed = (path: string) => path === '' || path === '(not set)'; const page = (path: string) => ({ name: unnamed(path) ? NO_PAGE : path });
@@ -184,7 +205,7 @@ async function trafficReport(query: Ga4ReportQuery & { report: 'all' | 'organic'
     ...(unsetShare >= 5 ? [{ title: 'Recommendation: record landing pages', text: 'Recording a page view on every page of the website would show the landing page of all sessions.' }] : []),
   ];
   return {
-    source: 'GA4', kind: 'Traffic', subject: { all: 'Website Traffic', organic: 'Organic Traffic', direct: 'Direct Traffic', llm: 'LLM Traffic' }[query.report], context: channel || !everything ? 'measured by Google Analytics 4' : 'all channels, measured by Google Analytics 4', period: query.range, previousLabel, metrics: [...trafficMetrics(sessionsLabel), ...(everything ? [PAGE_VIEWS] : [])], ...data, tables, shareUnit: 'Sessions', insights, notices: [...notices, ...unevenPeriods(query, comparison)],
+    source: 'GA4', kind: 'Traffic', subject: { all: 'Website Traffic', organic: 'Organic Traffic', direct: 'Direct Traffic', llm: 'LLM Traffic' }[query.report], context: channel || !everything ? 'measured by Google Analytics 4' : 'all channels, measured by Google Analytics 4', period: query.range, previousLabel, metrics: listed.map(entry => entry.item), totals: arrange(data.totals), previous: arrange(data.previous), now: points(data.now), before: points(data.before), tables, shareUnit: 'Sessions', insights, notices: [...notices, ...unevenPeriods(query, comparison)],
     disclaimer: disclaimer(query, everything ? (channel ? '' : 'all channels') : `channel: ${channel}`), ...status(query), flags,
   };
 }

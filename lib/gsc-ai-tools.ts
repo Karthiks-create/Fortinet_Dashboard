@@ -9,7 +9,7 @@ import { TREND_METHOD, metricValue, periodLabel, trendFacts, type PeriodKind, ty
 import { countryLabel, countryName } from './country-names';
 import { brandMatcherFor, DEFAULT_CLIENT_ID, loadClientConfig, type BrandClassification } from './client-config';
 import { brandLabel, compareCells, cutoffDate, fetchLeaders, fetchRows, firstRows, GscRequestLog, lostRows, metricCells, NO_COMPARISON, orderBy, placeOf, readRow, retainedSince, RETENTION_DAYS, saveCompleteList, sortRows, type FetchParams, type GscFilter, type KeyedRow, type Metrics } from './gsc-rows';
-import { countPositions, type PositionCounts } from './gsc-scan';
+import { countPositions, RANK_GROUPS, semrushGroups, withinPositions, type PositionCounts } from './ranking-metrics';
 import { listedPages, categoryMatcher, describeFilters, keepsEveryRow, explainCategories, passesFilters, type IntentFilters, type QueryIntent } from './query-intent';
 import { categoryRule, findCategory, joinNames, matchedOn, resolveCategory, subjectNoun, type MatchOn } from './categories';
 import { describeLowCtrCriteria, isHighImpressionLowCtr, lowCtrCriteria, type LowCtrCriteria } from './low-ctr';
@@ -139,7 +139,7 @@ export type TopicComparisonDeckData = { kind: 'topic_comparison'; on: MatchOn; b
 export type KeywordPageDeckData = { kind: 'keyword_pages'; observed: number; matching: number; top: (ResultRow & { page: string })[]; sortBy: string; direction: 'asc' | 'desc'; resultDatasetId: string; fullDatasetId: string };
 /** What a filtered result covers: a business label and the matching rules in plain words. */
 export type OutcomeScope = { label: string; matchOn: MatchOn | null; names: string[]; rules: string[]; note: string };
-export type SemrushDeckData = { kind: 'semrush_snapshot'; period: string | null; snapshotType: string; retrievedAt: string; coverage: string; notes: string[]; /** The day Semrush states for its figures. */ reportedAt?: string; /** Month whose figures are given as `previous`. */ comparedWith?: string; aggregate: { label: string; value: number | null; previous?: number | null; cite: string }[]; keywords: { keyword: string; position: number | null; searchVolume: number | null; traffic: number | null; url: string }[] };
+export type SemrushDeckData = { kind: 'semrush_snapshot'; period: string | null; snapshotType: string; retrievedAt: string; coverage: string; notes: string[]; /** The day Semrush states for its figures. */ reportedAt?: string; /** Month whose figures are given as `previous`. */ comparedWith?: string; aggregate: { label: string; value: number | null; previous?: number | null; cite: string; /** A position group; left out where sources stand side by side. */ band?: true }[]; keywords: { keyword: string; position: number | null; searchVolume: number | null; traffic: number | null; url: string }[] };
 export type ToolOutcome = {
   tool: ToolName; input: Record<string, unknown>; range: Range; comparison: ResolvedComparison | null; comparisonNote: string | null;
   summary: Record<string, unknown>; datasets: StoredDataset[]; deckData: SearchPerformanceDeckData | PageDeckData | BreakdownDeckData | KeywordDeckData | TopicComparisonDeckData | KeywordPageDeckData | SemrushDeckData | ProviderDeckData | null;
@@ -165,14 +165,11 @@ function coverageNote(truncated: boolean, rows: number, scope: string) {
 function summaryCells(row: Metrics) { return [row.clicks, row.impressions, ctrPct(row.ctr), row.impressions ? r2(row.position) : null]; }
 
 
-/** In the order of the groups that lib/gsc-scan.ts counts. */
-const RANK_BUCKETS = ['1-3', '4-10', '11-20', '21-50', '51-100', '>100'];
-function distribution({ groups, first }: PositionCounts) {
-  const within = (buckets: number) => groups.slice(0, buckets).reduce((sum, count) => sum + count, 0);
+/** Exclusive groups, the same as in Standard Reports (lib/ranking-metrics.ts). */
+function distribution({ groups }: PositionCounts) {
   return {
-    exclusive_buckets: Object.fromEntries(RANK_BUCKETS.map((label, index) => [label, groups[index]])),
-    cumulative: { top3: within(1), top10: within(2), top20: within(3), top50: within(4), top100: within(5) },
-    exact_position_1: first,
+    exclusive_buckets: Object.fromEntries(RANK_GROUPS.map((group, index) => [group.range, groups[index]])),
+    exact_position_1: groups[0],
   };
 }
 
@@ -860,14 +857,17 @@ export class GscToolSession {
     const number = (value: unknown) => { const parsed = typeof value === 'number' ? value : Number(String(value ?? '').replace(/,/g, '')); return Number.isFinite(parsed) ? parsed : null; };
     const entity: Entity = { dimension: 'semrush', value: 'domain', label: `Semrush estimate for ${loadClientConfig(this.clientId).domain || 'the domain'}` };
     const earlier = input.compare ? (await loadSemrushAiContext('historical', input.compare))?.aggregate : undefined; const old = (...keys: string[]) => (earlier ? { previous: number(keys.map(key => earlier[key]).find(item => item !== undefined)) } : {});
-    const aggregate: { label: string; key: string; value: number | null; previous?: number | null }[] = [
+    const aggregate: { label: string; key: string; value: number | null; previous?: number | null; band?: true }[] = [
       { label: 'Organic keywords (Semrush estimate)', key: 'semrush_organic_keywords', value: number(context.aggregate.organic_keywords), ...old('organic_keywords') },
       { label: 'Estimated organic traffic (Semrush)', key: 'semrush_estimated_traffic', value: number(context.aggregate.organic_traffic), ...old('organic_traffic') },
       { label: 'Estimated traffic cost, USD (Semrush)', key: 'semrush_traffic_cost', value: number(context.aggregate.organic_cost ?? context.aggregate.organic_traffic_cost), ...old('organic_cost', 'organic_traffic_cost') },
       { label: 'Semrush rank', key: 'semrush_rank', value: number(context.aggregate.rank), ...old('rank') },
     ].filter(item => item.value !== null);
+    // Exclusive groups for the whole website, the same as in the Semrush keyword report. Never counted from the listed keywords.
+    const groups = semrushGroups(context.aggregate); const oldGroups = semrushGroups(earlier); const bands = groups.flatMap(({ label, value }) => (value === null ? [] : [{ band: label, keywords: value }]));
+    if (input.report === 'overview') for (const [index, group] of groups.entries()) if (group.value !== null) aggregate.push({ label: `${group.label} (Semrush estimate)`, key: `semrush_p${group.id.replace('semrush-positions-', '').replace('-', '_')}`, value: group.value, band: true, ...(earlier ? { previous: oldGroups[index].value } : {}) });
     for (const item of aggregate) this.register(`${item.key}:snapshot`, item.key, item.value, 'count', evidencePeriod, entity, source);
-    const place = (row: Record<string, unknown>) => number(row.position); const fits = context.keywords.filter(row => (!keep || keep(String(row.keyword))) && (input.position_min === undefined || (place(row) ?? 0) >= input.position_min) && (input.position_max === undefined || (place(row) ?? Infinity) <= input.position_max));
+    const place = (row: Record<string, unknown>) => number(row.position); const fits = context.keywords.filter(row => (!keep || keep(String(row.keyword))) && withinPositions(place(row), input.position_min, input.position_max));
     if (input.report === 'keywords' && context.keywords.length && !fits.length) throw new ToolInputError(`None of the ${context.keywords.length} available Semrush keywords match this request.`);
     if (input.sort_by === 'position') fits.sort((a, b) => (place(a) ?? Infinity) - (place(b) ?? Infinity));
     const latest = !snapshot.reportingPeriod; const checked = (row: Record<string, unknown>) => { const day = semrushDay(row); return latest && Number.isFinite(day) ? dayText(day) : null; };
@@ -877,7 +877,6 @@ export class GscToolSession {
       if (row.position !== null) this.register(`semrush_position:k${index + 1}`, 'semrush_position', row.position, 'count', evidencePeriod, keywordEntity, source);
       if (row.searchVolume !== null) this.register(`semrush_search_volume:k${index + 1}`, 'semrush_search_volume', row.searchVolume, 'count', evidencePeriod, keywordEntity, source);
     });
-    const bands = Object.entries(context.rankingDistribution).map(([key, value]) => ({ band: key.replace('positions_', '').replace('_', '–'), keywords: value }));
     const summary: Record<string, unknown> = {
       tool: source, source: 'Semrush (third-party estimates)',
       estimates_for: { reporting_period: snapshot.reportingPeriod ?? 'latest data', updated: snapshot.retrievedAt.slice(0, 10) },
@@ -890,7 +889,7 @@ export class GscToolSession {
     const dataset = store(keywords, input.report === 'keywords' ? 'result' : 'supporting', 'Semrush keywords (estimates)'); const complete = input.report === 'keywords' && every.length > keywords.length ? [store(every, 'full', 'All available Semrush keywords (estimates)')] : [];
     return {
       tool: source, range: evidencePeriod, comparison: null, summary, datasets: [dataset, ...complete],
-      deckData: { kind: 'semrush_snapshot', ...(Number.isFinite(reported) ? { reportedAt: new Date(reported).toISOString() } : {}), ...(earlier ? { comparedWith: monthLabel(input.compare!) } : {}), period: snapshot.reportingPeriod, snapshotType: snapshot.snapshotType, retrievedAt: snapshot.retrievedAt, coverage: snapshot.coverage, notes: snapshot.notes ?? [], aggregate: aggregate.map(item => ({ label: item.label, value: item.value, ...(earlier ? { previous: item.previous ?? null } : {}), cite: `${item.key}:snapshot` })), keywords },
+      deckData: { kind: 'semrush_snapshot', ...(Number.isFinite(reported) ? { reportedAt: new Date(reported).toISOString() } : {}), ...(earlier ? { comparedWith: monthLabel(input.compare!) } : {}), period: snapshot.reportingPeriod, snapshotType: snapshot.snapshotType, retrievedAt: snapshot.retrievedAt, coverage: snapshot.coverage, notes: snapshot.notes ?? [], aggregate: aggregate.map(item => ({ label: item.label, value: item.value, ...(item.band ? { band: true as const } : {}), ...(earlier ? { previous: item.previous ?? null } : {}), cite: `${item.key}:snapshot` })), keywords },
       recordsSentToClaude: keywords.length + aggregate.length, truncated: snapshot.coverage !== 'complete',
     };
   }

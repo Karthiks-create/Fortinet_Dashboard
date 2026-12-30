@@ -3,6 +3,7 @@ import { comparisonPolicy, dayCount, withDefaultComparison, describePeriod, form
 import { DEFAULT_CLIENT_ID, loadClientConfig, type ClientConfig } from './client-config';
 import { asksForChange, carryPlan, chooseSources, connectedSources, joinPlan, leadFigures, misplacedFigures, missingMetrics, namedSources, namesLinkFigures, namesSearchFigures, namesVisitFigures, planProviders, providerLimits, sourceLabel, sourceState, withoutProviderWords, type PlanContext, type ProviderPlan } from './provider-intent';
 import { correctSpelling, REPORTING_WORDS } from './question-spelling';
+import { positionRangeText, withinPositions } from './ranking-metrics';
 import { categoriesOf, categoryRule, detectCategories, explainRule, findCategory, joinNames, matchedOn, pagesOf, resolveCategory, ruleMatcher, subjectNoun, type MatchOn } from './categories';
 
 /**
@@ -476,6 +477,7 @@ function detectFilters(prompt: string, text: string, entity: Entity, clientId: s
   if (path) filters.pageContains = path[1];
   const range = text.match(/\b(?:positions?|rank(?:ing|ed|s)?)\s+(?:between\s+)?(\d{1,3})\s*(?:-|–|to|and)\s*(\d{1,3})\b/);
   if (range) { filters.positionMin = Math.min(Number(range[1]), Number(range[2])); filters.positionMax = Math.max(Number(range[1]), Number(range[2])); }
+  else if (/\bposition (?:1|one)\b(?!\s*(?:-|–|to|and|through)\s*\d)/.test(text)) { filters.positionMin = 1; filters.positionMax = 1; }
   else if (/\b(?:page two|page 2|second page)\b/.test(text)) { filters.positionMin = 11; filters.positionMax = 20; }
   else if (/\bstriking[- ]distance\b/.test(text)) { filters.positionMin = 11; filters.positionMax = 20; }
   else if (/\b(?:first page|page one|page 1)\b/.test(text)) { filters.positionMin = 1; filters.positionMax = 10; }
@@ -616,7 +618,8 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   const COMPARES = /\b(?:compar\w*|vs\.?|versus|against|difference between)\b/;
   const topicNames = names.filter(name => findCategory(name, client.id)?.kind === 'topic'); const sectionNames = names.filter(name => !topicNames.includes(name));
   let entity = detectEntity(core);
-  if (entity === 'overview' && RANK_MOVEMENT.test(core)) entity = 'keywords';
+  const wantsDistribution = /\b(ranking|position|rank)s?\s+distribution\b|\bdistribution of (?:rankings?|positions?)\b|\bhow many (?:keywords?|quer(?:y|ies)) (?:rank|are in|sit)\b|\b(?:rank(?:ing)?|position|keyword) (?:buckets?|bands?)\b/.test(text);
+  if (entity === 'overview' && (wantsDistribution || RANK_MOVEMENT.test(core))) entity = 'keywords';
   // "Top articles", "which product pages lost clicks": the section itself names the pages.
   if (entity === 'overview' && sectionNames.length && (detectLimit(core) || detectSort(core, 'pages').explicit || /\b(?:top|best|worst|list|which)\b/.test(core))) entity = 'pages';
   const pagesNamed = categories.some(item => new RegExp(`${item.text.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s+(?:(?:category|section|content|landing|web|website|product|solution)\\s+)*(?:pages?|urls?|section|content|category|articles?)\\b`).test(text));
@@ -685,7 +688,6 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   if (compareTopics.length && !comparison.kind) comparison = { requested: false, kind: null, reason: 'the question compares topics, not periods' };
   const metrics = namedMetrics.map(([metric]) => metric);
   const granularity: Grain | null = /\b(quarterly|by quarter|per quarter|each quarter|quarter[- ]over[- ]quarter|quarter by quarter)\b/.test(text) ? 'quarter' : /\b(yearly|annual(?:ly)?|by year|per year|each year)\b/.test(text) ? 'year' : /\b(daily|by day|per day|each day)\b/.test(text) ? 'day' : /\b(weekly|by week|per week|each week|week[- ]over[- ]week)\b/.test(text) ? 'week' : /\b(monthly|by month|per month|each month|month[- ]over[- ]month|month by month)\b/.test(text) ? 'month' : null;
-  const wantsDistribution = /\b(ranking|position|rank)s?\s+distribution\b|\bdistribution of (?:rankings?|positions?)\b|\bhow many (?:keywords?|quer(?:y|ies)) (?:rank|are in|sit)\b/.test(text);
 
   // GA4, Ahrefs and Semrush reports. A follow-up keeps the previous sources only when they can answer it.
   const namesFigures = /\b(?:clicks?|impressions?|ctr|click-through|search console|gsc|semrush|brand\w*)\b/.test(text); const leansBack = FOLLOW_UP.test(text) || refersBack || refersToAnswer;
@@ -708,6 +710,8 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
     if (!providers.calls.length && !providers.semrush) sources = { ...sources, selected: ['gsc'] };
   }
 
+  // "How many keywords rank in the top 10?" asks for a count within a range, not for ten keywords.
+  const countsRange = wantsDistribution && filters.positionMax !== null && (!limit || limit === filters.positionMax);
   let answerKind: AnswerKind;
   const changeQuestion = comparison.requested || sort.metric === 'click_change' || sort.metric === 'position_change';
   // Asked about change without naming a period: whole months are compared with whole calendar months.
@@ -720,7 +724,7 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   else if (providers?.calls.length) answerKind = providers.calls.some(call => call.input.list) ? 'ranking' : comparison.requested || providers.calls.length > 1 ? 'comparison' : 'summary';
   else if (providers?.semrush) answerKind = 'ranking';
   else if (/\b(report|executive summary|comprehensive|full analysis|marketing performance|deep dive)\b/.test(text)) answerKind = 'report';
-  else if (wantsDistribution && !limit && !/\btop\b/.test(text)) answerKind = 'distribution';
+  else if (countsRange || (wantsDistribution && !limit && !/\btop\b/.test(text))) answerKind = 'distribution';
   else if ((entity === 'keywords' || entity === 'pages') && (limit || sort.explicit || /\b(top|best|worst|most|least|highest|lowest|leading)\b/.test(text))) answerKind = changeQuestion && (sort.metric === 'click_change' || sort.metric === 'position_change') ? 'comparison' : 'ranking';
   else if (entity === 'country' && (limit || /\btop\b/.test(text))) answerKind = 'ranking';
   else if (entity === 'device' || entity === 'country' || entity === 'searchAppearance') answerKind = 'breakdown';
@@ -735,7 +739,7 @@ export function interpretQuestion(prompt: string, options: InterpretOptions): Qu
   const intent: QueryIntent = {
     client: { id: client.id, name: client.name, explicit: explicitClient }, sources,
     period: { range, label: describePeriod(range), basis, reason, partial, ...(found?.requested ? { requested: found.requested } : {}) },
-    comparison, entity, metrics, sort, limit: answerKind === 'ranking' || answerKind === 'comparison' ? limit ?? (entity === 'country' ? 20 : entity === 'keywords' || entity === 'pages' ? ((followUp || continues) && previousIntent?.limit ? previousIntent.limit : 10) : limit) : limit,
+    comparison, entity, metrics, sort, limit: answerKind === 'ranking' || answerKind === 'comparison' ? limit ?? (entity === 'country' ? 20 : entity === 'keywords' || entity === 'pages' ? ((followUp || continues) && previousIntent?.limit ? previousIntent.limit : 10) : limit) : countsRange ? null : limit,
     filters, granularity, answerKind, wantsDistribution, clarification, issue, assumption: null, description: '', ...(providers ? { providers } : {}), compareTopics, withPages, ...(changeQuestion && (entity === 'keywords' || entity === 'pages') && /\b(?:why|overall|in total)\b/.test(text) ? { withTotals: true } : {}), keywordPages: (entity === 'keywords' || entity === 'pages') && !compareTopics.length && KEYWORD_PAGES.test(core), unresolved: { words: [], term: null, asCategory: false },
     bothDirections: sort.metric === 'position_change' ? RANK_UP.test(core) === RANK_DOWN.test(core) : sort.metric === 'click_change' && /\b(gain\w*|grew|increas\w*|rose|won)\b/.test(text) && /\b(lost|los(?:e|ing|ers?)|declin\w*|drop\w*|decreas\w*|fell)\b/.test(text),
   };
@@ -902,8 +906,7 @@ export function passesFilters(row: FilterableRow, filters: IntentFilters): boole
     if (filters.queryContains.some(term => !text.includes(term.toLowerCase()))) return false;
     if (filters.queryExcludes.some(term => text.includes(term.toLowerCase()))) return false;
   }
-  if (filters.positionMin !== null && !(row.position >= filters.positionMin - 0.5)) return false;
-  if (filters.positionMax !== null && !(row.position > 0 && row.position < filters.positionMax + 0.5)) return false;
+  if (!withinPositions(row.position, filters.positionMin, filters.positionMax)) return false;
   if (filters.minClicks !== null && row.clicks < filters.minClicks) return false;
   if (filters.maxClicks !== null && row.clicks > filters.maxClicks) return false;
   if (filters.minImpressions !== null && row.impressions < filters.minImpressions) return false;
@@ -927,7 +930,7 @@ export function describeFilters(filters: IntentFilters): string[] {
   for (const term of filters.queryExcludes) parts.push(`Excluding “${term}”`);
   if (filters.pages?.length) parts.push(listedPages(filters.pages.length, true).replace(/^k/, 'K'));
   if (filters.pageContains) parts.push(`Pages containing “${filters.pageContains}”`);
-  if (filters.positionMin !== null || filters.positionMax !== null) parts.push(`Average position ${filters.positionMin ?? 1}–${filters.positionMax ?? '∞'}`);
+  if (filters.positionMin !== null || filters.positionMax !== null) parts.push(`Average position ${positionRangeText(filters.positionMin, filters.positionMax)}`);
   if (filters.device) parts.push(`${filters.device[0].toUpperCase()}${filters.device.slice(1)} searches`);
   if (filters.country) parts.push(`Searches from ${filters.country.name}`);
   if (filters.countries?.length) parts.push(`Countries: ${filters.countries.map(item => item.name).join(', ')}`);

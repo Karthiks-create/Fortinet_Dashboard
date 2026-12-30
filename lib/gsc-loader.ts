@@ -1,5 +1,6 @@
 import { fetchJsonCached, ReportRequestError } from './client-response-cache';
-import { assembleGscReport, collectPages, mergeGroups, type GscListName, type GscParts, type GscPlan, type GscRow, type KeywordTimeline, type PagedRows, type RankingInterval } from './gsc-report';
+import { assembleGscReport, collectPages, mergeGroups, type GscListName, type GscParts, type BrandClicks, type GscPlan, type GscRow, type KeywordTimeline, type PagedRows, type RankingInterval, type SectionClicks } from './gsc-report';
+import { BrandMatcher } from './brand-matcher';
 import { intervalRanges, rankingSummary, type TimelineGrain } from './gsc-timeline';
 
 /**
@@ -9,7 +10,7 @@ import { intervalRanges, rankingSummary, type TimelineGrain } from './gsc-timeli
  * cannot prepare that in one answer, so each request passes on one list, or 25,000 rows of it, and the
  * report is put together here.
  */
-export type GscReportRequest = { start: string; end: string; scope?: string; category?: string; fresh?: boolean; /** Counts of ranking keywords for each interval. */ timeline?: TimelineGrain; /** The lists the report uses; the others stay empty. */ lists: readonly GscListName[] };
+export type GscReportRequest = { /** Clicks by section and by branded and non-branded searches, for the Organic Traffic report. */ traffic?: boolean; start: string; end: string; scope?: string; category?: string; fresh?: boolean; /** Counts of ranking keywords for each interval. */ timeline?: TimelineGrain; /** The lists the report uses; the others stay empty. */ lists: readonly GscListName[] };
 type Supplied = { origin?: 'live' | 'cache'; fetchedAt?: string };
 
 /** Only finalized days are requested, which do not change. Refresh asks Google again. */
@@ -52,9 +53,26 @@ export async function loadGscReport(request: GscReportRequest, signal: AbortSign
     }));
     return { grain: request.timeline, intervals, truncated };
   };
+  const sections = async (): Promise<SectionClicks[] | undefined> => (request.traffic && plan.traffic ? Promise.all(plan.traffic.sections.map(async item => {
+    const rows = (await ask<{ rows?: GscRow[] }>('date', period, { group: '0', page: '0', section: item.id })).rows ?? [];
+    return { ...item, clicks: rows.reduce((sum, row) => sum + (row.clicks ?? 0), 0), trend: rows.map(row => ({ date: row.keys?.[0] ?? '', clicks: row.clicks ?? 0 })) };
+  })) : undefined);
+  // Searches arrive with the most clicked first, so the list can end where the clicks end. Cut off before that, it is no basis for a figure.
+  const brand = async (): Promise<BrandClicks | undefined> => {
+    if (!request.traffic || !plan.traffic) return undefined;
+    const matcher = new BrandMatcher(plan.traffic.brand); const sum = { branded: 0, nonBranded: 0 }; const seen = new Set<string>();
+    for (let index = 0; index < plan.maxPages; index += 1) {
+      const rows = (await ask<{ rows?: GscRow[] }>('query', period, { group: '0', page: String(index) })).rows ?? [];
+      for (const row of rows) { const query = row.keys?.[0] ?? ''; if (!row.clicks || seen.has(query)) continue; seen.add(query); sum[matcher.classify(query).branded ? 'branded' : 'nonBranded'] += row.clicks; }
+      if (rows.length < plan.rowLimit || !rows.at(-1)!.clicks) return sum;
+    }
+    return undefined;
+  };
+  const extras = Promise.all([sections(), brand()]); extras.catch(() => undefined);
   const [totals, date, query, page, pairs, device, country, keywordTimeline] = await Promise.all([optional('totals'), optional('date'), queries, optional('page'), optional('query,page'), optional('device'), optional('country'), timeline()]);
   const parts: GscParts = { totals, date, query, page, 'query,page': pairs, device, country };
+  const [sectionClicks, brandClicks] = await extras;
   // The oldest part decides how recent the report is.
   const fetchedAt = supplied.map(item => item.fetchedAt).filter((item): item is string => Boolean(item)).sort()[0] ?? new Date().toISOString();
-  return { ...assembleGscReport({ parts, period, plan, keywordTimeline, fetchedAt }), origin: supplied.every(item => item.origin === 'live') ? 'live' as const : 'cache' as const };
+  return { ...assembleGscReport({ parts, period, plan, keywordTimeline, fetchedAt }), sections: sectionClicks, brand: brandClicks, origin: supplied.every(item => item.origin === 'live') ? 'live' as const : 'cache' as const };
 }

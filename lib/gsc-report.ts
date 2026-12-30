@@ -1,3 +1,5 @@
+import type { BrandRules } from './brand-matcher';
+import { countPositions } from './ranking-metrics';
 import { ruleMatcher, type CategoryRule } from './category-rule';
 import type { GscCategoryRow, GscScopeInfo } from './gsc-scope';
 import type { rankingSummary, TimelineGrain } from './gsc-timeline';
@@ -14,7 +16,11 @@ export type PagedRows = { rows: GscRow[]; truncated: boolean; pages: number };
 export type RankingInterval = { start: string; end: string } & ReturnType<typeof rankingSummary> & { coverage: { rows: number; pages: number; truncated: boolean } };
 export type TopicRule = { id: string; name: string } & Pick<CategoryRule, 'include' | 'exclude'>;
 /** What the dashboard has to know before it asks for the parts of a report. */
-export type GscPlan = { scope?: GscScopeInfo; /** Categories of the scope, when they are part of the report. */ topicRules?: TopicRule[]; /** Groups of filters whose rows are put together. */ groups: number; rowLimit: number; maxPages: number };
+export type GscPlan = { scope?: GscScopeInfo; /** Categories of the scope, when they are part of the report. */ topicRules?: TopicRule[]; /** Groups of filters whose rows are put together. */ groups: number; rowLimit: number; maxPages: number; /** For the traffic report of the whole website. */ traffic?: { sections: { id: string; name: string }[]; brand: BrandRules } };
+/** Clicks of one part of the website, by Google's own page filter. */
+export type SectionClicks = { id: string; name: string; clicks: number; trend: { date: string; clicks: number }[] };
+/** Clicks of the searches Google names. Rare searches are never named, so the two do not add up to all clicks. */
+export type BrandClicks = { branded: number; nonBranded: number };
 
 const PARTS_AT_ONCE = 3;
 /** Most lists fit in the first part. The rest of a longer one is asked in small groups, and put together in order. */
@@ -48,7 +54,7 @@ export function topicRows(topics: readonly TopicRule[], pages: readonly GscRow[]
   const totals = [...topics.map(item => ({ id: item.id, name: item.name })), { id: 'other', name: 'Other topics' }].map(item => ({ ...item, clicks: 0, impressions: 0, queries: new Map<string, { impressions: number; weight: number; position: number }>() }));
   for (const row of pages) for (const index of topicsOf(row.keys?.[0] ?? '')) { totals[index].clicks += row.clicks ?? 0; totals[index].impressions += row.impressions ?? 0; }
   for (const row of queryPages) for (const index of topicsOf(row.keys?.[1] ?? '')) { const query = row.keys?.[0] ?? ''; const seen = totals[index].queries.get(query) ?? { impressions: 0, weight: 0, position: row.position ?? 0 }; seen.impressions += row.impressions ?? 0; seen.weight += (row.position ?? 0) * (row.impressions ?? 0); totals[index].queries.set(query, seen); }
-  return totals.filter(item => item.impressions || item.queries.size).map(({ queries, ...item }) => ({ ...item, keywords: queries.size, top10: [...queries.values()].filter(value => { const position = value.impressions ? value.weight / value.impressions : value.position; return position > 0 && position <= 10; }).length })).sort((a, b) => Number(a.id === 'other') - Number(b.id === 'other') || b.clicks - a.clicks);
+  return totals.filter(item => item.impressions || item.queries.size).map(({ queries, ...item }) => ({ ...item, keywords: queries.size, positions: countPositions([...queries.values()].map(value => (value.impressions ? value.weight / value.impressions : value.position))).groups })).sort((a, b) => Number(a.id === 'other') - Number(b.id === 'other') || b.clicks - a.clicks);
 }
 
 function normalize(row: GscRow, dimension: Dimension) {

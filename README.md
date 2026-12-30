@@ -4,6 +4,10 @@ The final application is a Next.js App Router dashboard with live Google Search 
 
 Every report has the same sections: Key Metrics, Performance Overview (one chart at a time), Detailed Performance (one table at a time, with Excel and CSV) and Insights & Recommendations.
 
+**Ranking groups.** Keywords are counted once, in exclusive groups: Position 1, 2–3, 4–10, 11–20, 21–50 and 51–100, with positions above 100 shown apart. [lib/ranking-metrics.ts](lib/ranking-metrics.ts) is the only calculation, for Standard Reports and Ask AI. In Search Console these are classes of *average* positions (1.4 belongs to 2–3), not exact tracked rankings. Ahrefs estimates and Semrush state positions 1–3 together. A count such as "top 10" is made only when a question names it, and is called cumulative.
+
+**Traffic key figures.** GA4 shows sessions, Search Console clicks, Ahrefs and Semrush estimated visits; they never stand in for one another. Section figures use the page rules in `config/clients`. Figures without an approved definition are left out: International Pages, GA4 branded and non-branded sessions, Direct without email and live chat, and "valid" Direct. Users and engagement stay in the table over time, in the report of all channels and in Ask AI.
+
 Ask AI retrieves and calculates figures in code. Tables and rankings need no AI request. Claude writes the explanation only when a question asks for one, within the spending limits; without it, the answer still shows the figures. "Last week" is the previous Monday-Sunday week that Search Console has finalized, in Ask AI and in the dashboard.
 
 ## Local setup

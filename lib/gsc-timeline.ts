@@ -1,4 +1,4 @@
-import { countPositions, type PositionCounts } from './gsc-scan';
+import { countPositions, type PositionCounts } from './ranking-metrics';
 import { mondayOf } from './reporting-periods';
 
 export type GscTimelineRow = { keys?: string[]; position?: number };
@@ -29,11 +29,6 @@ export function intervalRanges(start: string, end: string, grain: TimelineGrain)
   return { ranges: result, truncated: cursor <= end };
 }
 
-export const rankingSummary = (rows: GscTimelineRow[]) => summaryOfCounts(countPositions(rows.map(row => (Number.isFinite(row.position) ? row.position! : 0))));
-export function summaryOfCounts({ rows, groups }: PositionCounts) {
-  const top = (count: number) => groups.slice(0, count).reduce((sum, value) => sum + value, 0);
-  return {
-    observedKeywords: rows, top3: top(1), top10: top(2), top20: top(3), top50: top(4), top100: top(5),
-    positionBuckets: { positions1to3: groups[0], positions4to10: groups[1], positions11to20: groups[2], positions21to50: groups[3], positions51to100: groups[4], above100: groups[5] },
-  };
-}
+export const rankingSummary = (rows: GscTimelineRow[]) => summaryOfCounts(countPositions(rows.map(row => row.position)));
+/** `positions`: keywords in each exclusive group, in the order of RANK_GROUPS. */
+export const summaryOfCounts = ({ rows, groups }: PositionCounts) => ({ observedKeywords: rows, positions: groups });

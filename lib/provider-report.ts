@@ -6,7 +6,10 @@ import type { DataOrigin } from './data-status';
  * Missing numbers are null: a value that was not measured is never sent as zero.
  */
 export type Value = number | null;
-export type PayloadMetric = { id: string; label: string; color: string; unit: 'count' | 'percent' | 'rank'; lower?: boolean; description?: string };
+export type PayloadMetric = { id: string; label: string; color: string; unit: 'count' | 'percent' | 'rank'; lower?: boolean; description?: string;
+  /** Where a metric appears that is no key figure: in the chart and the table over time, or in the table only. */ shownIn?: 'chart' | 'table';
+  /** Neither more nor less is better, e.g. keywords in positions 21–50, which can have moved up or down. */ neutral?: boolean;
+  /** The name in sentences, when the label is not one. */ spoken?: string };
 export type PayloadRow = { name: string; url?: string; note?: string; values: Value[] };
 export type PayloadTable = { tab: string; title: string; nameLabel: string; /** Heading of the row notes in exported files. */ noteLabel?: string; metrics: PayloadMetric[]; rows: PayloadRow[]; /** What the table covers, when it does not hold every record. */ note?: string };
 export type PayloadPoint = { date: string; values: Value[] };

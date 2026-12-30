@@ -49,6 +49,7 @@
     "test:semrush-storage": "tsx scripts/validate-semrush-storage.ts",
     "test:semrush-period": "tsx scripts/test-semrush-period.ts",
     "test:metric-selection": "tsx scripts/test-metric-selection.ts",
+    "test:traffic-kpis": "tsx scripts/test-traffic-kpis.tsx",
     "test:position-one": "tsx scripts/test-position-one.ts",
     "test:assistant": "tsx scripts/test-assistant-experience.ts",
     "test:client-cache": "tsx scripts/test-client-report-cache.ts",

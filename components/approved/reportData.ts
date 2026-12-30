@@ -1,5 +1,5 @@
 import type { DataStatus } from '@/lib/data-status'
-import { formatRange, mondayOf, previousCompleteMonth as completeMonth } from '@/lib/reporting-periods'
+import { formatRange, mondayOf, previousCompleteMonth as completeMonth, wholeMonths } from '@/lib/reporting-periods'
 import { Eye, MousePointer2, Percent, Search, Target } from 'lucide-react'
 
 export const grains = ['Daily', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'] as const
@@ -9,7 +9,7 @@ type Range = { start: string; end: string }
 /** Filters of the GA4 and Ahrefs reports. */
 export type ProviderOptions = { compare?: 'previous' | 'year'; country?: string; device?: 'desktop' | 'mobile' | 'tablet'; sourceMedium?: string; channel?: string; event?: string; page?: string; category?: string; excludeChat?: boolean; excludePortal?: boolean }
 export type Filters = Range & { grain: Grain; semrushSnapshot?: 'historical' | 'current'; options?: ProviderOptions }
-export type Metric = { id: string; label: string; color: string; tint: string; icon: typeof Eye; unit: 'count' | 'percent' | 'rank' | /** Milliseconds since 1970. */ 'date'; lower?: boolean; description?: string }
+export type Metric = { id: string; label: string; color: string; tint: string; icon: typeof Eye; unit: 'count' | 'percent' | 'rank' | /** Milliseconds since 1970. */ 'date'; lower?: boolean; description?: string; /** No key figure: only in the chart and the table over time, or in the table alone. */ shownIn?: 'chart' | 'table'; /** Neither more nor less is better. */ neutral?: boolean }
 export type Entry = { date: string; values: number[] }
 export type ReportRow = { name: string; url: string; urls?: string[]; category?: 'Cyberglossary' | 'Articles'; note?: string; values: number[] }
 export type Insight = { title: string; text: string }
@@ -30,6 +30,8 @@ export type Report = {
   /** Set for reports prepared on the server (GA4, Ahrefs); see lib/provider-report.ts. */
   source?: 'GA4' | 'Ahrefs'; subject?: string; context?: string; asOf?: string; notices?: string[]; hasGrains?: boolean; snapshots?: boolean; shareUnit?: string; bandNote?: string; bandLabel?: string; bandUnit?: string; categories?: { id: string; name: string }[];
 }
+/** The metrics that have a card, with their place in the report. The others stay in the chart, the tables and Ask AI. */
+export const keyMetrics = (report: Report) => report.metrics.map((metric, index) => ({ metric, index })).filter(({ metric }) => !metric.shownIn)
 /** Whether the report can be shown by day, week, month and so on. Stored snapshots are monthly. */
 export const hasGrains = (report: Report) => report.hasGrains ?? report.disclaimer.startsWith('Google Search Console')
 
@@ -54,6 +56,13 @@ export const lastCalendarWeek = (): Range => {
   return { start, end: end > through ? through : end }
 }
 export const shortDate = (date: string) => toDate(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+/** WoW for a full Monday-to-Sunday week, MoM for a calendar month, YoY for the year before; other periods have no short name. */
+export function comparisonName(report: Report, filters: Filters): 'WoW' | 'MoM' | 'YoY' | null {
+  const month = (label?: string) => (/^[A-Z][a-z]+ \d{4}$/.test(label ?? '') ? Date.parse(`1 ${label} UTC`) : NaN)
+  if (!hasGrains(report)) { const now = new Date(month(report.asOf ?? report.status?.reportingDate)); const before = new Date(month(report.previousLabel)); return (now.getUTCFullYear() - before.getUTCFullYear()) * 12 + now.getUTCMonth() - before.getUTCMonth() === 1 ? 'MoM' : null }
+  if (report.source === 'GA4' && filters.options?.compare === 'year') return 'YoY'
+  return daysIn(filters) === 7 && mondayOf(filters.start) === filters.start ? 'WoW' : wholeMonths(filters) === 1 ? 'MoM' : null
+}
 export const longDate = (date: string) => toDate(date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
 export const rangeLabel = (range: Range) => formatRange(range)
 export const number = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 })

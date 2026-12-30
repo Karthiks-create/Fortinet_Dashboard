@@ -13,7 +13,7 @@ import { mergeRows, topicRows, type GscRow, type TopicRule } from './gsc-report'
 export const GSC_SCOPES = ['cyber', 'cyber-category', 'primary', 'cyber-primary', 'articles-primary'] as const;
 export type GscScopeId = (typeof GSC_SCOPES)[number];
 export type GscFilter = { dimension: 'query' | 'page'; operator: 'includingRegex' | 'excludingRegex'; expression: string };
-export type GscCategoryRow = { id: string; name: string; keywords: number; top10: number; clicks: number; impressions: number };
+export type GscCategoryRow = { id: string; name: string; keywords: number; /** Keywords in each group of RANK_GROUPS (lib/ranking-metrics.ts). */ positions: number[]; clicks: number; impressions: number };
 /** What the answer says about its scope. */
 export type GscScopeInfo = { id: GscScopeId; category?: { id: string; name: string }; topics?: { id: string; name: string }[]; categories?: GscCategoryRow[]; approved?: { count: number; approvedOn: string } };
 export type GscScope = { info: GscScopeInfo; topics: Category[]; /** Any of these groups; all filters of a group. Groups never overlap. */ groups: GscFilter[][] };
@@ -39,6 +39,10 @@ export function gscScope(id: string, category?: string | null): GscScope {
   const approved = approvedPrimaryKeywords(); if (!approved) throw new GscScopeError(NO_PRIMARY_LIST);
   return { info: { ...info, approved: { count: approved.keywords.length, approvedOn: approved.approvedOn } }, topics, groups: keywordFilters(approved.keywords).map(item => [...pages, item]) };
 }
+
+/** Sections with a figure of their own in the Organic Traffic report. Each is a page filter that Search Console applies. */
+export const TRAFFIC_SECTIONS = [{ id: 'cyberglossary', name: 'Cyberglossary' }, { id: 'products', name: 'Products' }, { id: 'blog', name: 'Blog' }] as const;
+export function sectionFilters(id: string): GscFilter[] { if (!TRAFFIC_SECTIONS.some(item => item.id === id)) throw new GscScopeError('This part of the website is not configured.'); return section(id); }
 
 export { mergeRows };
 export const topicRules = (topics: readonly Category[]): TopicRule[] => topics.map(item => { const { include, exclude } = categoryRule([item], 'pages'); return { id: item.id, name: item.name, include, exclude }; });

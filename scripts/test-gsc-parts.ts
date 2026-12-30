@@ -23,7 +23,7 @@ async function main() {
   const whole = async (list: GscListName) => mergeGroups(await Promise.all([0, 1].map(group => collectPages(async page => rows(list, group).slice(page * LIMIT, (page + 1) * LIMIT), LIMIT, plan.maxPages))))
   const parts = { totals: await whole('totals'), date: await whole('date'), query: await whole('query'), page: await whole('page'), 'query,page': await whole('query,page'), device: await whole('device'), country: await whole('country') }
   const loaded = await loadGscReport({ ...period, scope: 'cyber-category', timeline: 'Weekly', lists: GSC_LISTS }, signal)
-  const { keywordTimeline, origin: from, ...report } = loaded
+  const { keywordTimeline, origin: from, sections, brand, ...report } = loaded; assert.deepEqual([sections, brand], [undefined, undefined], 'asked for by the traffic report only')
   assert.deepEqual({ ...report, keywordTimeline: undefined }, assembleGscReport({ parts, period, plan, fetchedAt: '2026-12-01T00:00:00.000Z' }))
   assert.equal(from, 'live'); assert.equal(report.queries.length, 37); assert.equal(report.coverage.queryPages.truncated, true); assert.equal(report.coverage.queries.truncated, false)
   assert.equal(report.trend[0].date, '2026-11-01'); assert(report.scope!.categories!.some(row => row.id === 'sase' && row.clicks > 0))

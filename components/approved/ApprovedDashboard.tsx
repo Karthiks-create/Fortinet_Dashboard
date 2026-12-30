@@ -11,7 +11,7 @@ import {
   CircleDollarSign, FileSpreadsheet, Info, Link2, MessageCircle, SlidersHorizontal, FileText, Globe2, Hash, ListOrdered, LockKeyhole, LogOut, Medal, Menu, MousePointerClick, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Search, Sparkles, Target, TrendingUp, Trophy,
 } from 'lucide-react'
 import {
-  daysIn, display, finalizedThrough, lastCalendarWeek, lastDays, llmReports, previousCompleteMonth, rangeLabel, toDate,
+  comparisonName, daysIn, display, finalizedThrough, keyMetrics, lastCalendarWeek, lastDays, llmReports, previousCompleteMonth, rangeLabel, toDate,
   type Filters, type Grain, type Insight, type Metric, type ProviderOptions, type Report,
 } from './reportData'
 import { reportNavigation, reportPages, selectSource, sourceOptions, type ReportGroup, type ReportPage, type Source, type SourceOption } from './reportNavigation'
@@ -232,7 +232,7 @@ function DownloadMenu({ report, fileName, filters, title }: { report: Report; fi
   function download(kind: 'csv' | 'xlsx') {
     menu.close()
     const intro = fileIntro(report, filters, title)
-    const metrics = { name: SECTION.metrics, intro, rows: [['Metric', 'Selected period', report.previousLabel ?? 'Previous period'], ...report.metrics.map((metric, index) => [`${metric.label}${metric.unit === 'percent' ? ' (%)' : ''}`, report.totals[index], report.previous[index]])] }
+    const metrics = { name: SECTION.metrics, intro, rows: [['Metric', 'Selected period', report.previousLabel ?? 'Previous period'], ...keyMetrics(report).map(({ metric, index }) => [`${metric.label}${metric.unit === 'percent' ? ' (%)' : ''}`, report.totals[index], report.previous[index]])] }
     const tables = reportDatasets(report, filters)
     const name = `${fileName}-${filePeriod(report, filters)}`
     if (kind === 'xlsx') saveFile(createWorkbook([metrics, ...tables.map(table => datasetSheet(table, report.status?.origin === 'synthetic' ? statusLines(report.status).slice(0, 1) : []))]), XLSX_TYPE, `${name}.xlsx`)
@@ -318,8 +318,8 @@ function metricIcon(label: string) {
   if (/impression|visib/i.test(label)) return Eye
   if (/ctr|share|rate/i.test(label)) return Percent
   if (/^position 1/i.test(label)) return Trophy
-  if (/^top 3$/i.test(label)) return Medal
-  if (/^top \d/i.test(label)) return ListOrdered
+  if (/^positions [12]–3$/i.test(label)) return Medal
+  if (/^positions \d/i.test(label)) return ListOrdered
   if (/position/i.test(label)) return Target
   if (/traffic|session|user/i.test(label)) return TrendingUp
   if (/keyword/i.test(label)) return Search
@@ -327,9 +327,10 @@ function metricIcon(label: string) {
   return ChartNoAxesCombined
 }
 
-function KeyMetrics({ report }: { report: Report }) {
-  return <dl data-visualization="key-metrics" className={`grid gap-3 sm:gap-4 ${report.metrics.length === 1 ? 'sm:grid-cols-2' : 'grid-cols-2'} ${report.source && report.metrics.length === 5 ? 'lg:grid-cols-5' : report.metrics.length === 6 && report.source ? 'lg:grid-cols-3 xl:grid-cols-6' : 'lg:grid-cols-4'}`}>
-    {report.metrics.map((metric, index) => {
+function KeyMetrics({ report, filters }: { report: Report; filters: Filters }) {
+  const cards = keyMetrics(report); const name = comparisonName(report, filters)
+  return <dl data-visualization="key-metrics" className={`grid gap-3 sm:gap-4 ${cards.length === 1 ? 'sm:grid-cols-2' : 'grid-cols-2'} ${cards.length === 5 ? 'lg:grid-cols-5' : cards.length === 6 ? 'lg:grid-cols-3 xl:grid-cols-6' : 'lg:grid-cols-4'}`}>
+    {cards.map(({ metric, index }) => {
       const previous = report.previous[index]
       // A percentage from zero does not exist, but the reader should still see that the earlier value was zero.
       const fromZero = report.source && previous === 0 && Number.isFinite(report.totals[index])
@@ -339,7 +340,7 @@ function KeyMetrics({ report }: { report: Report }) {
         <dt title={metric.description} className="flex min-h-7 items-center justify-between gap-2 text-[13px] leading-[1.3] font-medium text-muted"><span className="min-w-0">{metric.label}</span><span aria-hidden="true" className="hidden size-7 shrink-0 place-items-center rounded-md bg-[#eef5f1] text-[#176655] min-[360px]:grid"><Icon size={15} /></span></dt>
         <dd title={display(report.totals[index], metric)} className="mt-2.5 font-display text-[26px] leading-none font-bold tracking-[-.02em] text-ink tabular-nums sm:text-[30px]">{display(report.totals[index], metric, true)}</dd>
         <dd className="mt-3 text-[12.5px] leading-5 text-muted">
-          {change ? <><span title={change.title} className={`font-semibold ${change.good === null ? '' : change.good ? 'text-[#17714f]' : 'text-[#b3362f]'}`}>{change.text}</span><span className="block">from {display(previous, metric, true)}{report.metrics.length === 1 && report.previousLabel ? ` in ${report.previousLabel}` : ''}</span></> : fromZero ? `${report.totals[index] === 0 ? 'Unchanged from' : 'From'} 0` : report.source && report.previousLabel && report.previous.every(value => value === null) ? `since ${report.previousLabel}` : 'No earlier period to compare'}
+          {change ? <><span title={change.title} className={`font-semibold ${change.good === null || metric.neutral ? '' : change.good ? 'text-[#17714f]' : 'text-[#b3362f]'}`}>{change.text}{name && /[▲▼+-]/.test(change.text) ? ` ${name}` : ''}</span><span className="block">from {display(previous, metric, true)}{cards.length === 1 && report.previousLabel ? ` in ${report.previousLabel}` : ''}</span></> : fromZero ? `${report.totals[index] === 0 ? 'Unchanged from' : 'From'} 0` : report.source && report.previousLabel && report.previous.every(value => value === null) ? `since ${report.previousLabel}` : 'No earlier period to compare'}
         </dd>
       </div>
     })}
@@ -357,7 +358,7 @@ export function ReportContents({ report, filters, onFilters, fileName }: { repor
   const subject = subjectOf(report)
   const compared = report.previousLabel && report.previous.some(value => value !== null) ? `compared with ${report.previousLabel}` : undefined
   return <div className="grid gap-4">
-    <CollapsibleSection title={SECTION.metrics} meta={compared} defaultOpen><KeyMetrics report={report} /></CollapsibleSection>
+    <CollapsibleSection title={SECTION.metrics} meta={compared} defaultOpen><KeyMetrics report={report} filters={filters} /></CollapsibleSection>
     <CollapsibleSection title={`${subject} ${SECTION.overview}`} defaultOpen><PerformanceOverview report={report} filters={filters} onFilters={onFilters} /></CollapsibleSection>
     <CollapsibleSection title={SECTION.details} defaultOpen><DetailedPerformance report={report} filters={filters} fileName={fileName} /></CollapsibleSection>
     {report.insights.length > 0 && <CollapsibleSection title={SECTION.insights}><Insights insights={report.insights} /></CollapsibleSection>}
